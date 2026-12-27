@@ -95,6 +95,8 @@ dependencies = [
  "harness-core",
  "harness-llm",
  "harness-log",
+ "harness-settings",
+ "harness-transport",
  "harness-types",
 ]
 

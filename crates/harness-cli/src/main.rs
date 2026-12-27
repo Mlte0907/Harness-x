@@ -6,13 +6,17 @@
 //!     rejected arguments exit non-zero without starting actions)
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/effects.txt:11-23` (thin root `main` shell; library code holds zero
-//!     direct I/O; bin uses ONLY `std::env::args`, `println!`/`eprintln!`, and `std::process::exit`)
+//!     direct `std::env`/`std::process` I/O; bin injects `ProcessEnvLookup` at the edge)
 //! - **Own design (`own-design`)**:
-//!   - Runs `harness_cli::run_demo` with no network/filesystem I/O for M1-009 offline verification.
+//!   - Delegates to `harness_cli::run_cli_with_env` so `--help`/`--version`/`--contract-diff`,
+//!     offline `MockProvider` demo (when no live LLM env vars are set), and fail-closed
+//!     `MessagesProvider` wiring all flow through one pure, unit-tested entry point.
+
+use std::sync::Arc;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match harness_cli::run_demo(&args) {
+    match harness_cli::run_cli_with_env(&args, Arc::new(harness_transport::ProcessEnvLookup)) {
         Ok(output) => {
             println!("{}", output.stdout);
             std::process::exit(output.exit_code);

@@ -15,6 +15,10 @@
 //!     (`--patch <path>`, `--from-default-profile <template>`, `--dump-config`,
 //!     `--dump-config-schema`)
 //!   - `upstream/dsh/packages/boot/app-boot/src/profile-context.ts:27` (`overlayPaths` in argv order)
+//!   - `upstream/dsh/packages/llm/llm-deepseek/src/{config,adapter,host}.ts` (`DEEPSEEK_BASE_URL`
+//!     fallback, fail-closed `MISSING_CREDENTIAL`, Messages provider wiring)
+//!   - `upstream/dsh/vendor/cordis/src/{context,events,fiber,reflect,registry}.ts` (canonical Cordis
+//!     contract-diff scenario parity in `contract_diff.rs`)
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/effects.txt:5-23` (zero ambient I/O in library code; all host
 //!     capabilities, clocks, logs, providers, and approval answerers are explicitly injected)
@@ -39,22 +43,30 @@
 
 pub mod boot;
 pub mod cmdline;
+pub mod contract_diff;
 pub mod host;
 pub mod launcher;
+pub mod provider_wiring;
 pub mod tools;
 
 pub use boot::{
-    run_demo, run_headless, DemoRunOutput, HeadlessBootOutcome, HeadlessRunConfig,
-    HeadlessRunReport,
+    run_cli_with_env, run_demo, run_headless, DemoRunOutput, HeadlessBootOutcome,
+    HeadlessRunConfig, HeadlessRunReport,
 };
 pub use cmdline::{
     dispatch_cmdline_action, provide_cmdline, AppExit, AppReady, CmdlineArgs, CmdlineHost,
     CmdlineOutcome, TerminalOutcome,
 };
+pub use contract_diff::run_cordis_contract_scenario;
 pub use host::{LiveHost, LiveHostConfig, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_PROCESS_TIMEOUT_MS};
 pub use launcher::{
     render_help_text, render_version_text, split_launcher_args, validate_profile_name,
     LauncherInvocation, LauncherOptions, LauncherParseResult,
+};
+pub use provider_wiring::{
+    resolve_cli_provider, AssembledMessagesProvider, CliProviderResolution,
+    ENV_DEEPSEEK_BASE_URL, ENV_LLM_API_KEY_ENV, ENV_LLM_BASE_URL, ENV_LLM_MODEL,
+    ENV_LLM_PROVIDER_ID,
 };
 pub use tools::{
     coding_tools, fs_edit_tool, fs_read_tool, fs_write_tool, shell_tool, CodingToolsConfig,

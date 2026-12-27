@@ -41,10 +41,13 @@ use harness_core::{
 };
 use harness_llm::{CallConfig, LlmProvider, MockProvider};
 use harness_log::{ActiveSession, AppendOnlyLog, MemoryLog, SessionEvent};
+use harness_settings::EnvLookup;
 use harness_types::{ErrorCode, HarnessError, SessionId, ToolCallId};
 
 use crate::cmdline::{provide_cmdline, AppExit, AppReady, CmdlineHost};
+use crate::contract_diff::run_cordis_contract_scenario;
 use crate::launcher::{split_launcher_args, LauncherInvocation, LauncherParseResult};
+use crate::provider_wiring::{resolve_cli_provider, CliProviderResolution};
 
 /// Inputs for one deterministic headless boot & execution (`own-design`).
 pub struct HeadlessRunConfig<H, L, C>
@@ -634,6 +637,134 @@ pub fn run_demo<S: AsRef<str>>(argv: &[S]) -> Result<DemoRunOutput, HarnessError
     }
 }
 
+/// Top-level CLI execution dispatching terminal flags, `--contract-diff`, offline `MockProvider`
+/// demo, or fail-closed live `MessagesProvider` assembly over an injected [`EnvLookup`]
+/// (`M1.5-005` + `M1.5-006`, zero direct `std::env` in library code).
+///
+/// Policy:
+/// - `--help` / `-h` and `--version` / `-V` ALWAYS exit 0 regardless of env configuration.
+/// - `--contract-diff` executes the canonical pure `harness-cordis` scenario and outputs JSONL.
+/// - Unknown flags or unexpected positional args ALWAYS return structured `ErrorCode::InvalidInput`.
+/// - With NO live LLM env vars set -> runs [`run_demo`] (exact M1 offline deterministic demo).
+/// - With ANY live LLM env var set -> strictly fail-closed via [`resolve_cli_provider`]; when
+///   `base_url`, `model`, `api_key_env`, and `env[api_key_env]` are all valid, wires
+///   `harness_transport::MessagesProvider` into `AgentLoop` via [`run_headless`].
+pub fn run_cli_with_env<S: AsRef<str>>(
+    argv: &[S],
+    env_lookup: Arc<dyn EnvLookup>,
+) -> Result<DemoRunOutput, HarnessError> {
+    let invocation = match split_launcher_args(argv)? {
+        LauncherParseResult::Help(text) => {
+            return Ok(DemoRunOutput {
+                exit_code: 0,
+                stdout: text,
+            });
+        }
+        LauncherParseResult::Version(text) => {
+            return Ok(DemoRunOutput {
+                exit_code: 0,
+                stdout: text,
+            });
+        }
+        LauncherParseResult::Invocation(inv) => inv,
+    };
+
+    if !invocation.inner_args.is_empty() {
+        return Err(HarnessError::new(
+            ErrorCode::InvalidInput,
+            "no unknown positional arguments (or `--help` / `--version` / `--contract-diff` / `--profile <name>`)",
+            format!("unexpected inner arguments: {:?}", invocation.inner_args.get()),
+            "harness-cli::boot::run_cli_with_env",
+            "run `harnessx` with no arguments, `--contract-diff`, or `--help`",
+        ));
+    }
+
+    if invocation.options.contract_diff {
+        let lines = run_cordis_contract_scenario()?;
+        return Ok(DemoRunOutput {
+            exit_code: 0,
+            stdout: lines.join("\n"),
+        });
+    }
+
+    match resolve_cli_provider(env_lookup)? {
+        CliProviderResolution::OfflineDemo => run_demo(argv),
+        CliProviderResolution::Live(assembled) => {
+            let registry =
+                AgentPresetRegistry::new(AgentPresetRegistryConfig::new().with_default("default"));
+            let _preset_disp = registry.register(
+                PresetDefinition::new(
+                    "default",
+                    [
+                        PresetEntryRow::new("harness-agent")
+                            .with_id("agent")
+                            .with_inject(Inject::empty().require("llm").require("tools")),
+                        PresetEntryRow::new("harness-tools")
+                            .with_id("tools")
+                            .with_provide(["tools"])
+                            .with_inject(Inject::empty().require("llm")),
+                        PresetEntryRow::new("harness-llm")
+                            .with_id("llm")
+                            .with_provide(["llm"]),
+                    ],
+                )
+                .with_name("Default Live Preset")
+                .with_order(1),
+            )?;
+
+            let tools = vec![
+                ToolDefinition::new("echo", "Pure echo tool (caps=[])", |r| {
+                    Ok(ToolExecutionSuccess::text(format!(
+                        "echo:{}",
+                        r.arguments.to_log_string()
+                    )))
+                }),
+                ToolDefinition::new("write_note", "Write a note (requires Cap::Fs)", |r| {
+                    Ok(ToolExecutionSuccess::text(format!(
+                        "wrote:{}",
+                        r.arguments.to_log_string()
+                    )))
+                })
+                .with_declared_caps([Cap::Fs]),
+            ];
+
+            let sim = Arc::new(SimHost::new(1_700_000_000_000));
+            let clock = SimHost::new(1_700_000_000_000);
+            let argv_owned: Vec<String> = argv.iter().map(|s| s.as_ref().to_owned()).collect();
+
+            let outcome = run_headless(HeadlessRunConfig {
+                argv: argv_owned,
+                session_id: SessionId::new("live-session-1").expect("valid id"),
+                prompt: "Hello from HarnessX CLI.".to_owned(),
+                system_prompt: Some("You are HarnessX.".to_owned()),
+                host: sim,
+                log: MemoryLog::new(),
+                clock,
+                preset_registry: registry,
+                provider: assembled.into_llm_provider(),
+                call_config: assembled.call_config().clone(),
+                gate: CapabilityGate::deny_all("live-agent"),
+                tools,
+                approval: None,
+                ready: None,
+                exit: None,
+                max_turns: 8,
+            })?;
+
+            match outcome {
+                HeadlessBootOutcome::Terminal { exit_code, output } => Ok(DemoRunOutput {
+                    exit_code,
+                    stdout: output,
+                }),
+                HeadlessBootOutcome::Completed(report) => Ok(DemoRunOutput {
+                    exit_code: report.exit_code,
+                    stdout: report.render_summary(),
+                }),
+            }
+        }
+    }
+}
+
 fn format_message_for_session_log(message: &harness_llm::Message) -> String {
     use harness_llm::ContentBlock;
     let parts: Vec<String> = message
@@ -874,5 +1005,57 @@ mod tests {
         assert!(run1.stdout.contains("loader_plan: [llm, tools, agent]"));
         assert!(run1.stdout.contains("intercepted(APPROVAL_REJECTED)"));
         assert!(run1.stdout.contains("succeeded(wrote:draft-2)"));
+    }
+
+    #[test]
+    fn run_cli_with_env_preserves_m1_defaults_supports_contract_diff_and_fails_closed_on_bad_env() {
+        use harness_settings::MemoryEnvLookup;
+
+        let empty_env = Arc::new(MemoryEnvLookup::new("empty"));
+        let demo_default = run_cli_with_env(&[] as &[&str], empty_env.clone()).unwrap();
+        assert_eq!(demo_default, run_demo(&[] as &[&str]).unwrap());
+
+        let diff_out = run_cli_with_env(&["--contract-diff"], empty_env.clone()).unwrap();
+        assert_eq!(diff_out.exit_code, 0);
+        assert_eq!(diff_out.stdout.lines().count(), 45);
+        assert!(diff_out.stdout.contains(r#"{"step":"mount","plugin":"plugin-a"}"#));
+        assert!(diff_out.stdout.contains(r#"{"step":"missing_dep_access","service":"missing_svc","rejected":true}"#));
+
+        // Partial env still lets --help / --version exit 0, and rejects unknown args.
+        let partial_env = Arc::new(
+            MemoryEnvLookup::new("partial")
+                .with_var(crate::provider_wiring::ENV_LLM_MODEL, "deepseek-flash"),
+        );
+        assert_eq!(
+            run_cli_with_env(&["--help"], partial_env.clone()).unwrap().exit_code,
+            0
+        );
+        assert_eq!(
+            run_cli_with_env(&["--version"], partial_env.clone()).unwrap().exit_code,
+            0
+        );
+        assert_eq!(
+            run_cli_with_env(&["--bogus"], partial_env.clone()).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+
+        // Partial env on default invocation MUST fail closed (no silent fallback to mock).
+        let err = run_cli_with_env(&[] as &[&str], partial_env).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert!(err.found.contains("partial live LLM env config"));
+
+        // Missing API key env var on live invocation MUST fail closed without making network calls.
+        let missing_key_env = Arc::new(
+            MemoryEnvLookup::new("missing-key")
+                .with_var(
+                    crate::provider_wiring::ENV_LLM_BASE_URL,
+                    "https://api.deepseek.com/anthropic",
+                )
+                .with_var(crate::provider_wiring::ENV_LLM_MODEL, "deepseek-flash")
+                .with_var(crate::provider_wiring::ENV_LLM_API_KEY_ENV, "UNSET_KEY_VAR"),
+        );
+        let err_key = run_cli_with_env(&[] as &[&str], missing_key_env).unwrap_err();
+        assert_eq!(err_key.code, ErrorCode::NotFound);
+        assert!(err_key.found.contains("UNSET_KEY_VAR"));
     }
 }

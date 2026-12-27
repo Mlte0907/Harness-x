@@ -1,0 +1,74 @@
+# M1.5 收口 batch3: 跨进程 DSH rc1 Node 自动 diff + CLI 装配 MessagesProvider + 0.1.0 验收复核
+# 所有者 2026-12-27 22:43 授权继续 (今日 agy 批次延续); 缺口来源 docs/m1-acceptance.md §1#4 §4
+batch: M1.5-batch3
+upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+remaining_after_batch:
+  - 0.1.0 tag: 验收全过 + 所有者确认后, 本批不发版不打 tag 不改版本号
+
+probe_evidence:  # Muse 2026-12-27 实测, 非编造
+  - upstream/dsh 无 node_modules, 不 pnpm install (不装全局包/不拉依赖)
+  - vendor/cordis + vendor/cosmokit 为纯 TS; node v24 --experimental-transform-types +
+    module customization hooks 映射 @deepseek-ai/cordis|cosmokit -> vendor/*/src/index.ts,
+    @standard-schema/spec -> 空模块 (仅 type import), 可直跑 new Context() 成功
+  - strip-only 模式不支持 parameter properties, 必须 transform-types
+
+hard_constraints:
+  - 上游代码只读运行: 不修改 upstream/, 场景脚本与 hooks 放 tools/contract-diff/, 输出写 /tmp 或 tools 下
+  - 不用真实 key, 不发真实网络请求; DSH 侧只跑 vendor/cordis 契约场景 (无 LLM/无文件副作用)
+  - diff 结果如实: 跑不通或不一致登记 known_differences/阻塞, 禁止编造对齐
+  - harness-cli 装配 MessagesProvider: key 只经 env var 名引用懒解析, 缺失 fail-closed;
+    默认离线 demo 行为不变 (无 env 配置时仍 MockProvider 确定性演示)
+  - core/types/log/caps/llm 保持零外部依赖; transport 依赖只进 harness-cli 装配层
+
+cards:
+  - card_id: M1.5-005
+    title: 跨进程契约 diff (DSH rc1 Node vs HarnessX)
+    upstream_group: vendor/cordis (context/events/fiber/registry/reflect/service.ts)
+    target: tools/contract-diff/ + harness-cli 契约场景入口
+    priority: P0
+    invariants: [1, 2, 4]
+    acceptance:
+      - 同一契约场景双侧各产 canonical 事件行 (JSON lines 或等价确定性文本):
+        插件挂载顺序、service provide/inject 可见性、emit/serial/bail/waterfall 语义、
+        effect/dispose 逆序、卸载后服务消失、缺依赖拒绝
+      - DSH 侧: node --experimental-transform-types + hooks 映射直跑 upstream vendor/cordis,
+        场景脚本在 tools/contract-diff/, 不改 upstream
+      - HarnessX 侧: harness-cordis 同场景经 harness-cli 入口 (flag 或 example) 输出同格式
+      - runner 脚本自动 diff 两侧输出, 不一致逐行报告并 exit 非零; 一致 exit 0
+      - 语义确有差异处 (如 parallel 未实现/同步 vs 异步) 在场景中显式标注或登记
+        known_differences, 不得靠改期望值粉饰
+      - cargo test 覆盖 HarnessX 侧场景输出快照 (防回归, 不依赖 node)
+    forbidden: [invent-api, modify-upstream, real-network, fake-diff-result]
+    known_differences:
+      - "DispatchMode::Parallel 未纳入跨进程契约场景: DSH vendor/cordis 支持 async ctx.parallel() (Promise.allSettled), HarnessX M0/M1 纯 std 同步 harness-cordis 刻意省略 parallel 不假冒实现 (见 docs/cordis-subset.md)"
+      - "生命周期与 serial 同步 vs 异步: DSH ctx.plugin()/fiber.dispose()/ctx.serial() 返回 Promise (微任务异步调度), HarnessX 为纯 std 同步执行; 跨进程场景比较两者可观测的确定性事件顺序与返回值"
+      - "缺 inject 依赖机制差异: DSH ctx.plugin({ inject: ['missing_svc'] }) 不抛异常而是将 fiber 保持在 FiberState.PENDING 响应式等待 (applied=false, active=false, registry.has=true), HarnessX ctx.plugin() 同步 fail-fast 返回 Err(ErrorCode::NotFound) (applied=false, active=false, registry.has=false); 场景中 missing_dep_mount 校验共享不变式 (applied=false, active=false), missing_dep_access 校验直接越权/缺失读取双侧均被拒绝 (rejected=true), 机制差异在此如实登记而不粉饰"
+      - "provider 卸载级联语义: DSH 卸载服务提供方 fiber 时会响应式触发依赖该服务的兄弟 fiber 退回 PENDING 并卸载其 effects; HarnessX 当前子集仅通过显式 dispose 或父子嵌套卸载子 fiber, 场景按依赖逆序 (plugin-c -> plugin-b -> plugin-a) 卸载并验证卸载后服务消失"
+      - "跨进程 Node diff 当前仅覆盖 vendor/cordis 核心语义 (45 行 canonical JSONL), 未覆盖完整 AgentLoop + DSH v4 66 事件跨进程会话 diff (DSH 全量 app 需要完整依赖安装)"
+
+  - card_id: M1.5-006
+    title: harness-cli 装配 MessagesProvider
+    upstream_group: packages/boot/app-boot + packages/llm/llm-deepseek (装配语义)
+    target_crate: harness-cli (新增 harness-transport/harness-settings 依赖)
+    priority: P0
+    invariants: [1, 2, 3]
+    acceptance:
+      - env 配置齐全 (base_url/model/key env 名) 时 CLI 组装 MessagesProvider 进 AgentLoop;
+        缺失任一 fail-closed 结构化报错或明确回退离线 demo 并在输出标注, 二选一写清
+      - key 明文不入日志/错误/Debug; 测试注入 mock env, 零真实请求
+      - 无配置默认行为与 M1 一致: --help/--version exit 0, 未知参数 exit 1, 无参数离线演示确定性
+      - 装配路径单测: 配置解析、缺 key 拒绝、provider 注入类型正确 (不发请求)
+    forbidden: [secret-in-code-or-log, real-network-in-tests, disable-tls-verify]
+    known_differences:
+      - "装配模式采用明确二选一之 fail-closed 策略: 当所有 live LLM 配置 env (HARNESSX_LLM_BASE_URL / DEEPSEEK_BASE_URL / HARNESSX_LLM_MODEL / HARNESSX_LLM_API_KEY_ENV / HARNESSX_LLM_PROVIDER_ID) 均未设置时保持 M1 默认离线 MockProvider 演示; 一旦设置任一 live env 则严格 fail-closed 校验 base_url/model/api_key_env 及 env[api_key_env] 有效性, 缺失或非法直接返回五字段结构化 HarnessError 而绝不静默回退 mock"
+      - "DSH packages/llm/llm-deepseek 通过 cordis.yml/settings + DEEPSEEK_BASE_URL + credentials 服务装配; HarnessX CLI 在未接完整磁盘 profile 加载前新增平铺 env 装配约定 (HARNESSX_LLM_BASE_URL 回退 DEEPSEEK_BASE_URL, HARNESSX_LLM_MODEL, HARNESSX_LLM_API_KEY_ENV, 可选 HARNESSX_LLM_PROVIDER_ID), 凭据仅存 env var 名 (CredentialRef) 并在装配时做一次 preflight 校验后立即丢弃 SecretValue, 请求时由 MessagesProvider 懒解析"
+      - "CLI live 模式下暂使用固定示例 prompt 与基础 deny-all 工具集经 run_headless 执行; 完整交互式 CLI/TUI 对话入口与磁盘 --profile/--patch 接线待后续批次"
+
+  - card_id: M1.5-007
+    title: 0.1.0 验收复核 (docs/m1-acceptance.md 更新)
+    priority: P0
+    acceptance:
+      - 四项核心验收逐项以当前证据复核 (batch1 settings/storage/config/LiveHost,
+        batch2 transport, batch3 diff+装配), 状态与缺口如实更新
+      - P0 对照表与不变式表同步现状; 发版门禁结论更新, tag 仍等所有者确认
+    forbidden: [tag-release, version-bump, inflate-status]

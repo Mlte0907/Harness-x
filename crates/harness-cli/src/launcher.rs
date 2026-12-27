@@ -46,12 +46,19 @@ pub fn render_help_text() -> String {
         "  --dump-config                    Preview effective composed configuration\n",
         "  --dump-config-schema             Dump composed plugin configuration JSON Schema\n",
         "  --dump-default-config            Preview bundles-only default configuration\n",
+        "  --contract-diff                  Emit canonical Cordis contract-diff JSONL events\n",
         "  -h, --help                       Print structured help and exit 0\n",
         "  -V, --version                    Print version and upstream baseline and exit 0\n",
         "\n",
+        "LIVE PROVIDER ENV (optional; all-or-none fail-closed):\n",
+        "  HARNESSX_LLM_BASE_URL            Messages API base URL (fallback: DEEPSEEK_BASE_URL)\n",
+        "  HARNESSX_LLM_MODEL               Model id (e.g. deepseek-flash)\n",
+        "  HARNESSX_LLM_API_KEY_ENV         Env var NAME holding the API key (e.g. DEEPSEEK_API_KEY)\n",
+        "  HARNESSX_LLM_PROVIDER_ID         Optional provider route id (default: deepseek)\n",
+        "\n",
         "DEFAULT ACTION:\n",
-        "  Running `harnessx` with no inner arguments executes a deterministic offline\n",
-        "  MockProvider demo task and prints the append-only session event summary.\n",
+        "  Running `harnessx` with no live LLM env config and no inner arguments executes a\n",
+        "  deterministic offline MockProvider demo and prints the session event summary.\n",
     )
     .to_owned()
 }
@@ -79,6 +86,8 @@ pub struct LauncherOptions {
     pub dump_config_schema: bool,
     /// `--dump-default-config` flag.
     pub dump_default_config: bool,
+    /// `--contract-diff` flag emitting canonical Cordis contract-diff JSONL lines.
+    pub contract_diff: bool,
 }
 
 /// Result of splitting launcher flags from verbatim inner arguments.
@@ -186,6 +195,12 @@ pub fn split_launcher_args<S: AsRef<str>>(argv: &[S]) -> Result<LauncherParseRes
 
         if token == "--dump-default-config" {
             options.dump_default_config = true;
+            i += 1;
+            continue;
+        }
+
+        if token == "--contract-diff" {
+            options.contract_diff = true;
             i += 1;
             continue;
         }
