@@ -15,7 +15,8 @@ cards:
     forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline]
     known_differences:
       - "Cargo workspace 仅包含 M0 首批 3 个 crate（harness-types/harness-caps/harness-log），零外部依赖（纯 std），不引入 pnpm/TS monorepo 结构。"
-    upstream_group: packages/util+packages/typert
+  - card_id: M0-002
+    upstream_group: packages/util
     upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
     target_crate: harness-types
     priority: P0
@@ -61,7 +62,10 @@ cards:
     known_differences:
       - "DSH SessionEventMap (upstream/dsh/packages/core/session/src/types.ts 与 known-event-types.ts) 包含 66 种可扩展事件类型、独立 SessionHeader (version=4)、surfaceOp 投影及成对的 approval/asked + approval/decided；M0 按任务卡先实现 6 变体闭合 SessionEvent 枚举 + 单调连续 seq，完整 v4 Header/Surface/66 事件对齐留待 M1/M2。"
       - "JSONL 持久化 (JsonlLog<F: FsCap>) 采用纯 std RFC-8259 编解码且完全经由 FsCap 写入（核心生产代码零 std::fs），未引入 serde 与 DSH 的 zstd 压缩/generation 文件命名。"
-      - "ActiveSession<L, C> 引入 Blood linear 纪律的 Rust Typestate（finish(self)/abort(self) 消费自身返回无写接口的 ClosedSession + #[must_use] + Drop debug_assert），DSH 原 Session 无消费型终结 API。"   # 主人硬要求：读完三份源码再动手，现编 API 直接打回
+      - "ActiveSession<L, C> 引入 Blood linear 纪律的 Rust Typestate（finish(self)/abort(self) 消费自身返回无写接口的 ClosedSession + #[must_use] + Drop debug_assert），DSH 原 Session 无消费型终结 API。"
+
+# 主人硬要求：读完三份源码再动手，现编 API 直接打回
+references:
   dsh_source:              # 只读参考，不进仓库提交（upstream/ 已 gitignore）
     - upstream/dsh/packages/util/brand/src/index.ts
     - upstream/dsh/packages/util/error/src/index.ts

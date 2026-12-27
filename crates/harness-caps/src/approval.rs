@@ -46,7 +46,7 @@ impl FromStr for ApprovalPolicy {
             "ask" => Ok(Self::Ask),
             "never" => Ok(Self::Never),
             other => Err(HarnessError::new(
-                ErrorCode::InvalidId,
+                ErrorCode::InvalidInput,
                 "\"ask\" or \"never\"",
                 format!("{other:?}"),
                 "harness-caps::approval::ApprovalPolicy::from_str",
@@ -104,7 +104,7 @@ impl FromStr for ApprovalOutcome {
             "cancelled" => Ok(Self::Cancelled),
             "unavailable" => Ok(Self::Unavailable),
             other => Err(HarnessError::new(
-                ErrorCode::CorruptLog,
+                ErrorCode::InvalidInput,
                 "one of \"allowed-once\", \"rejected\", \"cancelled\", \"unavailable\"",
                 format!("{other:?}"),
                 "harness-caps::approval::ApprovalOutcome::from_str",
@@ -133,7 +133,10 @@ mod tests {
         ] {
             assert_eq!(outcome.as_str().parse::<ApprovalOutcome>().unwrap(), outcome);
         }
-        assert!("bogus".parse::<ApprovalOutcome>().is_err());
+        assert_eq!(
+            "bogus".parse::<ApprovalOutcome>().unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
     }
 
     #[test]
@@ -141,6 +144,9 @@ mod tests {
         assert_eq!(ApprovalPolicy::default(), ApprovalPolicy::Ask);
         assert_eq!("ask".parse::<ApprovalPolicy>().unwrap(), ApprovalPolicy::Ask);
         assert_eq!("never".parse::<ApprovalPolicy>().unwrap(), ApprovalPolicy::Never);
-        assert!("always".parse::<ApprovalPolicy>().is_err());
+        assert_eq!(
+            "always".parse::<ApprovalPolicy>().unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
     }
 }

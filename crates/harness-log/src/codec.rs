@@ -122,6 +122,7 @@ enum JsonVal {
 }
 
 struct Parser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -129,6 +130,7 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
         }
@@ -319,9 +321,10 @@ impl<'a> Parser<'a> {
                     return Err(self.err("escaped control character", format!("raw 0x{c:02X}")));
                 }
                 _ => {
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| self.err("valid UTF-8 string", "invalid UTF-8 sequence"))?;
-                    let ch = rest
+                    // `self.input` is already validated UTF-8 and `self.pos` remains on a UTF-8
+                    // character boundary after every ASCII token or `ch.len_utf8()` step, so
+                    // decoding one character from `&self.input[self.pos..]` is O(1) per char.
+                    let ch = self.input[self.pos..]
                         .chars()
                         .next()
                         .ok_or_else(|| self.err("UTF-8 character", "end of input"))?;
@@ -448,7 +451,16 @@ pub(crate) fn decode_event(line: &str) -> Result<SessionEvent, HarnessError> {
                 None => None,
             };
             let tool_name = take_str(&mut map, "tool_name")?;
-            let outcome: ApprovalOutcome = take_str(&mut map, "outcome")?.parse()?;
+            let outcome: ApprovalOutcome =
+                take_str(&mut map, "outcome")?.parse().map_err(|err: HarnessError| {
+                    HarnessError::new(
+                        ErrorCode::CorruptLog,
+                        err.expected,
+                        err.found,
+                        "harness-log::codec::decode_event",
+                        "repair or reject corrupt approval outcome in SessionEvent record",
+                    )
+                })?;
             let reason = take_opt_str(&mut map, "reason")?;
             SessionEvent::ApprovalRecorded {
                 seq,
@@ -574,6 +586,30 @@ mod tests {
             SessionEvent::MessageAppended { content, .. } => assert_eq!(content, "🚀"),
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn round_trips_long_chinese_jsonl_without_quadratic_slowdown() {
+        let long_content = "中文日志确定性回放测试：包含引号\"与反斜杠\\以及换行\n。".repeat(2_000);
+        let ev = SessionEvent::MessageAppended {
+            seq: 7,
+            timestamp_ms: 1_700_000_000_777,
+            message_id: MessageId::new("msg-zh-long").unwrap(),
+            role: "assistant".into(),
+            content: long_content,
+        };
+        let line = encode_event(&ev);
+        assert!(!line.contains('\n'));
+        assert!(!line.contains('\r'));
+        let decoded = decode_event(&line).unwrap();
+        assert_eq!(decoded, ev);
+    }
+
+    #[test]
+    fn invalid_approval_outcome_in_jsonl_maps_to_corrupt_log() {
+        let line = r#"{"type":"approval/recorded","seq":0,"timestamp_ms":1,"call_id":null,"tool_name":"bash","outcome":"always","reason":null}"#;
+        let err = decode_event(line).unwrap_err();
+        assert_eq!(err.code, ErrorCode::CorruptLog);
     }
 
     #[test]

@@ -17,6 +17,8 @@ pub enum ErrorCode {
     InvalidId,
     /// Relative path failed `SafePath` validation (absolute path, `..` traversal, NUL, or empty).
     InvalidPath,
+    /// Caller supplied an invalid or unrecognized input value (e.g. enum parse failure).
+    InvalidInput,
     /// Operation attempted without an explicitly granted capability (`CapabilityGate` deny-by-default).
     CapabilityDenied,
     /// Requested path or resource does not exist.
@@ -41,6 +43,7 @@ impl ErrorCode {
         match self {
             Self::InvalidId => "INVALID_ID",
             Self::InvalidPath => "INVALID_PATH",
+            Self::InvalidInput => "INVALID_INPUT",
             Self::CapabilityDenied => "CAPABILITY_DENIED",
             Self::NotFound => "NOT_FOUND",
             Self::IoError => "IO_ERROR",
@@ -133,6 +136,7 @@ mod tests {
         let codes = [
             ErrorCode::InvalidId,
             ErrorCode::InvalidPath,
+            ErrorCode::InvalidInput,
             ErrorCode::CapabilityDenied,
             ErrorCode::NotFound,
             ErrorCode::IoError,

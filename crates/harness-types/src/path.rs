@@ -88,6 +88,20 @@ impl SafePath {
             ));
         }
 
+        // Own design (`own-design`): Re-check the first concrete segment after stripping leading
+        // `.` / empty segments so bypass spellings such as `./C:/Windows/System32`, `.\C:\foo`,
+        // `./d:bar`, or `./scheme:path` cannot smuggle a Windows drive prefix or colon-prefixed
+        // root past the raw prefix check (extends DSH `isAbsoluteWorkspacePath`).
+        if has_drive_or_colon(normalized[0]) {
+            return Err(HarnessError::new(
+                ErrorCode::InvalidPath,
+                "relative path whose first normalized segment has no Windows drive prefix or ':'",
+                format!("{input:?}"),
+                "harness-types::path::SafePath::new",
+                "remove the drive prefix or ':' from the leading path segment",
+            ));
+        }
+
         Ok(Self(normalized.join("/")))
     }
 
@@ -130,6 +144,14 @@ fn is_absolute_path(path: &str) -> bool {
         return true;
     }
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Checks whether a normalized leading segment carries a Windows drive prefix (`C:`, `d:bar`)
+/// or any colon (`:`), closing `./C:/...`, `.\C:\...`, and `./d:bar` normalization bypasses.
+fn has_drive_or_colon(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || segment.contains(':')
 }
 
 impl fmt::Display for SafePath {
@@ -211,6 +233,36 @@ mod tests {
             let err = SafePath::new(bad).unwrap_err();
             assert_eq!(err.code, ErrorCode::InvalidPath, "expected rejection for {bad:?}");
         }
+    }
+
+    #[test]
+    fn rejects_dot_prefixed_drive_and_colon_segments_after_normalization() {
+        for bad in [
+            "./C:/Windows/System32",
+            ".\\C:\\foo",
+            "./d:bar",
+            "././c:",
+            ".//D:/secret.txt",
+            "./file:/etc/passwd",
+            ":leading-colon",
+        ] {
+            let err = SafePath::new(bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidPath, "expected rejection for {bad:?}");
+        }
+
+        let base = SafePath::new("logs").unwrap();
+        assert_eq!(
+            base.join("./C:/Windows/System32").unwrap_err().code,
+            ErrorCode::InvalidPath
+        );
+        assert_eq!(
+            base.join(".\\C:\\foo").unwrap_err().code,
+            ErrorCode::InvalidPath
+        );
+        assert_eq!(
+            base.join("./d:bar").unwrap_err().code,
+            ErrorCode::InvalidPath
+        );
     }
 
     #[test]

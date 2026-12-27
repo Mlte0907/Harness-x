@@ -55,9 +55,11 @@ pub trait FsCap: Send + Sync {
 ///
 /// Aligns with DSH `SessionEvent.time` (Unix epoch milliseconds,
 /// `upstream/dsh/packages/core/session/src/types.ts:436`) and Blood `std.sys.Clock`.
+/// Own design (`own-design`): Fallible `Result<u64, HarnessError>` so gated hosts fail closed
+/// with `ErrorCode::CapabilityDenied` instead of silently returning epoch `0`.
 pub trait ClockCap: Send + Sync {
-    /// Current timestamp in Unix epoch milliseconds.
-    fn now_ms(&self) -> u64;
+    /// Current timestamp in Unix epoch milliseconds, or `Err` if clock access is denied/unavailable.
+    fn now_ms(&self) -> Result<u64, HarnessError>;
 }
 
 /// Explicit subprocess invocation specification.
@@ -157,13 +159,13 @@ impl<T: FsCap + ?Sized> FsCap for Arc<T> {
 }
 
 impl<T: ClockCap + ?Sized> ClockCap for &T {
-    fn now_ms(&self) -> u64 {
+    fn now_ms(&self) -> Result<u64, HarnessError> {
         (**self).now_ms()
     }
 }
 
 impl<T: ClockCap + ?Sized> ClockCap for Arc<T> {
-    fn now_ms(&self) -> u64 {
+    fn now_ms(&self) -> Result<u64, HarnessError> {
         (**self).now_ms()
     }
 }

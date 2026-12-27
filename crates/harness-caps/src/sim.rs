@@ -9,6 +9,7 @@
 //!   optional `CapabilityGate` enforcement.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -94,16 +95,52 @@ impl SimHost {
 }
 
 impl ClockCap for SimHost {
-    fn now_ms(&self) -> u64 {
-        // Gate-enforced even though the signature is infallible (Gemini re-review
-        // blocker, 2026-12-27): without Cap::Clock the clock reads as epoch 0,
-        // never leaking host time. Blood caps include .Clock as a gated cap
-        // (upstream/blood-guide/packages.txt:28).
-        if self.gate.check(Cap::Clock).is_err() {
-            return 0;
-        }
-        self.clock_ms.load(Ordering::SeqCst)
+    fn now_ms(&self) -> Result<u64, HarnessError> {
+        // Gate-enforced against Blood `.Clock` capability (`upstream/blood-guide/packages.txt:28`):
+        // fails closed with `ErrorCode::CapabilityDenied` when `Cap::Clock` is not granted.
+        self.gate.check(Cap::Clock)?;
+        Ok(self.clock_ms.load(Ordering::SeqCst))
     }
+}
+
+/// Own design (`own-design`): Enforce POSIX/OS path-tree exclusivity in `SimHost`'s flat
+/// `BTreeMap` so a regular file `a` and a nested path `a/b` can never coexist.
+fn check_file_dir_conflict(
+    files: &BTreeMap<String, Vec<u8>>,
+    path: &SafePath,
+    location: &'static str,
+) -> Result<(), HarnessError> {
+    let target = path.as_str();
+    // 1. Reject if any ancestor directory of `target` already exists as a regular file.
+    for (idx, _) in target.match_indices('/') {
+        let ancestor = &target[..idx];
+        if files.contains_key(ancestor) {
+            return Err(HarnessError::new(
+                ErrorCode::IoError,
+                format!("directory prefix `{ancestor}` for path `{target}`"),
+                format!("regular file already exists at ancestor `{ancestor}`"),
+                location,
+                "choose a path that does not place entries beneath an existing regular file",
+            ));
+        }
+    }
+    // 2. Reject if `target` is already an implicit directory containing descendant files.
+    let dir_prefix = format!("{target}/");
+    if let Some((existing, _)) = files
+        .range::<str, _>((Bound::Included(dir_prefix.as_str()), Bound::Unbounded))
+        .next()
+    {
+        if existing.starts_with(&dir_prefix) {
+            return Err(HarnessError::new(
+                ErrorCode::IoError,
+                format!("regular file path `{target}` without descendant entries"),
+                format!("directory `{target}` already contains `{existing}`"),
+                location,
+                "write to a file path inside the directory instead of overwriting the directory path",
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl FsCap for SimHost {
@@ -130,6 +167,7 @@ impl FsCap for SimHost {
             .files
             .lock()
             .expect("SimHost files mutex poisoned");
+        check_file_dir_conflict(&files, path, "harness-caps::sim::SimHost::write_bytes")?;
         files.insert(path.as_str().to_owned(), data.to_vec());
         Ok(())
     }
@@ -149,6 +187,7 @@ impl FsCap for SimHost {
             .files
             .lock()
             .expect("SimHost files mutex poisoned");
+        check_file_dir_conflict(&files, path, "harness-caps::sim::SimHost::append_line")?;
         let buf = files.entry(path.as_str().to_owned()).or_default();
         buf.extend_from_slice(line.as_bytes());
         buf.push(b'\n');
@@ -225,11 +264,11 @@ mod tests {
     #[test]
     fn sim_host_virtual_clock_is_deterministic() {
         let host = SimHost::new(1_000);
-        assert_eq!(host.now_ms(), 1_000);
+        assert_eq!(host.now_ms().unwrap(), 1_000);
         assert_eq!(host.advance_ms(250), 1_250);
-        assert_eq!(host.now_ms(), 1_250);
+        assert_eq!(host.now_ms().unwrap(), 1_250);
         host.set_time_ms(5_000);
-        assert_eq!(host.now_ms(), 5_000);
+        assert_eq!(host.now_ms().unwrap(), 5_000);
     }
 
     #[test]
@@ -259,7 +298,54 @@ mod tests {
     }
 
     #[test]
-    fn sim_host_deny_all_blocks_fs_and_process() {
+    fn sim_host_rejects_file_and_directory_prefix_conflicts() {
+        let host = SimHost::new(0);
+        let file_a = SafePath::new("a").unwrap();
+        let nested_ab = SafePath::new("a/b").unwrap();
+        let nested_abc = SafePath::new("a/b/c").unwrap();
+        let sibling_ab = SafePath::new("ab").unwrap();
+
+        host.write_string(&file_a, "root-file").unwrap();
+        // Sibling sharing a non-separator string prefix is permitted.
+        host.write_string(&sibling_ab, "sibling").unwrap();
+        // Overwriting or appending to the existing file itself is permitted.
+        host.write_string(&file_a, "updated").unwrap();
+        host.append_line(&file_a, "line").unwrap();
+
+        // Ancestor file `a` blocks creating descendants `a/b` and `a/b/c`.
+        assert_eq!(
+            host.write_string(&nested_ab, "bad").unwrap_err().code,
+            ErrorCode::IoError
+        );
+        assert_eq!(
+            host.append_line(&nested_ab, "bad").unwrap_err().code,
+            ErrorCode::IoError
+        );
+        assert_eq!(
+            host.write_string(&nested_abc, "bad").unwrap_err().code,
+            ErrorCode::IoError
+        );
+
+        // Reverse direction: existing nested file `dir/child` blocks creating file `dir`.
+        let host2 = SimHost::new(0);
+        let dir = SafePath::new("dir").unwrap();
+        let child = SafePath::new("dir/child").unwrap();
+        let sibling = SafePath::new("dir-other").unwrap();
+
+        host2.append_line(&child, "entry").unwrap();
+        host2.write_string(&sibling, "ok").unwrap();
+        assert_eq!(
+            host2.write_string(&dir, "bad").unwrap_err().code,
+            ErrorCode::IoError
+        );
+        assert_eq!(
+            host2.append_line(&dir, "bad").unwrap_err().code,
+            ErrorCode::IoError
+        );
+    }
+
+    #[test]
+    fn sim_host_deny_all_blocks_fs_clock_and_process() {
         let host = SimHost::deny_all(42);
         let path = SafePath::new("blocked.txt").unwrap();
 
@@ -269,6 +355,10 @@ mod tests {
         );
         assert_eq!(
             host.read_to_string(&path).unwrap_err().code,
+            ErrorCode::CapabilityDenied
+        );
+        assert_eq!(
+            host.now_ms().unwrap_err().code,
             ErrorCode::CapabilityDenied
         );
         assert_eq!(

@@ -46,14 +46,19 @@ impl<L> ClosedSession<L> {
         self.termination
     }
 
-    /// Borrow the underlying append-only log for inspection or replay.
+    /// Borrow the underlying append-only log for read-only inspection or replay.
     pub fn log(&self) -> &L {
         &self.log
     }
+}
 
-    /// Consume the closed session handle and reclaim the underlying log.
-    pub fn into_log(self) -> L {
-        self.log
+impl<L: AppendOnlyLog> ClosedSession<L> {
+    /// Read-only replay of all committed events in ascending `seq` order.
+    ///
+    /// Own design (`own-design`): Exposes only read-only replay and omits reclaiming ownership
+    /// (`into_log`) so a finalized session never hands back a mutable log handle for writes.
+    pub fn replay(&self) -> Result<Vec<SessionEvent>, HarnessError> {
+        self.log.replay()
     }
 }
 
@@ -71,12 +76,24 @@ pub struct ActiveSession<L: AppendOnlyLog, C: ClockCap> {
 }
 
 impl<L: AppendOnlyLog, C: ClockCap> ActiveSession<L, C> {
-    /// Start a new session, immediately recording `SessionEvent::SessionStarted` in `log`.
+    /// Start a new session on an empty log (`next_seq == 0`), immediately recording
+    /// `SessionEvent::SessionStarted` at `seq = 0`.
+    ///
+    /// Rejects any non-empty log (`next_seq != 0`) with [`ErrorCode::SequenceMismatch`].
     pub fn start(session_id: SessionId, mut log: L, clock: C) -> Result<Self, HarnessError> {
         let seq = log.next_seq()?;
-        let timestamp_ms = clock.now_ms();
+        if seq != 0 {
+            return Err(HarnessError::new(
+                ErrorCode::SequenceMismatch,
+                "empty log with next_seq == 0 when starting a new session",
+                format!("next_seq == {seq}"),
+                "harness-log::session::ActiveSession::start",
+                "pass an empty AppendOnlyLog (next_seq == 0) to ActiveSession::start",
+            ));
+        }
+        let timestamp_ms = clock.now_ms()?;
         log.append(SessionEvent::SessionStarted {
-            seq,
+            seq: 0,
             timestamp_ms,
             session_id: session_id.clone(),
         })?;
@@ -107,7 +124,7 @@ impl<L: AppendOnlyLog, C: ClockCap> ActiveSession<L, C> {
         role: impl Into<String>,
         content: impl Into<String>,
     ) -> Result<u64, HarnessError> {
-        let timestamp_ms = self.clock.now_ms();
+        let timestamp_ms = self.clock.now_ms()?;
         let log = self.active_log_mut()?;
         let seq = log.next_seq()?;
         log.append(SessionEvent::MessageAppended {
@@ -127,7 +144,7 @@ impl<L: AppendOnlyLog, C: ClockCap> ActiveSession<L, C> {
         tool_name: impl Into<String>,
         arguments: impl Into<String>,
     ) -> Result<u64, HarnessError> {
-        let timestamp_ms = self.clock.now_ms();
+        let timestamp_ms = self.clock.now_ms()?;
         let log = self.active_log_mut()?;
         let seq = log.next_seq()?;
         log.append(SessionEvent::ToolCallRecorded {
@@ -148,7 +165,7 @@ impl<L: AppendOnlyLog, C: ClockCap> ActiveSession<L, C> {
         outcome: ApprovalOutcome,
         reason: Option<String>,
     ) -> Result<u64, HarnessError> {
-        let timestamp_ms = self.clock.now_ms();
+        let timestamp_ms = self.clock.now_ms()?;
         let log = self.active_log_mut()?;
         let seq = log.next_seq()?;
         log.append(SessionEvent::ApprovalRecorded {
@@ -170,7 +187,7 @@ impl<L: AppendOnlyLog, C: ClockCap> ActiveSession<L, C> {
             .take()
             .expect("ActiveSession always holds its log before finish");
         let seq = log.next_seq()?;
-        let timestamp_ms = self.clock.now_ms();
+        let timestamp_ms = self.clock.now_ms()?;
         log.append(SessionEvent::SessionClosed {
             seq,
             timestamp_ms,
@@ -191,7 +208,7 @@ impl<L: AppendOnlyLog, C: ClockCap> ActiveSession<L, C> {
             .take()
             .expect("ActiveSession always holds its log before abort");
         let seq = log.next_seq()?;
-        let timestamp_ms = self.clock.now_ms();
+        let timestamp_ms = self.clock.now_ms()?;
         log.append(SessionEvent::SessionAborted {
             seq,
             timestamp_ms,
@@ -273,7 +290,7 @@ mod tests {
         assert_eq!(closed.session_id(), &sid);
         assert_eq!(closed.termination(), SessionTermination::Finished);
 
-        let events = closed.log().replay().unwrap();
+        let events = closed.replay().unwrap();
         assert_eq!(events.len(), 5);
         for (i, ev) in events.iter().enumerate() {
             assert_eq!(ev.seq(), i as u64);
@@ -299,15 +316,69 @@ mod tests {
         let closed = session.abort("user cancelled").unwrap();
         assert_eq!(closed.termination(), SessionTermination::Aborted);
 
-        // Cold replay from SimHost JSONL matches the in-memory session events identically.
+        // Cold replay from SimHost JSONL matches the ClosedSession read-only replay view identically.
         let cold = JsonlLog::open(&sim, path).unwrap();
         let replayed = cold.replay().unwrap();
-        assert_eq!(replayed, closed.into_log().replay().unwrap());
+        assert_eq!(replayed, closed.replay().unwrap());
         assert_eq!(replayed.len(), 3);
         assert!(matches!(
             &replayed[2],
             SessionEvent::SessionAborted { reason, .. } if reason == "user cancelled"
         ));
+    }
+
+    #[test]
+    fn active_session_start_rejects_non_empty_log_with_sequence_mismatch() {
+        let sim = SimHost::new(1_000);
+        let sid = SessionId::new("sess-existing").unwrap();
+
+        let mut non_empty = MemoryLog::new();
+        non_empty
+            .append(SessionEvent::SessionStarted {
+                seq: 0,
+                timestamp_ms: 900,
+                session_id: sid.clone(),
+            })
+            .unwrap();
+        let err = ActiveSession::start(sid.clone(), non_empty, &sim).unwrap_err();
+        assert_eq!(err.code, ErrorCode::SequenceMismatch);
+
+        // Also verify persisted non-empty JsonlLog cannot be restarted via ActiveSession::start.
+        let path = SafePath::new("logs/already-started.jsonl").unwrap();
+        let first_log = JsonlLog::open(&sim, path.clone()).unwrap();
+        let first_session = ActiveSession::start(sid.clone(), first_log, &sim).unwrap();
+        let _closed = first_session.finish().unwrap();
+
+        let reopened = JsonlLog::open(&sim, path.clone()).unwrap();
+        let err2 = ActiveSession::start(sid, reopened, &sim).unwrap_err();
+        assert_eq!(err2.code, ErrorCode::SequenceMismatch);
+        // Log remained unmodified (only SessionStarted + SessionClosed from the first session).
+        assert_eq!(JsonlLog::open(&sim, path).unwrap().replay().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn closed_session_exposes_only_read_only_replay_view() {
+        let sim = SimHost::new(5_000);
+        let sid = SessionId::new("sess-readonly").unwrap();
+        let session = ActiveSession::start(sid.clone(), MemoryLog::new(), &sim).unwrap();
+        let closed = session.finish().unwrap();
+
+        // ClosedSession only exposes shared read-only inspection (`replay`, `log`, `session_id`,
+        // `termination`) and cannot hand back a mutable log for post-close writes.
+        let first = closed.replay().unwrap();
+        let via_log_ref = closed.log().replay().unwrap();
+        assert_eq!(first, via_log_ref);
+        assert_eq!(first.len(), 2);
+        assert_eq!(closed.session_id(), &sid);
+        assert_eq!(closed.termination(), SessionTermination::Finished);
+    }
+
+    #[test]
+    fn active_session_start_under_clock_denied_host_returns_capability_denied() {
+        let sim = SimHost::deny_all(123);
+        let sid = SessionId::new("sess-no-clock").unwrap();
+        let err = ActiveSession::start(sid, MemoryLog::new(), &sim).unwrap_err();
+        assert_eq!(err.code, ErrorCode::CapabilityDenied);
     }
 
     #[test]

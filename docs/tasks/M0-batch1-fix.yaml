@@ -1,0 +1,34 @@
+# M0-batch1 返工卡（2026-12-27，Gemini 最高模型复核不放行，主人批准派 agy）
+# 复核报告: Muse 邮箱附件 harness-x-m0-batch1-review.md（commit 1acd82b）
+# Muse 核实: B1/B2/B3 属实；B3 中 packages/typert 拼写指控不属实（上游确有
+#   upstream/dsh/packages/typert 包组），但 M0-002 实际只源于 packages/util，顺手改正。
+cards:
+  - card_id: M0-batch1-fix
+    upstream_group: packages/util+packages/interaction+packages/session
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-types, harness-caps, harness-log, docs
+    priority: P0
+    invariants: [1, 2, 3, 4]
+    must_read_before_coding:
+      - AGENTS.md
+      - upstream/dsh/packages/util/workspace-path/src/index.ts
+      - upstream/blood-guide/ownership.txt
+      - upstream/blood-guide/style.txt
+      - crates/harness-types/src/path.rs
+      - crates/harness-log/src/session.rs
+      - crates/harness-log/src/codec.rs
+      - crates/harness-caps/src/host.rs
+      - crates/harness-caps/src/sim.rs
+      - crates/harness-caps/src/approval.rs
+    acceptance:
+      - "B1: SafePath::new 拒绝 ./C:/Windows/System32、.\\C:\\foo、./d:bar（规范化后首段盘符/冒号检查），path.rs 补单测"
+      - "B2: ActiveSession::start 拒绝 next_seq != 0（ErrorCode::SequenceMismatch）；ClosedSession 移除 into_log，改为只读 replay() 视图；session.rs 补单测（非空日志拒绝、终结后无写入口），既有 into_log 调用点改 replay"
+      - "B3: 修复 docs/tasks/M0-batch1.yaml：补回 - card_id: M0-002、upstream_group 改 packages/util、dsh_source/rust_side/blood_source 提升为顶层 references: 块；python3 yaml 解析无报错且 cards 含 M0-001..004 四卡"
+      - "A1: codec.rs Parser::parse_string 非 ASCII 分支消除 O(n^2) 全量 from_utf8（Parser 已持合法 UTF-8 输入，按字符解码）；长中文 JSONL 往返单测"
+      - "A2: README.md 与 docs/blood-design.md 状态同步为 M0 进行中/首批已合并，与 AGENTS.md 一致"
+      - "A3: ErrorCode 新增 InvalidInput；ApprovalPolicy/ApprovalOutcome FromStr 失败用 InvalidInput；codec decode_event 解码 outcome 失败映射 CorruptLog"
+      - "A4: SimHost write_bytes/append_line 校验文件/目录前缀冲突（a 与 a/b 不可共存）；deny_all 单测断言时钟被拒"
+      - "A5: ClockCap::now_ms 改为 Result<u64, HarnessError>，无 Cap::Clock 返回 CapabilityDenied 不再静默 0；全部调用点（host.rs 转发、sim.rs、session.rs）同步"
+      - "cargo test --workspace 全绿，零新增外部依赖，生产代码零 std::fs/SystemTime/Command/unsafe"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline]
+    known_differences: []
