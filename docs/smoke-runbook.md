@@ -1,8 +1,8 @@
-# HarnessX 冒烟执行手册（回环冒烟已实跑 / 公网冒烟待所有者确认）
+# HarnessX 冒烟执行手册（回环冒烟 + Gemini 免费层公网冒烟已实跑 / 直连 Messages 公网冒烟待 key）
 
 > 更新日期：2026-12-27（`M1.5-batch4`）
 > 当前版本：`0.1.0-dev.1`（未打 tag、未改版本号）
-> 状态口径：**本地回环冒烟已实跑通过；公网付费端点实 key 冒烟尚未执行（严格遵循零付费请求禁令，待所有者提供端点/key 并确认额度后一键触发）。**
+> 状态口径：**本地回环冒烟已实跑通过；2026-12-27 经所有者拍板，Gemini 免费层公网冒烟已实跑通过（回环翻译代理 -> 公网 Gemini 原生端点，见 §2.3）；直连公网 Messages 端点（如 DeepSeek）实 key 冒烟仍待所有者提供 key 后一键触发。**
 
 ## 1. 本地回环冒烟（零公网、零付费、CI 可复现）
 
@@ -65,3 +65,31 @@ cargo run -q -p harness-cli --bin harnessx -- --smoke-live
 - 禁止输出：API key 明文、`x-api-key` 请求头、原始模型响应文本。
 - 失败路径经 `harness-transport` 脱敏 + `harness_llm::redact_secrets` 二次清洗，key 明文零出现。
 - TLS 证书校验始终由 `rustls` + `webpki-roots` 强制启用，无关闭开关。
+
+### 2.3 Gemini 免费层公网冒烟（2026-12-27 已实跑通过，M1.5-batch5）
+
+端点核实结论：Gemini API 无 Anthropic Messages 兼容端点；其 OpenAI 兼容层
+`https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` 要求
+`Authorization: Bearer <key>`，与本机保险库凭据的 `x-goog-api-key` 注入 placement 不匹配
+（实测两种形态均 400），且不索要/不导出明文 key。最小适配为冒烟工具层翻译代理
+（own-design，不改生产 transport 协议）：
+
+```bash
+./tools/smoke/run-gemini-smoke.sh --credential-connector custom.gemini-api
+# 或所有者本地导出 GEMINI_API_KEY 后直接 ./tools/smoke/run-gemini-smoke.sh
+```
+
+拓扑：`harnessx --smoke-live` -> `127.0.0.1` 代理（Anthropic Messages SSE）->
+`https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse`
+（Gemini 原生 SSE，`x-goog-api-key` 经动态凭据 surrogate 注入，`maxOutputTokens` 封顶 256，
+429 不重试）。代理单测：`python3 -B -m unittest discover -s tools/smoke -p 'test_*.py'`（13/13）。
+
+实跑结果（2026-12-27 23:34 CST，模型 `gemini-flash-lite-latest`，单次小请求，免费层）：
+`http_status: 200`、`turns_run: 1`、`turn_steps: 1`、`session_events: 5`、
+`tool_records: 0`、`final_text_bytes: 27`、exit 0，输出零密钥泄漏
+（`elapsed_ms: 0` 为 SimHost 虚拟时钟口径，非真实耗时）。
+
+如实边界：本冒烟验证 AgentLoop / MessagesProvider 线格式 / 门禁 / 日志不变式 +
+Gemini 免费层真实公网响应；`harnessx` 到代理一段为回环 HTTP，不验证
+`harness-transport` rustls 直连公网（由回环集成测试 + TLS 配置单测覆盖，
+直连实 key 冒烟见 §2.1/§2.2 待所有者提供 Messages 端点 key）。

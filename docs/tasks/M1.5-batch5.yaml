@@ -1,0 +1,67 @@
+# M1.5 batch5: Gemini 免费层公网冒烟 (所有者 2026-12-27 23:26 拍板; 今日 agy 批次延续)
+# 端点核实结论 (2026-12-27 实测 + 联网核对):
+#   - Gemini API 无 Anthropic Messages 兼容端点: MessagesProvider 期望 POST {root}/v1/messages
+#     + x-api-key + anthropic-version + Anthropic SSE, Google 侧不存在此形态。
+#   - Google OpenAI 兼容层 https://generativelanguage.googleapis.com/v1beta/openai/chat/completions
+#     要求 Authorization: Bearer <key>; 本机保险库凭据只能以 x-goog-api-key 注入 (surrogate
+#     换实 key 仅认注册 placement), 实测 x-goog-api-key 与 Bearer+surrogate 均 400
+#     "Missing or invalid Authorization header"。直连不可行, 不索要/不导出明文 key。
+#   - Gemini 原生端点 POST /v1beta/models/{model}:streamGenerateContent?alt=sse +
+#     x-goog-api-key 与保险库 placement 匹配, 免费层文本可用。
+# 最小适配 (own-design, 仅冒烟工具层, 不改生产 transport 协议):
+#   tools/smoke 本地回环翻译代理 Anthropic Messages SSE <-> Gemini 原生 SSE,
+#   harnessx --smoke-live 打回环代理, 代理打公网 Gemini 免费层单次小请求。
+batch: M1.5-batch5
+upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+remaining_after_batch:
+  - 0.1.0 tag: 冒烟结果 + 所有者确认后, 本批不发版不打 tag 不改版本号
+  - 直连公网 Messages 端点 (DeepSeek 等) 实 key 冒烟仍待所有者提供 key 时一键执行
+
+hard_constraints:
+  - 只用 Gemini 免费层, 单次冒烟小请求 (maxOutputTokens 封顶 <=256), 429 立即停不重试
+  - 明文 key 不入日志/错误/仓库/汇报; 代理优先经 Muse 动态凭据 surrogate 注入
+    (x-goog-api-key), 或所有者本地 env GEMINI_API_KEY; 入站 dummy key 不转发不记录
+  - 代理只绑 127.0.0.1, 只接受 POST /v1/messages, 请求体有界, 上游只许
+    generativelanguage.googleapis.com https, 重定向拒绝, 错误脱敏截断
+  - 不改 harness-transport 生产协议与既有测试语义; core 等零依赖不变
+  - 冒烟结果如实登记: 回环代理 + 公网 Gemini 上游, 不粉饰为直连公网 Messages
+
+cards:
+  - card_id: M1.5-011
+    title: Gemini Messages 翻译代理 (tools/smoke, own-design 冒烟工具)
+    upstream_group: packages/llm/llm-deepseek (Messages 线格式对照 serialize.ts/translate.ts)
+    target_crate: tools/smoke (Python 标准库, 零第三方依赖)
+    priority: P0
+    invariants: [1, 2]
+    acceptance:
+      - tools/smoke/gemini_messages_proxy.py: POST /v1/messages (Anthropic 请求) ->
+        Gemini streamGenerateContent?alt=sse -> Anthropic SSE 事件
+        (message_start/content_block_*/message_delta/message_stop)
+      - 翻译覆盖 system/messages 文本、tools->functionDeclarations、
+        tool_use<->functionCall、tool_result->functionResponse、usage/stop_reason 映射
+      - 鉴权: --credential-connector 走动态凭据 surrogate (x-goog-api-key);
+        否则 env GEMINI_API_KEY; 两者皆无 fail-closed 不发请求
+      - 安全: 只绑 127.0.0.1、请求体上限、maxOutputTokens 封顶、错误脱敏、
+        不记录入站 key/请求体/响应原文
+      - tools/smoke/test_gemini_messages_proxy.py 纯函数单测 (翻译/事件/错误映射),
+        python3 -m unittest 全绿, 零网络
+      - tools/smoke/run-gemini-smoke.sh: 起代理 (临时端口) -> env 装配 dummy key ->
+        harnessx --smoke-live -> 停代理; 任一步失败非零退出
+    forbidden: [secret-in-code-or-log, disable-tls-verify, retry-on-429, public-bind]
+    known_differences:
+      - "冒烟拓扑差异 (own-design): harnessx 到代理为回环 HTTP, 代理到 Gemini 为公网 HTTPS;
+        本批验证 AgentLoop/MessagesProvider 线格式/门禁/日志不变式 + Gemini 免费层真实响应,
+        不验证 harness-transport rustls 直连公网 (该路径由回环集成测试 + TLS 配置单测覆盖,
+        直连实 key 冒烟待所有者提供 Messages 端点 key)"
+      - "Gemini 原生协议与 Anthropic Messages 的字段差异由代理翻译层吸收
+        (systemInstruction/contents/parts/functionDeclarations), 不进入生产 crate"
+
+  - card_id: M1.5-012
+    title: Gemini 免费层冒烟实跑 + 验收登记
+    priority: P0
+    acceptance:
+      - 经 run-gemini-smoke.sh 实跑一次 (模型 gemini-flash-lite-latest), 记录脱敏结果
+        (状态/耗时/事件计数/final_text_bytes) 到 docs/smoke-runbook.md
+      - docs/m1-acceptance.md §1#1 与 §4 如实更新公网冒烟状态
+      - cargo test --workspace 全绿; tag 仍等所有者确认
+    forbidden: [tag-release, version-bump, inflate-status, retry-on-429]
