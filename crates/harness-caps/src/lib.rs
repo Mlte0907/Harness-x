@@ -23,6 +23,7 @@
 pub mod approval;
 pub mod gate;
 pub mod host;
+pub mod live;
 pub mod permission_presets;
 pub mod sim;
 
@@ -33,6 +34,9 @@ pub use approval::{
 };
 pub use gate::{Cap, CapabilityGate, Grant};
 pub use host::{ClockCap, FsCap, HostCaps, ProcessCap, ProcessOutput, ProcessSpec};
+pub use live::{
+    LiveHost, LiveHostConfig, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_PROCESS_TIMEOUT_MS,
+};
 pub use permission_presets::{
     PermissionCatalog, PermissionSelection, PresetOption, AUTO_PRESET, CUSTOM_PRESET,
 };

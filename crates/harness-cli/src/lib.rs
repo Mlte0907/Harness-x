@@ -39,7 +39,9 @@
 
 pub mod boot;
 pub mod cmdline;
+pub mod host;
 pub mod launcher;
+pub mod tools;
 
 pub use boot::{
     run_demo, run_headless, DemoRunOutput, HeadlessBootOutcome, HeadlessRunConfig,
@@ -49,7 +51,11 @@ pub use cmdline::{
     dispatch_cmdline_action, provide_cmdline, AppExit, AppReady, CmdlineArgs, CmdlineHost,
     CmdlineOutcome, TerminalOutcome,
 };
+pub use host::{LiveHost, LiveHostConfig, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_PROCESS_TIMEOUT_MS};
 pub use launcher::{
     render_help_text, render_version_text, split_launcher_args, validate_profile_name,
     LauncherInvocation, LauncherOptions, LauncherParseResult,
+};
+pub use tools::{
+    coding_tools, fs_edit_tool, fs_read_tool, fs_write_tool, shell_tool, CodingToolsConfig,
 };

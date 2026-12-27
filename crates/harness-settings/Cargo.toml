@@ -1,0 +1,10 @@
+[package]
+name = "harness-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layered settings merging, schema validation, structural secret redaction, and fail-closed credential reference resolution (pure std, injected IO) for HarnessX."
+
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-caps = { path = "../harness-caps" }

@@ -1,0 +1,75 @@
+# M1.5 收口 batch1（所有者 2026-12-27 选路径 A）
+# 缺口来源: docs/m1-acceptance.md §4
+batch: M1.5-batch1
+upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+remaining_after_batch:
+  - 真实 TLS LLM 传输 (M1.5-batch2, ureq+rustls-ring, env 注入 key, mock 测试)
+  - 跨进程 DSH rc1 Node 自动 diff (M1.5-batch3)
+  - 0.1.0 tag: 验收全过 + 所有者确认后, 本批不发版
+
+dependency_audit:
+  decided_by: Muse (2026-12-27 实测 crates.io 解析)
+  yaml:
+    crate: yaml-rust2 = "0.13"
+    license: MIT OR Apache-2.0
+    why: 纯 Rust YAML 1.2 解析+DOM(Yaml), patch 多层合并需要 DOM; 零 C FFI
+    rejected:
+      - serde_yaml: 已 deprecated/archived, CVE-2026-155448 alias fan-out 无修复
+      - serde_yml: RUSTSEC-2025-0068 unsound
+      - serde-saphyr: 维护中但无 Value DOM, 不适合 patch 合并
+    risk: 输入不可信 -> 解析前限大小(1MiB), alias 展开计数上限, 深度上限; 仅 harness-config 依赖, core 保持零依赖
+  tls_reserved_batch2:
+    crates: [ureq 3 (default-features=false, rustls-no-provider+rustls-webpki-roots), rustls 0.23 (ring,std,tls12), serde 1 derive, serde_json 1]
+    license: MIT OR Apache-2.0 (ureq/yaml-rust2 实测)
+    why: ureq 同步阻塞匹配现有同步 agent loop, 无 tokio; ring provider 避免 aws-lc-sys C 构建链
+    measured: 全组合解析 58 包 (含 serde 链); 本批不引入, batch2 再落
+  rules: [版本钉 workspace.dependencies, Cargo.lock 提交, 新依赖只进边缘 crate, core/caps/types/log 保持零外部依赖]
+
+cards:
+  - card_id: M1.5-001
+    upstream_group: packages/settings + packages/credentials + packages/util/workspace-path
+    target_crate: harness-settings (new) + harness-storage (new)
+    priority: P0
+    invariants: [1, 2, 3]
+    acceptance:
+      - settings: 分层设置 (default<user<workspace) 合并/校验/脱敏(redact 对照 settings/src/redact.ts), 纯 std 注入 IO
+      - credentials: 凭据引用类型 (env var 名引用, 永不存明文值入日志/错误), 对照 credentials/src/api-key.ts+types.ts
+      - storage: workspace 实体+非会话 KV hub (内存+Jsonl/文件经 FsCap), SafePath 约束
+      - 单测覆盖合并优先级/脱敏/引用解析失败 fail-closed
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core]
+    known_differences:
+      - "harness-settings 使用纯 std JSON-shaped SettingValue 与静态 SettingSchema 替代 DSH 的 Schemastery 运行时与 Cordis SettingsForms 热重载/遗留 settings.yaml 迁移"
+      - "harness-settings 凭据解析仅支持只读 env/dotenv 引用 (CredentialRef + 注入 EnvLookup), 未实现 DSH credentials-local 的磁盘加密凭据文件写入/文件监听/OAuth GrantRecord"
+      - "本地 upstream/dsh/packages/ 未检出 workspace/ 与 storage/ 源码目录, harness-storage 依据 plan §3 与 util/workspace-path + bundle/base/cordis.patch.yml 落地非会话 KV hub (Memory + JsonlKvBackend 经 FsCap) 与 SafePath 约束的 WorkspaceRegistry"
+  - card_id: M1.5-002
+    upstream_group: packages/bundle + packages/preset
+    target_crate: harness-config (new, 唯一 yaml-rust2 依赖方)
+    priority: P0
+    invariants: [2, 3]
+    acceptance:
+      - cordis.yml/cordis.patch.yml 文本解析 -> PresetDefinition/EntryGroup (对照 bundle/base/cordis.patch.yml 真实样本)
+      - 多层 patch 合成: base+patch 按 id 合并/覆盖/disabled, 顺序确定
+      - cordis:include 文件包含经注入 reader, 环包含报错; !!js 表达式显式拒绝(结构化错误, 登记差异)
+      - 输入限额: >1MiB/深度>64/alias 过量 拒绝; 解析错误结构化五字段
+      - 解析结果接 M1-001 Loader::plan 拓扑校验集成测试
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core]
+    known_differences:
+      - "显式拒绝 YAML !!js 表达式标签并返回五字段结构化 HarnessError (不内嵌 JS 求值器; DSH vendor/include 以 { __jsExpr } 在运行期由 Loader 求值)"
+      - "新增静态安全限额: 单文件 <=1MiB、嵌套深度 <=64、alias 引用 <=64 且展开总节点 <=65536、cordis:include 嵌套深度 <=16 且强制 SafePath 相对路径防逃逸 (DSH 仅校验 URL/文件扩展名)"
+      - "cordis:include 仅做同步静态展开与单向 patch 合成, 未实现 DSH Include 的运行期文件监听、journal 写回与双向三路合并 (reconcile/routeJournal)"
+      - "YAML 解析结果中所有行默认 declared_caps=[] 与 grants=[] (不变式 #2), 不允许配置文件静默授予宿主权限"
+  - card_id: M1.5-003
+    upstream_group: packages/core + packages/interaction
+    target_crate: harness-cli (host/tools 模块) + harness-caps LiveHost
+    priority: P0
+    invariants: [1, 2, 3, 4]
+    acceptance:
+      - LiveHost: 真实 FsCap/ClockCap/ProcessCap 实现 (仅 harness-cli/caps host 层, core 零直接 IO 不变)
+      - 编码工具: fs_read/fs_write/fs_edit/shell, 全部声明 caps, SafePath 工作区约束, shell 超时+输出截断, 未授权拦截本体不执行
+      - 端到端: MockProvider 脚本驱动真实临时目录编码任务 (写文件->读回->shell 验证), 日志先于模型可见
+      - 路径逃逸 (../, 绝对路径, 符号链接) 拒绝单测
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core]
+    known_differences:
+      - "LiveHost::run 为纯 std 同步子进程执行 (env_clear + 仅透传 PATH + 显式 spec.env + 超时 kill + 输出截断), 未引入 OS 级沙盒后端 (bwrap/Landlock/Seatbelt) 与持久 PTY (排在 M2)"
+      - "LiveHost 通过逐段 symlink_metadata + canonicalize 前缀校验在纯 std 下拒绝所有符号链接与工作区逃逸 (未依赖平台私有 openat2/O_NOFOLLOW 常量)"
+      - "编码工具 fs_read/fs_write/fs_edit/shell 采用纯 std ToolInput (Map 或 JSON 对象文本), 暂未引入完整 JSON Schema 参数校验与 DSH tool-fs-search glob/grep 发现工具"

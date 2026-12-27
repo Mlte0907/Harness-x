@@ -76,17 +76,36 @@ pub struct ProcessSpec {
     pub cwd: Option<SafePath>,
     /// Explicit environment variables (never populated with ambient secrets by default).
     pub env: BTreeMap<String, String>,
+    /// Optional execution timeout in milliseconds (host applies its default when `None`).
+    pub timeout_ms: Option<u64>,
+    /// Optional per-stream output byte cap (host applies its default when `None`).
+    pub max_output_bytes: Option<usize>,
 }
 
 impl ProcessSpec {
-    /// Construct a minimal subprocess specification with empty `args`, `cwd = None`, `env = {}`.
+    /// Construct a minimal subprocess specification with empty `args`, `cwd = None`, `env = {}`,
+    /// and host-default timeout/output limits.
     pub fn new(program: impl Into<String>) -> Self {
         Self {
             program: program.into(),
             args: Vec::new(),
             cwd: None,
             env: BTreeMap::new(),
+            timeout_ms: None,
+            max_output_bytes: None,
         }
+    }
+
+    /// Set a per-invocation execution timeout in milliseconds.
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = Some(timeout_ms);
+        self
+    }
+
+    /// Set a per-stream maximum output size in bytes before truncation.
+    pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
+        self.max_output_bytes = Some(max_output_bytes);
+        self
     }
 }
 

@@ -1,0 +1,12 @@
+[package]
+name = "harness-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bounded YAML 1.2 cordis.yml/cordis.patch.yml parser, multi-layer patch composer, injected cordis:include expander, and harness-cordis Loader::plan bridge for HarnessX."
+
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-caps = { path = "../harness-caps" }
+harness-cordis = { path = "../harness-cordis" }
+yaml-rust2 = { workspace = true }

@@ -1,0 +1,10 @@
+[package]
+name = "harness-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Workspace entities and non-session KV storage hub/backends over injected FsCap and SafePath (pure std) for HarnessX."
+
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-caps = { path = "../harness-caps" }

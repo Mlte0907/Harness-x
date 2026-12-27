@@ -7,6 +7,9 @@ members = [
     "crates/harness-cordis",
     "crates/harness-llm",
     "crates/harness-core",
+    "crates/harness-settings",
+    "crates/harness-storage",
+    "crates/harness-config",
     "crates/harness-cli",
 ]
 
@@ -14,3 +17,6 @@ members = [
 version = "0.1.0-dev.1"
 edition = "2021"
 license = "MIT"
+
+[workspace.dependencies]
+yaml-rust2 = "0.13"
