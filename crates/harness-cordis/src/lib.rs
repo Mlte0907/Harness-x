@@ -18,6 +18,8 @@
 //!   - `upstream/dsh/vendor/cordis/src/events.ts` (`DispatchMode`, `isBailed`, `EventOptions`,
 //!     `EventsService`, built-in lifecycle events)
 //!   - `upstream/dsh/vendor/cordis/src/utils.ts` (`DisposableList`, `normalizeServiceName`)
+//!   - `upstream/dsh/vendor/loader/src/index.ts` & `config/{entry,group,tree,utils}.ts` (`Loader`,
+//!     `Entry`, `EntryGroup`, `EntryTree.sep`, static entry validation & inject merging)
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/packages.txt:15-30` (`caps = []` deny-by-default, explicit `Grant`)
 //!   - `upstream/blood-guide/effects.txt:5-63` (`needs`/`provide`, LIFO `defer`/`errdefer`)
@@ -49,6 +51,7 @@
 pub mod context;
 pub mod events;
 pub mod fiber;
+pub mod loader;
 pub mod reflect;
 pub mod registry;
 mod runtime;
@@ -64,6 +67,7 @@ pub use fiber::{
     run_disposable, run_disposables_reverse, Disposable, EffectMeta, EffectScope, FiberHandle,
     FiberId, FiberState,
 };
+pub use loader::{Entry, EntryGroup, EntryNode, Loader, ENTRY_ID_SEP};
 pub use reflect::{locate, ReflectService};
 pub use registry::{FnPlugin, Inject, Plugin, PluginRuntimeInfo, RegistryService};
 pub use service::{Service, ServiceMeta};

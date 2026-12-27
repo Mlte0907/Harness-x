@@ -1,0 +1,67 @@
+# M1 首批任务卡（2026-12-27 主人授权进 M1，今日 agy 批次）
+# 基线: DSH 0.4.0rc1 (tag dsh-v0.4.0-rc.1) @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+# M1 定义: plan §6 harness-core agent loop+工具注册表; harness-llm; interaction 审批;
+#   preset/bundle; CLI; 阶段末发 0.1.0。本批先 P0 脊柱前两块，后续批次再 llm/preset/cli。
+# 分工: agy 写 / Muse 审 / Gemini 最高模型复核; P0 模块低档复核不放行（AGENTS.md §2），
+#   主人已批准 flash 降档推送先例，档位如实标注。
+# LOC: 见 docs/loc-inventory.md（sparse 已检出部分口径，未检出组待扩 sparse 后补）
+cards:
+  - card_id: M1-001
+    upstream_group: vendor/loader + vendor/cordis (registry/fiber)
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-cordis
+    priority: P0
+    invariants: [2, 3, 4]
+    acceptance:
+      - "Loader 入口树子集: Entry/EntryGroup 静态条目（id/name/inject 依赖声明/declared_caps），对照 vendor/loader/src/config/entry.ts、group.ts、tree.ts、index.ts Loader 类；JS 动态 import/ModuleLoader（internal.ts、resolve.ts）暂不移植并登记 known_differences"
+      - "拓扑排序加载（cordis-subset.md §9 已定策略）: 按 Inject 依赖 DAG 排序后依次 mount，依赖先于被依赖者；循环依赖排序期结构化报错并指出环路成员，不靠运行时 PENDING 等待"
+      - "缺依赖: 排序/挂载期结构化 HarnessError(NotFound) 指明缺失服务与索要方，不静默降级、不部分启动后悬挂"
+      - "失败回滚: 任一条目 mount 失败，已挂载条目逆序 dispose，服务注册表回到加载前状态（不变式 4）"
+      - "能力单调衰减延续 M0-batch2-fix B1: loader 授予条目的 caps 不得超过父 gate，越权 CapabilityDenied 且该条目不 apply"
+      - "卸载: 逆序 dispose 全部条目且幂等，二次 unload 无副作用"
+      - "单测: 拓扑序/环检/缺依赖/中途失败回滚/越权拒绝/逆序卸载；cargo test -p harness-cordis 通过；零外部依赖纯 std"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline]
+    known_differences:
+      - "JS 动态 import / ModuleLoader（vendor/loader/src/internal.ts、resolve.ts、EntryTree.import、unwrapExports）与 cordis: builtin 映射暂不移植；Rust 侧以静态 Entry 持有 Arc<dyn Plugin> 替代（own-design）"
+      - "按 docs/cordis-subset.md §9 在排序/加载期以 Kahn 拓扑排序严格拒绝循环依赖（InvalidInput 并列出环路成员）与缺失依赖（NotFound 并指明缺失服务与索要方），不沿用上游异步 FiberState.PENDING 等待或热重载（Entry.update / _commitVolatile / loader/volatile-update / loader/patch-context / EntryTree.commit 持久化写回）"
+      - "YAML !!js 表达式求值（config/utils.ts evaluate/interpolate）、SourceLocation 源码行列追踪（traceValidation/relocate）及文件驱动增量对账（EntryGroup.update/create/remove）本批暂不移植"
+      - "新增 Blood 纪律字段 Entry.declared_caps / Entry.grants（默认 caps=[]），在 Loader::load() 前置与挂载期双重校验能力单调衰减且失败逆序回滚（own-design，不变式 2/4）"
+  - card_id: M1-002
+    upstream_group: packages/core/tools
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-core
+    priority: P0
+    invariants: [1, 2, 3]
+    acceptance:
+      - "新建 crate harness-core（workspace member），工具注册表子集: ToolDefinition（name/description/declared_caps）注册/注销/查询/重名拒绝，对照 packages/core/tools/src/contracts.ts:57 ToolDefinition、registry.ts:17 ToolRegistry、index.ts:107 ToolsService"
+      - "工具派发: 按名 dispatch，工具不存在结构化错误（对照 contracts.ts:407 ToolNotFoundError）；执行结果成功/失败二分（对照 contracts.ts:456,469,480 ToolExecutionResult）"
+      - "门禁: 工具 declared_caps 未获 Grant 时 dispatch 被拦截返回 CapabilityDenied 且工具本体不执行（不变式 2，M1 验收『未授权工具必被拦截』）；已授权才执行"
+      - "pre/post 决策子集: PreToolDecision/PostToolDecision 守卫链（对照 contracts.ts:491,502,527 ToolGuard），守卫拒绝时工具不执行并返回拒绝理由"
+      - "日志衔接（不变式 1）: 每次 dispatch 的调用与结果经注入的 sink/回调落记录（own-design 标注，不直接 IO），被拦截调用同样留痕"
+      - "JSON schema/参数校验（schema.ts、json-schema.ts）与 batch 并行（batch.ts、pipeline.ts 全量）本批暂不移植，登记 known_differences；参数以不透明字符串/结构化值传递并标注"
+      - "单测: 注册/重名/注销/不存在/未授权拦截/授权执行/守卫拒绝/留痕；cargo test --workspace 通过；零外部依赖纯 std，生产代码零直接 fs/时间/进程/网络"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline]
+    known_differences:
+      - "JSON Schema / 参数与输出 schema 校验（packages/core/tools/src/schema.ts、json-schema.ts、ToolOutputDefinition）本批暂不移植；参数以纯 std ToolInput（Text 不透明字符串 / Map 结构化键值）传递，输出以纯 std ToolExecutionSuccess{value, content, concludes_turn} 表达（own-design）"
+      - "批量并行调度与完整异步流水线（batch.ts executeToolBatch、pipeline.ts AbortSignal 融合 / ToolStep / deferContext / projectContent / finalizeContent / resolveHost 多主机路由）本批暂不移植；当前提供同步单次 ToolsService::dispatch() 子集"
+      - "作用域分层与多根组合（dsh-scope ScopedLayers、include、restrict、setRoot、setHosts、ToolGuidance 系统提示注入、presentCall/presentResult UI 投影）本批暂不移植；ToolsService 当前为单层注册表 + 精确 Disposable 注销 + Cordis Service 注册"
+      - "PreToolDecision::Ask 在审批通道未接入前按上游 pipeline.ts:552 与 Blood fail-closed 纪律拒绝并返回 APPROVAL_UNAVAILABLE；所有调用（含未知工具/CapabilityDenied/策略与守卫拦截）均经注入 ToolLogSink（MemoryToolSink/FnToolSink，own-design，零直接 IO）留痕"
+required_reading:
+  dsh_source:
+    - upstream/dsh/vendor/loader/src/index.ts
+    - upstream/dsh/vendor/loader/src/config/{entry,group,tree,utils}.ts
+    - upstream/dsh/vendor/cordis/src/{registry,fiber,context}.ts
+    - upstream/dsh/packages/core/tools/src/{contracts,registry,index}.ts
+    - docs/cordis-subset.md  # §9 M1 加载策略
+  rust_side:
+    - AGENTS.md
+    - docs/harnessx-plan-v3.md  # §3 P0 表、§6 M1
+    - docs/blood-design.md
+    - crates/harness-cordis/src/lib.rs
+    - crates/harness-caps/src/lib.rs
+  blood_source:
+    - upstream/blood-guide/{overview,effects,ownership,packages,testing,traps,style}.txt
+provenance_acceptance:
+  - "每个新模块 lib.rs 顶部注释标注对照 DSH 原文件路径 + Blood 出处"
+  - "无出处或现编 API = 打回；自有设计显式标注 own-design 并说明理由"
+  - "known_differences 交卡时回填本文件"
