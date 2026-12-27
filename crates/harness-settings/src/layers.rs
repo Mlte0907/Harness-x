@@ -284,6 +284,23 @@ fn edit_node(
     let Some((head, rest)) = path.split_first() else {
         return Ok(replacement);
     };
+    if replacement.is_none() {
+        let Some(SettingValue::Object(mut map)) = input else {
+            return Ok(input);
+        };
+        if !map.contains_key(head) {
+            return Ok(Some(SettingValue::Object(map)));
+        }
+        if rest.is_empty() {
+            map.remove(head);
+        } else {
+            let child_in = map.remove(head);
+            if let Some(val) = edit_node(child_in, rest, None)? {
+                map.insert(head.clone(), val);
+            }
+        }
+        return Ok(Some(SettingValue::Object(map)));
+    }
     let mut map = match input {
         Some(SettingValue::Object(m)) => m,
         _ => BTreeMap::new(),

@@ -369,3 +369,131 @@ fn extract_agent_presets_and_nested_group_patch_composition() {
     assert_eq!(err.code, ErrorCode::InvalidInput);
     assert!(err.found.contains("cyclic"));
 }
+
+#[test]
+fn b3_yaml_chained_alias_depth_bypass_and_pre_clone_node_budget_rejected() {
+    // Repro: chained aliases construct expanded nesting depth 82 (> default max_depth=64)
+    // while every individual anchor stays well below depth 64 during parsing.
+    let nested_10 = |inner: &str| format!("{}{}{}", "[".repeat(10), inner, "]".repeat(10));
+    let nested_21 = |inner: &str| format!("{}{}{}", "[".repeat(21), inner, "]".repeat(21));
+    let depth_82_yaml = format!(
+        "a: &a {}\nb: &b {}\nc: &c {}\nd: &d {}\ne: &e {}\nf: &f {}\ng: {}\n",
+        nested_10("1"),
+        nested_10("*a"),
+        nested_10("*b"),
+        nested_10("*c"),
+        nested_10("*d"),
+        nested_10("*e"),
+        nested_21("*f"), // root map (1) + 21 seqs + height(f)=60 => 82 > 64
+    );
+    let err = parse_yaml_bounded("alias-depth-82.yml", &depth_82_yaml, YamlLimits::default())
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    assert!(err.found.contains("depth"));
+    assert!(!err.expected.is_empty());
+    assert!(!err.location.is_empty());
+    assert!(!err.fix_hint.is_empty());
+
+    // Exact boundary check: depth 64 via alias succeeds; depth 65 via alias fails.
+    let nested_n = |n: usize, inner: &str| format!("{}{}{}", "[".repeat(n), inner, "]".repeat(n));
+    let depth_64_yaml = format!(
+        "a: &a {}\nb: {}\n",
+        nested_n(30, "1"),
+        nested_n(33, "*a"), // root map (1) + 33 + 30 = 64 <= 64
+    );
+    assert!(parse_yaml_bounded("alias-depth-64.yml", &depth_64_yaml, YamlLimits::default()).is_ok());
+
+    let depth_65_yaml = format!(
+        "a: &a {}\nb: {}\n",
+        nested_n(30, "1"),
+        nested_n(34, "*a"), // root map (1) + 34 + 30 = 65 > 64
+    );
+    let err65 =
+        parse_yaml_bounded("alias-depth-65.yml", &depth_65_yaml, YamlLimits::default())
+            .unwrap_err();
+    assert_eq!(err65.code, ErrorCode::InvalidInput);
+    assert!(err65.found.contains("depth"));
+
+    // Node budget check rejects over-budget alias before cloning the anchored subtree.
+    let items: Vec<&str> = (0..80).map(|_| "\"x\"").collect();
+    let pre_clone_yaml = format!("a: &a [{}]\nb: *a\n", items.join(", "));
+    let tight = YamlLimits {
+        max_expanded_nodes: 120,
+        ..YamlLimits::default()
+    };
+    let budget_err = parse_yaml_bounded("alias-budget.yml", &pre_clone_yaml, tight).unwrap_err();
+    assert_eq!(budget_err.code, ErrorCode::InvalidInput);
+    assert!(budget_err.found.contains("node expansion exceeded limit"));
+}
+
+#[test]
+fn b4_cordis_include_diamond_dag_and_entry_budget_rejected() {
+    // 1. Diamond DAG exponential blowup: l0 -> 2x l1 -> ... -> 2x l10 (depth 10 <= 16, acyclic,
+    //    but 2 + 4 + ... + 1024 = 2046 total includes > MAX_TOTAL_INCLUDES=128).
+    let mut diamond = MemoryConfigReader::new();
+    for level in 0..10usize {
+        let next = format!("l{}.yml", level + 1);
+        let body = format!(
+            "- name: cordis:include\n  config:\n    path: {next}\n- name: cordis:include\n  config:\n    path: {next}\n"
+        );
+        diamond = diamond.with_file(format!("l{level}.yml"), body).unwrap();
+    }
+    diamond = diamond
+        .with_file("l10.yml", "- id: leaf\n  name: '@deepseek-ai/leaf'\n")
+        .unwrap();
+
+    let diamond_err = load_and_expand(
+        &SafePath::new("l0.yml").unwrap(),
+        &diamond,
+        YamlLimits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(diamond_err.code, ErrorCode::InvalidInput);
+    assert!(diamond_err.found.contains("include expansion budget exceeded"));
+    assert!(!diamond_err.expected.is_empty());
+    assert!(!diamond_err.location.is_empty());
+    assert!(!diamond_err.fix_hint.is_empty());
+
+    // 2. Wide entry fan-out exceeding MAX_TOTAL_EXPANDED_ENTRIES (4096) within include count budget.
+    let mut wide_leaf = String::new();
+    for i in 0..250usize {
+        wide_leaf.push_str(&format!("- id: e{i}\n  name: '@deepseek-ai/leaf'\n"));
+    }
+    let mut root_wide = String::new();
+    for _ in 0..20usize {
+        root_wide.push_str("- name: cordis:include\n  config:\n    path: wide.yml\n");
+    }
+    let wide_reader = MemoryConfigReader::new()
+        .with_file("root.yml", root_wide)
+        .unwrap()
+        .with_file("wide.yml", wide_leaf)
+        .unwrap();
+    let entry_err = load_and_expand(
+        &SafePath::new("root.yml").unwrap(),
+        &wide_reader,
+        YamlLimits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(entry_err.code, ErrorCode::InvalidInput);
+    assert!(entry_err.found.contains("expanded entry budget exceeded"));
+    assert!(!entry_err.expected.is_empty());
+    assert!(!entry_err.location.is_empty());
+    assert!(!entry_err.fix_hint.is_empty());
+
+    // 3. Normal small DAG reusing a shared file within budget still succeeds.
+    let small_dag = MemoryConfigReader::new()
+        .with_file(
+            "root.yml",
+            "- name: cordis:include\n  config:\n    path: shared.yml\n- name: cordis:include\n  config:\n    path: shared.yml\n",
+        )
+        .unwrap()
+        .with_file("shared.yml", "- name: '@deepseek-ai/shared'\n")
+        .unwrap();
+    let ok = load_and_expand(
+        &SafePath::new("root.yml").unwrap(),
+        &small_dag,
+        YamlLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(ok.len(), 2);
+}

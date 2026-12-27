@@ -18,6 +18,70 @@ use crate::yaml_safe::YamlLimits;
 
 /// Maximum nested `cordis:include` recursion depth.
 pub const MAX_INCLUDE_DEPTH: usize = 16;
+/// Maximum total `cordis:include` expansions across an entire DAG (guards against diamond blowup).
+pub const MAX_TOTAL_INCLUDES: usize = 128;
+/// Maximum total materialized entries across an entire expanded `cordis:include` graph.
+pub const MAX_TOTAL_EXPANDED_ENTRIES: usize = 4_096;
+
+struct ExpandBudget {
+    max_includes: usize,
+    max_entries: usize,
+    total_includes: usize,
+    total_entries: usize,
+}
+
+impl ExpandBudget {
+    fn new() -> Self {
+        Self {
+            max_includes: MAX_TOTAL_INCLUDES,
+            max_entries: MAX_TOTAL_EXPANDED_ENTRIES,
+            total_includes: 0,
+            total_entries: 0,
+        }
+    }
+
+    fn consume_include(
+        &mut self,
+        target: &SafePath,
+        current_path: &SafePath,
+    ) -> Result<(), HarnessError> {
+        self.total_includes = self.total_includes.saturating_add(1);
+        if self.total_includes > self.max_includes {
+            return Err(HarnessError::new(
+                ErrorCode::InvalidInput,
+                format!("total cordis:include expansions <= {}", self.max_includes),
+                format!(
+                    "total cordis:include expansion budget exceeded ({} > {}) at `{target}`",
+                    self.total_includes, self.max_includes
+                ),
+                format!(
+                    "harness-config::include::expand ({current_path}) (upstream: vendor/include/src/index.ts)"
+                ),
+                "reduce repeated or fan-out `cordis:include` references",
+            ));
+        }
+        Ok(())
+    }
+
+    fn consume_entry(&mut self, current_path: &SafePath) -> Result<(), HarnessError> {
+        self.total_entries = self.total_entries.saturating_add(1);
+        if self.total_entries > self.max_entries {
+            return Err(HarnessError::new(
+                ErrorCode::InvalidInput,
+                format!("total expanded cordis entries <= {}", self.max_entries),
+                format!(
+                    "total expanded entry budget exceeded ({} > {}) in `{current_path}`",
+                    self.total_entries, self.max_entries
+                ),
+                format!(
+                    "harness-config::include::expand ({current_path}) (upstream: vendor/include/src/index.ts)"
+                ),
+                "reduce fan-out or split oversized `cordis:include` entry graphs",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Injected configuration file reader trait (Invariant #3: zero direct `std::fs`).
 pub trait ConfigReader: Send + Sync {
@@ -91,7 +155,8 @@ pub fn load_and_expand(
     let content = reader.read_config(root_path)?;
     let entries = parse_entries_yaml(root_path.as_str(), &content, limits)?;
     let mut stack = vec![root_path.clone()];
-    expand_entries_recursive(entries, root_path, reader, limits, &mut stack)
+    let mut budget = ExpandBudget::new();
+    expand_entries_recursive(entries, root_path, reader, limits, &mut stack, &mut budget)
 }
 
 /// Recursively expand `cordis:include` entries in an already-parsed entry list relative to
@@ -103,7 +168,8 @@ pub fn expand_includes(
     limits: YamlLimits,
 ) -> Result<Vec<ConfigEntry>, HarnessError> {
     let mut stack = vec![current_path.clone()];
-    expand_entries_recursive(entries, current_path, reader, limits, &mut stack)
+    let mut budget = ExpandBudget::new();
+    expand_entries_recursive(entries, current_path, reader, limits, &mut stack, &mut budget)
 }
 
 fn is_include_entry(entry: &ConfigEntry) -> bool {
@@ -134,6 +200,7 @@ fn expand_entries_recursive(
     reader: &dyn ConfigReader,
     limits: YamlLimits,
     stack: &mut Vec<SafePath>,
+    budget: &mut ExpandBudget,
 ) -> Result<Vec<ConfigEntry>, HarnessError> {
     let mut out = Vec::with_capacity(entries.len());
 
@@ -185,6 +252,7 @@ fn expand_entries_recursive(
                     "flatten nested `cordis:include` chains",
                 ));
             }
+            budget.consume_include(&target, current_path)?;
 
             let included_text = reader.read_config(&target)?;
             let mut included_entries =
@@ -200,18 +268,31 @@ fn expand_entries_recursive(
             }
 
             stack.push(target.clone());
-            let expanded_children =
-                expand_entries_recursive(included_entries, &target, reader, limits, stack)?;
+            let expanded_children = expand_entries_recursive(
+                included_entries,
+                &target,
+                reader,
+                limits,
+                stack,
+                budget,
+            )?;
             stack.pop();
 
             out.extend(expanded_children);
             continue;
         }
 
+        budget.consume_entry(current_path)?;
         if entry.group {
             if let Some(children) = entry.children.take() {
-                let expanded_children =
-                    expand_entries_recursive(children, current_path, reader, limits, stack)?;
+                let expanded_children = expand_entries_recursive(
+                    children,
+                    current_path,
+                    reader,
+                    limits,
+                    stack,
+                    budget,
+                )?;
                 entry.children = Some(expanded_children);
             }
         }

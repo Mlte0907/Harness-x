@@ -59,6 +59,7 @@ pub fn relative_directory_under(root: &str, path: &str) -> Option<String> {
     let caseless = is_windows_prefix(&prefix);
     let under = if caseless {
         filtered.len() >= prefix.len()
+            && filtered.is_char_boundary(prefix.len())
             && filtered[..prefix.len()].eq_ignore_ascii_case(&prefix)
     } else {
         filtered.starts_with(&prefix)
@@ -66,7 +67,7 @@ pub fn relative_directory_under(root: &str, path: &str) -> Option<String> {
     if !under {
         return None;
     }
-    let rel = filtered[prefix.len()..].trim_end_matches('/');
+    let rel = filtered.get(prefix.len()..)?.trim_end_matches('/');
     if rel.is_empty() {
         return None;
     }
@@ -440,5 +441,59 @@ mod tests {
 
         assert!(reg.delete(&ws_id).unwrap());
         assert_eq!(reg.get(&ws_id).unwrap(), None);
+    }
+
+    #[test]
+    fn b2_kv_parse_flat_string_object_rejects_malformed_unicode_escapes_without_panic() {
+        for bad in [
+            r#"{"op":"set","k":"k1","v":"\u中a"}"#,
+            r#"{"op":"set","k":"k1","v":"\u00中"}"#,
+            r#"{"op":"set","k":"k1","v":"\u🚀"}"#,
+            r#"{"op":"set","k":"k1","v":"\u+123"}"#,
+            r#"{"op":"set","k":"k1","v":"\uD83D\u中a"}"#,
+            r#"{"op":"set","k":"k1","v":"\uD83D\u+E80"}"#,
+        ] {
+            let err = parse_flat_string_object(bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::CorruptLog);
+        }
+
+        // Also exercise through JsonlKvBackend replay path.
+        let sim = Arc::new(SimHost::new(0));
+        let backend = JsonlKvBackend::new(Arc::clone(&sim), SafePath::new("storages").unwrap());
+        let dom = StorageDomain::new("corrupt").unwrap();
+        let path = backend.domain_path(&dom).unwrap();
+        harness_caps::FsCap::write_string(
+            sim.as_ref(),
+            &path,
+            "{\"op\":\"set\",\"k\":\"k1\",\"v\":\"\\u中a\"}\n",
+        )
+        .unwrap();
+        let err = backend
+            .get(&dom, &StorageKey::new("k1").unwrap())
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::CorruptLog);
+
+        // Valid unicode & surrogate pair still decodes cleanly.
+        let ok = parse_flat_string_object(r#"{"v":"\u0041\uD83D\uDE80"}"#).unwrap();
+        assert_eq!(ok.get("v").map(String::as_str), Some("A🚀"));
+    }
+
+    #[test]
+    fn b2_relative_directory_under_handles_multibyte_utf8_prefix_boundary_without_panic() {
+        // `prefix = "C:/work/"` has byte length 8, which lands inside the second `'中'` in `"C:/中中中/sub"`.
+        assert_eq!(relative_directory_under("C:/work", "C:/中中中/sub"), None);
+        assert_eq!(
+            relative_directory_under("C:\\work", "C:\\🚀abc\\sub"),
+            None
+        );
+        // Valid Windows case-insensitive prefix matching and UTF-8 root continue to work.
+        assert_eq!(
+            relative_directory_under("C:/work", "c:/WORK/packages/core/"),
+            Some("packages/core".to_owned())
+        );
+        assert_eq!(
+            relative_directory_under("C:/中文", "c:/中文/sub"),
+            Some("sub".to_owned())
+        );
     }
 }

@@ -110,13 +110,38 @@ impl ConfigValue {
         }
     }
 
-    /// Count total AST nodes in this subtree (used to bound alias expansion fan-out).
-    fn node_count(&self) -> usize {
-        match self {
-            Self::Seq(items) => 1 + items.iter().map(Self::node_count).sum::<usize>(),
-            Self::Map(map) => 1 + map.values().map(Self::node_count).sum::<usize>(),
-            _ => 1,
+    /// Iteratively compute `(total_nodes, container_height)` for this subtree so alias
+    /// expansion can validate both depth and node budget before cloning.
+    /// Scalars have `container_height == 0`; empty or scalar-only sequences/mappings have `1`.
+    fn subtree_metrics(&self) -> (usize, usize) {
+        let mut nodes: usize = 0;
+        let mut max_container_depth: usize = 0;
+        let mut stack: Vec<(&ConfigValue, usize)> = vec![(self, 0)];
+        while let Some((val, depth)) = stack.pop() {
+            nodes = nodes.saturating_add(1);
+            match val {
+                Self::Seq(items) => {
+                    let next_depth = depth.saturating_add(1);
+                    if next_depth > max_container_depth {
+                        max_container_depth = next_depth;
+                    }
+                    for item in items {
+                        stack.push((item, next_depth));
+                    }
+                }
+                Self::Map(map) => {
+                    let next_depth = depth.saturating_add(1);
+                    if next_depth > max_container_depth {
+                        max_container_depth = next_depth;
+                    }
+                    for v in map.values() {
+                        stack.push((v, next_depth));
+                    }
+                }
+                _ => {}
+            }
         }
+        (nodes, max_container_depth)
     }
 
     fn key_string(&self) -> Option<String> {
@@ -216,13 +241,19 @@ enum Frame {
     },
 }
 
+struct AnchoredValue {
+    value: ConfigValue,
+    node_count: usize,
+    height: usize,
+}
+
 struct BoundedLoader {
     source_name: String,
     limits: YamlLimits,
     docs: Vec<ConfigValue>,
     stack: Vec<Frame>,
     root_value: Option<ConfigValue>,
-    anchors: BTreeMap<usize, ConfigValue>,
+    anchors: BTreeMap<usize, AnchoredValue>,
     alias_count: usize,
     expanded_nodes: usize,
     error: Option<HarnessError>,
@@ -319,7 +350,15 @@ impl BoundedLoader {
         mark: Marker,
     ) -> Result<(), HarnessError> {
         if anchor_id > 0 {
-            self.anchors.insert(anchor_id, value.clone());
+            let (node_count, height) = value.subtree_metrics();
+            self.anchors.insert(
+                anchor_id,
+                AnchoredValue {
+                    value: value.clone(),
+                    node_count,
+                    height,
+                },
+            );
         }
         let loc = self.loc(mark);
         match self.stack.last_mut() {
@@ -456,7 +495,7 @@ impl BoundedLoader {
                         "inline repeated YAML fragments instead of excessive aliases",
                     ));
                 }
-                let Some(target) = self.anchors.get(&id).cloned() else {
+                let Some(anchored) = self.anchors.get(&id) else {
                     return Err(HarnessError::new(
                         ErrorCode::InvalidInput,
                         "YAML alias referring to a preceding anchor",
@@ -468,8 +507,31 @@ impl BoundedLoader {
                         "define the YAML `&anchor` before referencing it with `*alias`",
                     ));
                 };
-                let added_nodes = target.node_count();
+                let added_nodes = anchored.node_count;
+                let target_height = anchored.height;
+                let combined_depth = self.stack.len().saturating_add(target_height);
+                if combined_depth > self.limits.max_depth {
+                    return Err(HarnessError::new(
+                        ErrorCode::InvalidInput,
+                        format!("YAML nesting depth <= {}", self.limits.max_depth),
+                        format!(
+                            "alias expansion nesting depth exceeded {} ({} + {} = {})",
+                            self.limits.max_depth,
+                            self.stack.len(),
+                            target_height,
+                            combined_depth
+                        ),
+                        self.loc(mark),
+                        "reduce nested YAML alias chains so expanded depth stays within limit",
+                    ));
+                }
                 self.bump_nodes(added_nodes, mark)?;
+                let target = self
+                    .anchors
+                    .get(&id)
+                    .expect("verified anchor exists")
+                    .value
+                    .clone();
                 self.push_value(target, 0, mark)
             }
         }

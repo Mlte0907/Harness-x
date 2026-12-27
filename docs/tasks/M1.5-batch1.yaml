@@ -50,7 +50,7 @@ cards:
       - cordis.yml/cordis.patch.yml 文本解析 -> PresetDefinition/EntryGroup (对照 bundle/base/cordis.patch.yml 真实样本)
       - 多层 patch 合成: base+patch 按 id 合并/覆盖/disabled, 顺序确定
       - cordis:include 文件包含经注入 reader, 环包含报错; !!js 表达式显式拒绝(结构化错误, 登记差异)
-      - 输入限额: >1MiB/深度>64/alias 过量 拒绝; 解析错误结构化五字段
+      - 输入限额: ">1MiB/深度>64/alias 过量 拒绝; 解析错误结构化五字段"
       - 解析结果接 M1-001 Loader::plan 拓扑校验集成测试
     forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core]
     known_differences:

@@ -462,6 +462,24 @@ pub(crate) fn parse_flat_string_object(input: &str) -> Result<BTreeMap<String, S
         )
     };
 
+    let parse_hex4 = |pos: &mut usize, found_msg: &str| -> Result<u16, HarnessError> {
+        let Some(raw) = bytes.get(*pos..*pos + 4) else {
+            return Err(err(*pos, "4 hex digits", "truncated \\u"));
+        };
+        let mut val: u16 = 0;
+        for &b in raw {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err(err(*pos, "4 hex digits", found_msg)),
+            };
+            val = (val << 4) | digit;
+        }
+        *pos += 4;
+        Ok(val)
+    };
+
     let parse_str = |pos: &mut usize| -> Result<String, HarnessError> {
         skip_ws(pos);
         if bytes.get(*pos) != Some(&b'"') {
@@ -491,20 +509,13 @@ pub(crate) fn parse_flat_string_object(input: &str) -> Result<BTreeMap<String, S
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            if *pos + 4 > bytes.len() {
-                                return Err(err(*pos, "4 hex digits", "truncated \\u"));
-                            }
-                            let hi = u16::from_str_radix(&input[*pos..*pos + 4], 16)
-                                .map_err(|_| err(*pos, "4 hex digits", "invalid hex"))?;
-                            *pos += 4;
+                            let hi = parse_hex4(pos, "invalid hex")?;
                             if (0xD800..=0xDBFF).contains(&hi) {
-                                if !bytes[*pos..].starts_with(b"\\u") || *pos + 6 > bytes.len() {
+                                if !bytes[*pos..].starts_with(b"\\u") {
                                     return Err(err(*pos, "low surrogate", "unpaired high surrogate"));
                                 }
                                 *pos += 2;
-                                let lo = u16::from_str_radix(&input[*pos..*pos + 4], 16)
-                                    .map_err(|_| err(*pos, "4 hex digits", "invalid low surrogate"))?;
-                                *pos += 4;
+                                let lo = parse_hex4(pos, "invalid low surrogate")?;
                                 if !(0xDC00..=0xDFFF).contains(&lo) {
                                     return Err(err(*pos, "low surrogate range", "out of range"));
                                 }

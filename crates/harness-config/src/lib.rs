@@ -42,7 +42,7 @@ pub use bridge::{
 };
 pub use include::{
     expand_includes, load_and_expand, ConfigReader, FsCapConfigReader, MemoryConfigReader,
-    MAX_INCLUDE_DEPTH,
+    MAX_INCLUDE_DEPTH, MAX_TOTAL_EXPANDED_ENTRIES, MAX_TOTAL_INCLUDES,
 };
 pub use patch::{
     apply_entry_patches, parse_entries_yaml, parse_patches_yaml, ConfigEntry,

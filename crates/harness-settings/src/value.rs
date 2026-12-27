@@ -495,14 +495,21 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16, HarnessError> {
-        if self.pos + 4 > self.bytes.len() {
+        let Some(raw) = self.bytes.get(self.pos..self.pos + 4) else {
             return Err(self.err("4 hex digits", "truncated \\u escape"));
+        };
+        let mut val: u16 = 0;
+        for &b in raw {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err(self.err("4 hex digits", "invalid hex escape")),
+            };
+            val = (val << 4) | digit;
         }
-        let slice = &self.input[self.pos..self.pos + 4];
-        let v = u16::from_str_radix(slice, 16)
-            .map_err(|_| self.err("4 hex digits", "invalid hex escape"))?;
         self.pos += 4;
-        Ok(v)
+        Ok(val)
     }
 }
 

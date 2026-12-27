@@ -96,7 +96,7 @@ impl CredentialKey {
             return Err(HarnessError::new(
                 ErrorCode::InvalidInput,
                 "lowercase hyphenated scope segment matching ^[a-z][a-z0-9-]*$",
-                format!("invalid credential key scope `{s}`"),
+                "invalid credential key scope (rejected without echoing input)",
                 "harness-settings::credentials::CredentialKey::new (upstream: packages/credentials/credentials/src/index.ts:70)",
                 "use a lowercase plugin scope name such as `llm-deepseek`",
             ));
@@ -105,7 +105,7 @@ impl CredentialKey {
             return Err(HarnessError::new(
                 ErrorCode::InvalidInput,
                 "lowercase hyphenated id segment matching ^[a-z][a-z0-9-]*$",
-                format!("invalid credential key id `{i}`"),
+                "invalid credential key id (rejected without echoing input)",
                 "harness-settings::credentials::CredentialKey::new (upstream: packages/credentials/credentials/src/index.ts:70)",
                 "use a lowercase route identifier such as `primary`",
             ));
@@ -122,7 +122,7 @@ impl CredentialKey {
             return Err(HarnessError::new(
                 ErrorCode::InvalidInput,
                 "credential key in `<scope>/<id>` form",
-                format!("malformed credential key `{s}`"),
+                "malformed credential key (rejected without echoing input)",
                 "harness-settings::credentials::CredentialKey::parse (upstream: packages/credentials/credentials/src/index.ts:86)",
                 "format credential keys as `<scope>/<id>` with two lowercase hyphenated segments",
             ));
@@ -200,12 +200,22 @@ impl SecretValue {
 
     /// Produce a non-reversible masked preview safe for UI/status views (never full value).
     pub fn masked_preview(&self) -> String {
-        let len = self.0.len();
-        if len <= 8 {
+        let mut chars = self.0.chars();
+        let mut count = 0usize;
+        let mut prev: Option<char> = None;
+        let mut last: Option<char> = None;
+        for ch in &mut chars {
+            count += 1;
+            prev = last;
+            last = Some(ch);
+        }
+        if count <= 8 {
             "[REDACTED]".to_owned()
         } else {
-            let tail = &self.0[len - 2..];
-            format!("****{tail}")
+            match (prev, last) {
+                (Some(c1), Some(c2)) => format!("****{c1}{c2}"),
+                _ => "[REDACTED]".to_owned(),
+            }
         }
     }
 }
@@ -261,10 +271,21 @@ pub trait EnvLookup: Send + Sync {
 }
 
 /// Deterministic in-memory [`EnvLookup`] backed by a `BTreeMap`.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct MemoryEnvLookup {
     source: String,
     vars: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for MemoryEnvLookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.vars.keys().map(String::as_str).collect();
+        f.debug_struct("MemoryEnvLookup")
+            .field("source", &self.source)
+            .field("count", &self.vars.len())
+            .field("keys", &keys)
+            .finish()
+    }
 }
 
 impl MemoryEnvLookup {
@@ -292,9 +313,28 @@ impl EnvLookup for MemoryEnvLookup {
 }
 
 /// Layered `.env` lookup loaded through an injected [`FsCap`] (zero direct `std::fs`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EnvFileLookup {
     layers: Vec<(String, BTreeMap<String, String>)>,
+}
+
+impl fmt::Debug for EnvFileLookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let layers: Vec<(&str, usize, Vec<&str>)> = self
+            .layers
+            .iter()
+            .map(|(label, map)| {
+                (
+                    label.as_str(),
+                    map.len(),
+                    map.keys().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        f.debug_struct("EnvFileLookup")
+            .field("layers", &layers)
+            .finish()
+    }
 }
 
 impl EnvFileLookup {
@@ -807,5 +847,211 @@ mod tests {
             .unwrap();
         assert_eq!(r2.source, "user-env");
         assert_eq!(r2.value.expose_secret(), "from_user_only_03");
+    }
+
+    #[test]
+    fn b1_env_lookup_debug_redacts_secret_values() {
+        let mem_secret = "canary_mem_plaintext_secret_9911";
+        let mem = MemoryEnvLookup::new("env").with_var("API_TOKEN_REF", mem_secret);
+        let mem_dbg = format!("{mem:?}");
+        assert!(mem_dbg.contains("env"));
+        assert!(mem_dbg.contains("API_TOKEN_REF"));
+        assert!(!mem_dbg.contains(mem_secret));
+
+        let sim = SimHost::new(0);
+        let env_path = SafePath::new("project.env").unwrap();
+        let file_secret = "canary_file_plaintext_secret_8822";
+        sim.write_string(&env_path, &format!("FILE_TOKEN_REF=\"{file_secret}\"\n"))
+            .unwrap();
+        let env_file = EnvFileLookup::load_from_fs(&sim, &[("project-env", env_path)]).unwrap();
+        let file_dbg = format!("{env_file:?}");
+        assert!(file_dbg.contains("project-env"));
+        assert!(file_dbg.contains("FILE_TOKEN_REF"));
+        assert!(!file_dbg.contains(file_secret));
+    }
+
+    #[test]
+    fn b1_credential_key_errors_never_echo_raw_input() {
+        let assert_no_echo = |err: &HarnessError, canary: &str| {
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert!(!err.expected.contains(canary));
+            assert!(!err.found.contains(canary));
+            assert!(!err.location.contains(canary));
+            assert!(!err.fix_hint.contains(canary));
+            assert!(!err.to_string().contains(canary));
+            assert!(!format!("{err:?}").contains(canary));
+        };
+
+        let scope_canary = "SECRET_SCOPE_CANARY_111";
+        assert_no_echo(
+            &CredentialKey::new(scope_canary, "primary").unwrap_err(),
+            scope_canary,
+        );
+
+        let id_canary = "SECRET_ID_CANARY_222";
+        assert_no_echo(
+            &CredentialKey::new("llm-deepseek", id_canary).unwrap_err(),
+            id_canary,
+        );
+
+        for raw_canary in [
+            "RAW_SECRET_NO_SLASH_333",
+            "a/b/RAW_SECRET_EXTRA_SLASH_444",
+            "UPPER_CANARY_555/primary",
+            "llm-deepseek/UPPER_CANARY_666",
+        ] {
+            let err = CredentialKey::parse(raw_canary).unwrap_err();
+            assert_no_echo(&err, raw_canary);
+            for part in raw_canary.split('/') {
+                if part.contains("CANARY") {
+                    assert_no_echo(&err, part);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b2_secret_value_masked_preview_handles_multibyte_utf8_without_panic() {
+        let s_cjk = SecretValue::new("secretkey中文".to_owned());
+        let p_cjk = s_cjk.masked_preview();
+        assert_eq!(p_cjk, "****中文");
+        assert!(!p_cjk.contains("secretkey"));
+
+        let s_emoji = SecretValue::new("12345678🚀".to_owned());
+        assert_eq!(s_emoji.masked_preview(), "****8🚀");
+
+        // 8 chars total even though >8 UTF-8 bytes -> fully redacted, no panic.
+        let s_short_utf8 = SecretValue::new("123456中文".to_owned());
+        assert_eq!(s_short_utf8.masked_preview(), "[REDACTED]");
+
+        let s_ascii = SecretValue::new("abcdefghi".to_owned());
+        assert_eq!(s_ascii.masked_preview(), "****hi");
+    }
+
+    #[test]
+    fn b2_json_parse_hex4_rejects_non_ascii_and_malformed_unicode_escapes_without_panic() {
+        for bad in [
+            r#"{"k":"\u中a"}"#,
+            r#"{"k":"\u00中"}"#,
+            r#"{"k":"\u🚀"}"#,
+            r#"{"k":"\u+123"}"#,
+            r#"{"k":"\uD83D\u中a"}"#,
+            r#"{"k":"\uD83D\u+E80"}"#,
+        ] {
+            let err = SettingValue::from_json_str(bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::SerializationError);
+        }
+
+        let ok = SettingValue::from_json_str(r#"{"k":"\u0041\uD83D\uDE80"}"#).unwrap();
+        assert_eq!(ok.get_path(&["k"]), Some(&SettingValue::from("A🚀")));
+    }
+
+    #[test]
+    fn b5_edit_node_unset_missing_path_and_non_object_parent_are_noop() {
+        let schema = SettingSchema::object([
+            ("mode", SettingSchema::String),
+            ("tags", SettingSchema::array(SettingSchema::String)),
+            (
+                "model",
+                SettingSchema::object([
+                    ("name", SettingSchema::String),
+                    ("retries", SettingSchema::Number),
+                ]),
+            ),
+            (
+                "nested",
+                SettingSchema::object([(
+                    "missing",
+                    SettingSchema::object([("leaf", SettingSchema::String)]),
+                )]),
+            ),
+        ]);
+
+        let mut settings = LayeredSettings::new(schema, SettingValue::empty_object()).unwrap();
+
+        // 1. Unset missing nested path on empty layer must be a no-op (no empty object created).
+        settings
+            .apply_path_op(
+                SettingsLayer::User,
+                SettingsPathOp::Unset {
+                    path: vec!["nested".into(), "missing".into(), "leaf".into()],
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(settings.layer(SettingsLayer::User), &SettingValue::empty_object());
+
+        // Populate scalar, array, and nested object.
+        settings
+            .set_layer(
+                SettingsLayer::User,
+                SettingValue::object([
+                    ("mode", SettingValue::from("fast")),
+                    (
+                        "tags",
+                        SettingValue::Array(vec![SettingValue::from("a"), SettingValue::from("b")]),
+                    ),
+                    (
+                        "model",
+                        SettingValue::object([
+                            ("name", SettingValue::from("deepseek-chat")),
+                            ("retries", SettingValue::from(3i64)),
+                        ]),
+                    ),
+                ]),
+            )
+            .unwrap();
+
+        // 2. Unset under scalar parent must be a no-op (must not overwrite scalar with `{}`).
+        settings
+            .apply_path_op(
+                SettingsLayer::User,
+                SettingsPathOp::Unset {
+                    path: vec!["mode".into(), "sub".into()],
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            settings.layer(SettingsLayer::User).get_path(&["mode"]),
+            Some(&SettingValue::from("fast"))
+        );
+
+        // 3. Unset under array parent must be a no-op (must not overwrite array with `{}`).
+        settings
+            .apply_path_op(
+                SettingsLayer::User,
+                SettingsPathOp::Unset {
+                    path: vec!["tags".into(), "sub".into()],
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            settings.layer(SettingsLayer::User).get_path(&["tags"]),
+            Some(&SettingValue::Array(vec![
+                SettingValue::from("a"),
+                SettingValue::from("b"),
+            ]))
+        );
+
+        // 4. Normal Unset of an existing nested key still removes it without disturbing siblings.
+        settings
+            .apply_path_op(
+                SettingsLayer::User,
+                SettingsPathOp::Unset {
+                    path: vec!["model".into(), "retries".into()],
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            settings.layer(SettingsLayer::User).get_path(&["model", "retries"]),
+            None
+        );
+        assert_eq!(
+            settings.layer(SettingsLayer::User).get_path(&["model", "name"]),
+            Some(&SettingValue::from("deepseek-chat"))
+        );
     }
 }
