@@ -23,12 +23,13 @@
 //!     (real providers, `LiveHost`, and filesystem/shell tools are deferred per M1-009 scope).
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use harness_caps::{
     AnswererReply, ApprovalAnswerer, ApprovalAuditEvent, ApprovalLogSink, ApprovalOutcome,
     ApprovalPolicy, ApprovalService, Cap, CapabilityGate, ClockCap, FnApprovalAnswerer,
-    FnApprovalSink, HostCaps, MemoryApprovalSink, SimHost,
+    FnApprovalSink, HostCaps, LiveHost, MemoryApprovalSink, SimHost,
 };
 use harness_cordis::{
     AgentPresetRegistry, AgentPresetRegistryConfig, Context, Inject, PresetDefinition,
@@ -40,14 +41,22 @@ use harness_core::{
     ToolDispatchRecord, ToolExecutionSuccess, ToolLogSink, ToolRegistry, ToolsService, TurnOutcome,
 };
 use harness_llm::{CallConfig, LlmProvider, MockProvider};
-use harness_log::{ActiveSession, AppendOnlyLog, MemoryLog, SessionEvent};
+use harness_log::{ActiveSession, AppendOnlyLog, JsonlLog, MemoryLog, SessionEvent};
 use harness_settings::EnvLookup;
-use harness_types::{ErrorCode, HarnessError, SessionId, ToolCallId};
+use harness_types::{ErrorCode, HarnessError, SafePath, SessionId, ToolCallId};
 
 use crate::cmdline::{provide_cmdline, AppExit, AppReady, CmdlineHost};
+use crate::config_wiring::{
+    builtin_default_preset, load_and_compose_disk_config, render_default_config_dump,
+    ComposedDiskConfig, DiskConfigHost, MemoryDiskConfigHost,
+};
 use crate::contract_diff::run_cordis_contract_scenario;
 use crate::launcher::{split_launcher_args, LauncherInvocation, LauncherParseResult};
 use crate::provider_wiring::{resolve_cli_provider, CliProviderResolution};
+use crate::smoke::{
+    guard_public_endpoint_opt_in, resolve_smoke_provider, run_smoke_session, SmokeSessionConfig,
+};
+use crate::tools::{coding_tools, CodingToolsConfig};
 
 /// Inputs for one deterministic headless boot & execution (`own-design`).
 pub struct HeadlessRunConfig<H, L, C>
@@ -637,21 +646,35 @@ pub fn run_demo<S: AsRef<str>>(argv: &[S]) -> Result<DemoRunOutput, HarnessError
     }
 }
 
-/// Top-level CLI execution dispatching terminal flags, `--contract-diff`, offline `MockProvider`
-/// demo, or fail-closed live `MessagesProvider` assembly over an injected [`EnvLookup`]
-/// (`M1.5-005` + `M1.5-006`, zero direct `std::env` in library code).
-///
-/// Policy:
-/// - `--help` / `-h` and `--version` / `-V` ALWAYS exit 0 regardless of env configuration.
-/// - `--contract-diff` executes the canonical pure `harness-cordis` scenario and outputs JSONL.
-/// - Unknown flags or unexpected positional args ALWAYS return structured `ErrorCode::InvalidInput`.
-/// - With NO live LLM env vars set -> runs [`run_demo`] (exact M1 offline deterministic demo).
-/// - With ANY live LLM env var set -> strictly fail-closed via [`resolve_cli_provider`]; when
-///   `base_url`, `model`, `api_key_env`, and `env[api_key_env]` are all valid, wires
-///   `harness_transport::MessagesProvider` into `AgentLoop` via [`run_headless`].
+/// Top-level CLI execution dispatching terminal flags, `--contract-diff`, `--config`/`--patch`
+/// disk configuration wiring, `--dump-config`, `--smoke-live`, offline `MockProvider` demo, or
+/// fail-closed loopback `MessagesProvider` assembly over an injected [`EnvLookup`] (without disk
+/// host; `--config`/`--patch` fail closed against an empty [`MemoryDiskConfigHost`]).
 pub fn run_cli_with_env<S: AsRef<str>>(
     argv: &[S],
     env_lookup: Arc<dyn EnvLookup>,
+) -> Result<DemoRunOutput, HarnessError> {
+    run_cli_with_host(argv, env_lookup, Arc::new(MemoryDiskConfigHost::new()))
+}
+
+/// Top-level CLI execution over injected [`EnvLookup`] and [`DiskConfigHost`] (`M1.5-008` +
+/// `M1.5-009`, zero direct `std::env`/`std::fs` in library code).
+///
+/// Policy:
+/// - `--help` / `-h` and `--version` / `-V` ALWAYS exit 0 regardless of env or disk config.
+/// - `--contract-diff` executes the canonical pure `harness-cordis` scenario and outputs JSONL.
+/// - Unknown flags or unexpected positional args ALWAYS return structured `ErrorCode::InvalidInput`.
+/// - `--config <path>` and/or `--patch <path>` are strictly fail-closed via `harness-config` +
+///   `Loader::plan` (never silently fall back to built-in memory presets).
+/// - `--dump-config` outputs a deterministic, secret-free summary of the effective composed config.
+/// - `--smoke-live` requires complete `HARNESSX_LLM_*` env + exported API key (fail-closed with
+///   owner guidance), executes a bounded smoke turn, and prints a strictly redacted report.
+/// - Default invocation without `--smoke-live` NEVER sends requests to non-loopback public
+///   endpoints; with no live env vars and no disk flags it preserves the exact M1 offline demo.
+pub fn run_cli_with_host<S: AsRef<str>>(
+    argv: &[S],
+    env_lookup: Arc<dyn EnvLookup>,
+    config_host: Arc<dyn DiskConfigHost>,
 ) -> Result<DemoRunOutput, HarnessError> {
     let invocation = match split_launcher_args(argv)? {
         LauncherParseResult::Help(text) => {
@@ -672,10 +695,10 @@ pub fn run_cli_with_env<S: AsRef<str>>(
     if !invocation.inner_args.is_empty() {
         return Err(HarnessError::new(
             ErrorCode::InvalidInput,
-            "no unknown positional arguments (or `--help` / `--version` / `--contract-diff` / `--profile <name>`)",
+            "no unknown positional arguments (or `--help` / `--version` / `--contract-diff` / `--config <path>` / `--patch <path>` / `--dump-config` / `--smoke-live` / `--profile <name>`)",
             format!("unexpected inner arguments: {:?}", invocation.inner_args.get()),
-            "harness-cli::boot::run_cli_with_env",
-            "run `harnessx` with no arguments, `--contract-diff`, or `--help`",
+            "harness-cli::boot::run_cli_with_host",
+            "run `harnessx` with no arguments, `--config <path>`, `--dump-config`, `--contract-diff`, `--smoke-live`, or `--help`",
         ));
     }
 
@@ -687,71 +710,153 @@ pub fn run_cli_with_env<S: AsRef<str>>(
         });
     }
 
-    match resolve_cli_provider(env_lookup)? {
-        CliProviderResolution::OfflineDemo => run_demo(argv),
-        CliProviderResolution::Live(assembled) => {
-            let registry =
-                AgentPresetRegistry::new(AgentPresetRegistryConfig::new().with_default("default"));
-            let _preset_disp = registry.register(
-                PresetDefinition::new(
-                    "default",
-                    [
-                        PresetEntryRow::new("harness-agent")
-                            .with_id("agent")
-                            .with_inject(Inject::empty().require("llm").require("tools")),
-                        PresetEntryRow::new("harness-tools")
-                            .with_id("tools")
-                            .with_provide(["tools"])
-                            .with_inject(Inject::empty().require("llm")),
-                        PresetEntryRow::new("harness-llm")
-                            .with_id("llm")
-                            .with_provide(["llm"]),
-                    ],
-                )
-                .with_name("Default Live Preset")
-                .with_order(1),
-            )?;
+    // Fail-closed disk configuration loading whenever `--config` or `--patch` is specified.
+    let has_disk_config =
+        invocation.options.config.is_some() || !invocation.options.patches.is_empty();
+    let composed_disk: Option<ComposedDiskConfig> = if has_disk_config {
+        Some(load_and_compose_disk_config(
+            invocation.options.config.as_deref(),
+            &invocation.options.patches,
+            invocation.options.profile.as_deref(),
+            config_host.as_ref(),
+        )?)
+    } else {
+        None
+    };
 
-            let tools = vec![
-                ToolDefinition::new("echo", "Pure echo tool (caps=[])", |r| {
-                    Ok(ToolExecutionSuccess::text(format!(
-                        "echo:{}",
-                        r.arguments.to_log_string()
-                    )))
-                }),
-                ToolDefinition::new("write_note", "Write a note (requires Cap::Fs)", |r| {
-                    Ok(ToolExecutionSuccess::text(format!(
-                        "wrote:{}",
-                        r.arguments.to_log_string()
-                    )))
-                })
-                .with_declared_caps([Cap::Fs]),
-            ];
+    if invocation.options.dump_config {
+        let dump = match &composed_disk {
+            Some(composed) => composed.render_dump(),
+            None => render_default_config_dump(invocation.options.profile.as_deref())?,
+        };
+        return Ok(DemoRunOutput {
+            exit_code: 0,
+            stdout: dump,
+        });
+    }
 
-            let sim = Arc::new(SimHost::new(1_700_000_000_000));
-            let clock = SimHost::new(1_700_000_000_000);
-            let argv_owned: Vec<String> = argv.iter().map(|s| s.as_ref().to_owned()).collect();
+    // Explicitly gated `--smoke-live` entrypoint (M1.5-009): strict env preflight + redacted report.
+    if invocation.options.smoke_live {
+        let assembled = resolve_smoke_provider(env_lookup)?;
+        let (registry, preset_disps, selected_profile) =
+            build_cli_preset_registry(composed_disk.as_ref(), invocation.options.profile.as_deref())?;
+        let headless_argv = vec!["--profile".to_owned(), selected_profile];
 
-            let outcome = run_headless(HeadlessRunConfig {
-                argv: argv_owned,
-                session_id: SessionId::new("live-session-1").expect("valid id"),
-                prompt: "Hello from HarnessX CLI.".to_owned(),
-                system_prompt: Some("You are HarnessX.".to_owned()),
-                host: sim,
-                log: MemoryLog::new(),
-                clock,
+        let smoke_res = if let Some(ws_raw) = invocation.options.workspace.as_deref() {
+            let live = open_live_workspace(ws_raw, config_host.as_ref())?;
+            let log_path = SafePath::new("sessions/smoke.jsonl")?;
+            let log = JsonlLog::open(Arc::clone(&live), log_path)?;
+            let tools = coding_tools(Arc::clone(&live), CodingToolsConfig::default());
+            run_smoke_session(SmokeSessionConfig {
+                argv: headless_argv,
+                session_id: SessionId::new("smoke-session-1").expect("valid id"),
+                prompt: "Run HarnessX bounded live smoke check.".to_owned(),
+                system_prompt: Some("You are HarnessX smoke verification.".to_owned()),
+                host: Arc::clone(&live),
+                log,
+                clock: live,
                 preset_registry: registry,
-                provider: assembled.into_llm_provider(),
-                call_config: assembled.call_config().clone(),
-                gate: CapabilityGate::deny_all("live-agent"),
+                assembled,
+                gate: CapabilityGate::deny_all("smoke-agent"),
                 tools,
                 approval: None,
-                ready: None,
-                exit: None,
-                max_turns: 8,
-            })?;
+                max_turns: 4,
+            })
+        } else {
+            let sim = Arc::new(SimHost::new(1_700_000_000_000));
+            run_smoke_session(SmokeSessionConfig {
+                argv: headless_argv,
+                session_id: SessionId::new("smoke-session-1").expect("valid id"),
+                prompt: "Reply with a short readiness confirmation for HarnessX smoke check."
+                    .to_owned(),
+                system_prompt: Some("You are HarnessX smoke verification.".to_owned()),
+                host: Arc::clone(&sim),
+                log: MemoryLog::new(),
+                clock: sim,
+                preset_registry: registry,
+                assembled,
+                gate: CapabilityGate::deny_all("smoke-agent"),
+                tools: default_demo_tools(),
+                approval: None,
+                max_turns: 4,
+            })
+        };
 
-            match outcome {
+        dispose_all(preset_disps);
+        let (smoke_report, _) = smoke_res?;
+        return Ok(DemoRunOutput {
+            exit_code: 0,
+            stdout: smoke_report.render_redacted(),
+        });
+    }
+
+    match resolve_cli_provider(env_lookup)? {
+        CliProviderResolution::OfflineDemo => {
+            if let Some(composed) = composed_disk {
+                run_offline_demo_with_composed(composed)
+            } else {
+                run_demo(argv)
+            }
+        }
+        CliProviderResolution::Live(assembled) => {
+            // Default CLI invocations (without `--smoke-live`) MUST NEVER contact public remote
+            // endpoints even if live env vars happen to be exported in the shell.
+            guard_public_endpoint_opt_in(&assembled, false)?;
+
+            let (registry, preset_disps, selected_profile) = build_cli_preset_registry(
+                composed_disk.as_ref(),
+                invocation.options.profile.as_deref(),
+            )?;
+            let headless_argv = vec!["--profile".to_owned(), selected_profile];
+
+            let outcome = if let Some(ws_raw) = invocation.options.workspace.as_deref() {
+                let live = open_live_workspace(ws_raw, config_host.as_ref())?;
+                let log_path = SafePath::new("sessions/live.jsonl")?;
+                let log = JsonlLog::open(Arc::clone(&live), log_path)?;
+                let tools = coding_tools(Arc::clone(&live), CodingToolsConfig::default());
+                run_headless(HeadlessRunConfig {
+                    argv: headless_argv,
+                    session_id: SessionId::new("live-session-1").expect("valid id"),
+                    prompt: "Hello from HarnessX CLI.".to_owned(),
+                    system_prompt: Some("You are HarnessX.".to_owned()),
+                    host: Arc::clone(&live),
+                    log,
+                    clock: live,
+                    preset_registry: registry,
+                    provider: assembled.into_llm_provider(),
+                    call_config: assembled.call_config().clone(),
+                    gate: CapabilityGate::deny_all("live-agent"),
+                    tools,
+                    approval: None,
+                    ready: None,
+                    exit: None,
+                    max_turns: 8,
+                })
+            } else {
+                let sim = Arc::new(SimHost::new(1_700_000_000_000));
+                let clock = SimHost::new(1_700_000_000_000);
+                run_headless(HeadlessRunConfig {
+                    argv: headless_argv,
+                    session_id: SessionId::new("live-session-1").expect("valid id"),
+                    prompt: "Hello from HarnessX CLI.".to_owned(),
+                    system_prompt: Some("You are HarnessX.".to_owned()),
+                    host: sim,
+                    log: MemoryLog::new(),
+                    clock,
+                    preset_registry: registry,
+                    provider: assembled.into_llm_provider(),
+                    call_config: assembled.call_config().clone(),
+                    gate: CapabilityGate::deny_all("live-agent"),
+                    tools: default_demo_tools(),
+                    approval: None,
+                    ready: None,
+                    exit: None,
+                    max_turns: 8,
+                })
+            };
+
+            dispose_all(preset_disps);
+            match outcome? {
                 HeadlessBootOutcome::Terminal { exit_code, output } => Ok(DemoRunOutput {
                     exit_code,
                     stdout: output,
@@ -762,6 +867,133 @@ pub fn run_cli_with_env<S: AsRef<str>>(
                 }),
             }
         }
+    }
+}
+
+fn default_demo_tools() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition::new("echo", "Pure echo tool (caps=[])", |r| {
+            Ok(ToolExecutionSuccess::text(format!(
+                "echo:{}",
+                r.arguments.to_log_string()
+            )))
+        }),
+        ToolDefinition::new("write_note", "Write a note (requires Cap::Fs)", |r| {
+            Ok(ToolExecutionSuccess::text(format!(
+                "wrote:{}",
+                r.arguments.to_log_string()
+            )))
+        })
+        .with_declared_caps([Cap::Fs]),
+    ]
+}
+
+fn build_cli_preset_registry(
+    composed_disk: Option<&ComposedDiskConfig>,
+    requested_profile: Option<&str>,
+) -> Result<(AgentPresetRegistry, Vec<harness_cordis::Disposable>, String), HarnessError> {
+    if let Some(composed) = composed_disk {
+        let (registry, disps) = composed.build_registry()?;
+        return Ok((registry, disps, composed.selected_preset.id.clone()));
+    }
+    let registry = AgentPresetRegistry::new(AgentPresetRegistryConfig::new().with_default("default"));
+    let disp = registry.register(builtin_default_preset())?;
+    let selected = requested_profile.unwrap_or("default").to_owned();
+    Ok((registry, vec![disp], selected))
+}
+
+fn open_live_workspace(
+    ws_raw: &str,
+    config_host: &dyn DiskConfigHost,
+) -> Result<Arc<LiveHost>, HarnessError> {
+    let trimmed = ws_raw.trim();
+    let path = Path::new(trimmed);
+    let resolved: PathBuf = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(base) = config_host.base_dir() {
+        base.join(path)
+    } else {
+        return Err(HarnessError::new(
+            ErrorCode::InvalidPath,
+            "absolute `--workspace` path or host base directory",
+            format!("cannot resolve relative `--workspace` `{trimmed}` without host base_dir"),
+            "harness-cli::boot::open_live_workspace",
+            "pass an absolute directory path to `--workspace` or run via `LiveDiskConfigHost`",
+        ));
+    };
+    let live = LiveHost::with_host_grants(&resolved, [Cap::Fs, Cap::Clock, Cap::Process])?;
+    Ok(Arc::new(live))
+}
+
+fn run_offline_demo_with_composed(
+    composed: ComposedDiskConfig,
+) -> Result<DemoRunOutput, HarnessError> {
+    let (registry, preset_disps) = composed.build_registry()?;
+    let mock = Arc::new(
+        MockProvider::new("mock-deepseek")
+            .with_model("mock-chat")
+            .with_tool_calls(
+                Some("Attempting write_note (expecting rejection first)."),
+                vec![(
+                    ToolCallId::new("demo-call-1").expect("valid id"),
+                    "write_note".to_owned(),
+                    "draft-1".to_owned(),
+                )],
+            )
+            .with_tool_calls(
+                Some("Retrying write_note with user one-shot approval."),
+                vec![(
+                    ToolCallId::new("demo-call-2").expect("valid id"),
+                    "write_note".to_owned(),
+                    "draft-2".to_owned(),
+                )],
+            )
+            .with_text("Demo completed: first unauthorized call intercepted, second allowed once."),
+    );
+
+    let scripted_outcomes = Arc::new(Mutex::new(VecDeque::from([
+        Ok(AnswererReply::Outcome(ApprovalOutcome::Rejected)),
+        Ok(AnswererReply::Outcome(ApprovalOutcome::AllowedOnce)),
+    ])));
+    let scripted_c = Arc::clone(&scripted_outcomes);
+    let answerer: Arc<dyn ApprovalAnswerer> = Arc::new(FnApprovalAnswerer::new(move |_| {
+        scripted_c
+            .lock()
+            .expect("demo answerer mutex poisoned")
+            .pop_front()
+            .unwrap_or(Ok(AnswererReply::Outcome(ApprovalOutcome::Unavailable)))
+    }));
+
+    let sim = Arc::new(SimHost::new(1_700_000_000_000));
+    let clock = SimHost::new(1_700_000_000_000);
+    let outcome = run_headless(HeadlessRunConfig {
+        argv: vec!["--profile".to_owned(), composed.selected_preset.id.clone()],
+        session_id: SessionId::new("demo-session-1").expect("valid id"),
+        prompt: "Run deterministic HarnessX P0 demo".to_owned(),
+        system_prompt: Some("You are HarnessX offline demo.".to_owned()),
+        host: sim,
+        log: MemoryLog::new(),
+        clock,
+        preset_registry: registry,
+        provider: mock,
+        call_config: CallConfig::new("mock-deepseek", "mock-chat"),
+        gate: CapabilityGate::deny_all("demo-agent"),
+        tools: default_demo_tools(),
+        approval: Some((ApprovalPolicy::Ask, vec![answerer])),
+        ready: None,
+        exit: None,
+        max_turns: 8,
+    });
+    dispose_all(preset_disps);
+    match outcome? {
+        HeadlessBootOutcome::Terminal { exit_code, output } => Ok(DemoRunOutput {
+            exit_code,
+            stdout: output,
+        }),
+        HeadlessBootOutcome::Completed(report) => Ok(DemoRunOutput {
+            exit_code: report.exit_code,
+            stdout: report.render_summary(),
+        }),
     }
 }
 

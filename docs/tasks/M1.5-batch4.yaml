@@ -1,0 +1,68 @@
+# M1.5 收口 batch4: CLI 磁盘 cordis.yml 接线 + 公网冒烟准备 (先冒烟再发 0.1.0)
+# 所有者 2026-12-27 23:08 拍板先冒烟 (今日 agy 批次延续); 缺口来源 docs/m1-acceptance.md §1#1#3 §4
+batch: M1.5-batch4
+upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+remaining_after_batch:
+  - 0.1.0 tag: 冒烟结果 + 所有者确认后, 本批不发版不打 tag 不改版本号
+  - 公网实 key 冒烟: 需所有者提供 key/端点并确认额度, 本批只备好可一键执行的冒烟入口与回环冒烟实跑
+
+hard_constraints:
+  - 不烧所有者付费额度: 本批零真实付费请求; 冒烟实跑只走本地回环 (127.0.0.1 TcpListener mock)
+    或无 key 免费端点探测 (无 key 不发); 需要真实 key/付费调用时停下登记, 不擅自
+  - 真实 key 只经 env var 名引用懒解析, 明文不入日志/错误/Debug/仓库/任务卡
+  - CLI 磁盘接线 fail-closed: --config/--patch 文件缺失/解析失败/!!js/越限一律结构化报错 exit 非零,
+    不静默回退内存默认预设; 无磁盘参数时默认行为与 M1 一致 (离线 demo/--help/--version)
+  - core/types/log/caps/llm/settings/storage 保持零外部依赖; yaml-rust2 只经 harness-config 进 harness-cli 装配层
+  - 磁盘读取只在装配层 (harness-cli main/boot 注入 FsCap/LiveHost), 库模块零直接 std::fs
+
+cards:
+  - card_id: M1.5-008
+    title: CLI 磁盘 cordis.yml 接线 (--config/--patch -> harness-config -> Loader::plan -> 装配)
+    upstream_group: packages/boot/app-boot (profile.ts/profile-context.ts overlayPaths argv 顺序) + packages/bundle
+    target_crate: harness-cli (新增 harness-config 依赖)
+    priority: P0
+    invariants: [2, 3]
+    acceptance:
+      - launcher 新增 --config <path> (cordis.yml 主配置) 与既有 --patch <path> (repeatable, argv 顺序)
+        真正接线: 磁盘读取 -> harness-config 有界解析/多层 patch 合并/include 展开 ->
+        bridge::to_entry_group/extract_agent_presets -> Loader::plan 拓扑校验 -> 装配组装
+      - --dump-config 输出有效合成配置的确定性摘要 (条目 id/顺序/disabled), 不含密钥明文
+      - fail-closed 单测: 文件缺失、YAML 畸形、!!js 标签、patch 引用不存在 id、include 环,
+        均结构化 HarnessError + exit 非零, 不回退默认预设
+      - 集成测试: 临时目录写 cordis.yml + cordis.patch.yml 实跑二进制/入口, 断言合成结果与 plan 顺序;
+        无参数默认离线 demo 与 --help/--version 行为不变
+      - 出处标注: lib.rs/模块头引 DSH app-boot 原文件路径, 无出处 API 打回
+    forbidden: [invent-api, secret-in-code-or-log, silent-fallback, direct-io-in-core]
+    known_differences:
+      - "未命中 patch id 策略收紧 (fail-closed): DSH vendor/include/src/patch.ts:138-157 与 app-boot/src/index.ts:624 对未找到目标 id 的 patch 仅记 warning 并跳过以支持跨 surface 共享 overlay; 按 M1.5-008 验收要求, HarnessX CLI --config/--patch 路径将任何 PatchWarning (缺失目标 id、非 group 插入、name 不匹配) 升级为结构化 HarnessError (NotFound/InvalidInput) 并以非零退出, 绝不静默跳过或回退内存默认预设"
+      - "YAML !!js 表达式与静态安全边界: DSH app-boot/bundle (如 bundle/base/cordis.patch.yml) 使用 !!js 表达式; HarnessX 静态配置加载不内嵌 JS 求值器, 遇到 !!js 一律结构化报错 (InvalidInput) 并 exit 非零 (延承 M1.5-batch1 安全边界)"
+      - "CLI --dump-config 输出格式差异: DSH renderConfigDump 输出含 `# == <layer>` 注释的可重加载 YAML 原文; HarnessX --dump-config 输出确定性结构化摘要 (config_source/patches/entries id/name/disabled/group/provide/inject/agent_presets/selected_preset/loader_plan) 且刻意省略任意 entry.config 标量载荷, 从结构上杜绝配置中的密钥明文进入 dump 输出"
+      - "无运行期动态模块解析与 HMR: DSH app-boot/src/profile.ts 维护 node_modules 依赖解析、RuntimeResolution 与 recomposeProfile 热重载; HarnessX CLI 当前仅做启动期静态磁盘 YAML/patch/include 合成 + Loader::plan 拓扑校验与 AgentPresetRegistry 装配, 磁盘读取经 LiveDiskConfigHost -> LiveHost (FsCap) -> FsCapConfigReader 完成 (库模块零直接 std::fs)"
+
+  - card_id: M1.5-009
+    title: 公网冒烟准备 (回环冒烟实跑 + env 门控 live 冒烟入口)
+    upstream_group: packages/llm/llm-deepseek (transport 装配语义, batch2 已对齐)
+    target_crate: harness-cli (冒烟入口) + tools/ 或 tests/
+    priority: P0
+    invariants: [1, 2]
+    acceptance:
+      - 回环冒烟实跑: 本地 TcpListener mock Messages 端点 + 真实临时目录工作区,
+        harnessx 经 --config 磁盘配置 + env 装配 MessagesProvider 跑一轮编码任务
+        (fs_write/fs_read/shell 工具调用经门禁), 断言事件落日志先于模型可见、产物落盘
+      - live 冒烟入口: 显式 flag/env 门控 (如 --smoke-live + HARNESSX_LLM_* 齐全才发请求),
+        缺 key/缺配置 fail-closed 报错并说明需要所有者提供什么; 默认永不发公网请求
+      - 冒烟输出脱敏: 只报端点 host/model/状态码/耗时/事件计数, key 明文零出现 (单测断言)
+      - 文档登记冒烟执行方式与待所有者确认项 (端点/key/额度), 不编造公网结果
+    forbidden: [real-paid-request, secret-in-code-or-log, disable-tls-verify]
+    known_differences:
+      - "显式公网门控 (--smoke-live, own-design): DSH CLI 只要配置 DEEPSEEK_API_KEY 即可直接发起公网模型请求; HarnessX 新增显式 --smoke-live 入口, 默认不带 --smoke-live 时即使环境变量指向非回环公网 URL 也 fail-closed 拒绝 (CAPABILITY_DENIED), 防止误烧付费额度; 带 --smoke-live 时缺失任一 env 或 key 立即报错并指向 docs/smoke-runbook.md 所列所有者确认项"
+      - "脱敏冒烟摘要格式 (own-design): --smoke-live 仅输出结构化元数据 (smoke_mode/endpoint_host/provider_id/model/api_key_env/http_status/elapsed_ms/preset/loader_plan/事件与工具计数/final_text_bytes), 不输出原始模型文本或请求头; 失败路径叠加 harness-transport 脱敏与 harness_llm::redact_secrets 二次清洗"
+      - "本批实跑范围: 已在本地 127.0.0.1 TcpListener mock Messages SSE + 真实临时工作区 + 磁盘 cordis.yml/cordis.patch.yml + LiveHost 编码工具 (fs_write/fs_read/shell 门禁) 完整实跑通过 (crates/harness-cli/tests/loopback_smoke.rs); 公网付费 DeepSeek 端点实 key 冒烟严格未执行, 待所有者确认端点/模型/key/额度后执行 (docs/smoke-runbook.md)"
+
+  - card_id: M1.5-010
+    title: 0.1.0 验收复核更新 (docs/m1-acceptance.md)
+    priority: P0
+    acceptance:
+      - §1#1 公网冒烟状态如实更新 (回环冒烟已实跑/公网待所有者 key 确认)
+      - §1#3 CLI 磁盘接线状态更新; 测试数/证据路径同步; tag 仍等所有者确认
+    forbidden: [tag-release, version-bump, inflate-status]

@@ -5,9 +5,9 @@
 //!   - `upstream/dsh/packages/boot/app-boot/src/profile.ts:176-184` (`--profile <name>`,
 //!     `resolveProfileDir` rejecting `""`, `/`, `\`, `.`, `..`, `node_modules`)
 //!   - `upstream/dsh/packages/boot/app-boot/src/profile.ts:810` (`--dump-default-config`)
-//!   - `upstream/dsh/packages/boot/app-boot/src/index.ts:548` & `README.md:52,56,67`
-//!     (`--from-default-profile <template>`, `--patch <path>`, `--dump-config`,
-//!     `--dump-config-schema`)
+//!   - `upstream/dsh/packages/boot/app-boot/src/index.ts:96-109,548` & `README.md:52,56,67`
+//!     (`resolveConfigPath` `--config <path>`, `--from-default-profile <template>`,
+//!     `--patch <path>`, `--dump-config`, `--dump-config-schema`)
 //!   - `upstream/dsh/packages/boot/app-boot/src/profile-context.ts:27` (`overlayPaths` in argv order)
 //!   - `upstream/dsh/packages/boot/cmdline/src/index.ts:13-15,137-143` (verbatim `inner_args` in
 //!     argv order; help/version/grammar rejection are terminal and never run actions)
@@ -40,17 +40,20 @@ pub fn render_help_text() -> String {
         "  harnessx [LAUNCHER_FLAGS] <COMMAND> [INNER_ARGS...]\n",
         "\n",
         "LAUNCHER FLAGS:\n",
+        "  --config <path>                  Load root cordis.yml from disk (fail-closed)\n",
         "  --profile <name>                 Select agent profile / preset name\n",
         "  --from-default-profile <tmpl>    Initialize custom profile from shipped template\n",
         "  --patch <path>                   Append overlay patch file (repeatable, argv order)\n",
-        "  --dump-config                    Preview effective composed configuration\n",
+        "  --workspace <dir>                Confine LiveHost coding tools and session log to dir\n",
+        "  --dump-config                    Preview effective composed configuration (secret-free)\n",
         "  --dump-config-schema             Dump composed plugin configuration JSON Schema\n",
         "  --dump-default-config            Preview bundles-only default configuration\n",
         "  --contract-diff                  Emit canonical Cordis contract-diff JSONL events\n",
+        "  --smoke-live                     Explicitly gated live/loopback Messages smoke probe\n",
         "  -h, --help                       Print structured help and exit 0\n",
         "  -V, --version                    Print version and upstream baseline and exit 0\n",
         "\n",
-        "LIVE PROVIDER ENV (optional; all-or-none fail-closed):\n",
+        "LIVE PROVIDER ENV (fail-closed; public endpoints require --smoke-live):\n",
         "  HARNESSX_LLM_BASE_URL            Messages API base URL (fallback: DEEPSEEK_BASE_URL)\n",
         "  HARNESSX_LLM_MODEL               Model id (e.g. deepseek-flash)\n",
         "  HARNESSX_LLM_API_KEY_ENV         Env var NAME holding the API key (e.g. DEEPSEEK_API_KEY)\n",
@@ -74,12 +77,16 @@ pub fn render_version_text() -> String {
 /// Validated launcher-owned options parsed from the prefix of argv.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LauncherOptions {
+    /// Root `cordis.yml` path on disk (`--config <path>`).
+    pub config: Option<String>,
     /// Selected profile / preset name (`--profile <name>`).
     pub profile: Option<String>,
     /// Shipped template name (`--from-default-profile <template>`).
     pub from_default_profile: Option<String>,
     /// Repeatable `--patch <path>` overlays in exact argv order.
     pub patches: Vec<String>,
+    /// Optional workspace directory for `LiveHost` coding tools & session log (`--workspace <dir>`).
+    pub workspace: Option<String>,
     /// `--dump-config` flag.
     pub dump_config: bool,
     /// `--dump-config-schema` flag.
@@ -88,6 +95,8 @@ pub struct LauncherOptions {
     pub dump_default_config: bool,
     /// `--contract-diff` flag emitting canonical Cordis contract-diff JSONL lines.
     pub contract_diff: bool,
+    /// `--smoke-live` flag explicitly gating live/loopback Messages smoke execution.
+    pub smoke_live: bool,
 }
 
 /// Result of splitting launcher flags from verbatim inner arguments.
@@ -205,6 +214,40 @@ pub fn split_launcher_args<S: AsRef<str>>(argv: &[S]) -> Result<LauncherParseRes
             continue;
         }
 
+        if token == "--smoke-live" {
+            options.smoke_live = true;
+            i += 1;
+            continue;
+        }
+
+        if let Some(value) = take_flag_value(argv, &mut i, "--config")? {
+            if value.trim().is_empty() {
+                return Err(HarnessError::new(
+                    ErrorCode::InvalidInput,
+                    "non-empty config path after `--config`",
+                    format!("empty `--config` value {value:?}"),
+                    "harness-cli::launcher::split_launcher_args (upstream: packages/boot/app-boot/src/index.ts:96)",
+                    "provide a cordis.yml file path such as `--config ./cordis.yml`",
+                ));
+            }
+            options.config = Some(value);
+            continue;
+        }
+
+        if let Some(value) = take_flag_value(argv, &mut i, "--workspace")? {
+            if value.trim().is_empty() {
+                return Err(HarnessError::new(
+                    ErrorCode::InvalidInput,
+                    "non-empty directory path after `--workspace`",
+                    format!("empty `--workspace` value {value:?}"),
+                    "harness-cli::launcher::split_launcher_args",
+                    "provide an existing workspace directory path such as `--workspace ./workdir`",
+                ));
+            }
+            options.workspace = Some(value);
+            continue;
+        }
+
         if let Some(value) = take_flag_value(argv, &mut i, "--profile")? {
             validate_profile_name(&value)?;
             options.profile = Some(value);
@@ -234,7 +277,7 @@ pub fn split_launcher_args<S: AsRef<str>>(argv: &[S]) -> Result<LauncherParseRes
         if token.starts_with('-') && token != "-" {
             return Err(HarnessError::new(
                 ErrorCode::InvalidInput,
-                "known launcher flag (--profile, --from-default-profile, --patch, --dump-config, --dump-config-schema, --dump-default-config, -h/--help, -V/--version) or `--` before app flags",
+                "known launcher flag (--config, --profile, --from-default-profile, --patch, --workspace, --dump-config, --dump-config-schema, --dump-default-config, --contract-diff, --smoke-live, -h/--help, -V/--version) or `--` before app flags",
                 format!("unknown launcher flag {token:?}"),
                 "harness-cli::launcher::split_launcher_args",
                 format!("check the flag spelling, pass `--help`, or place `--` before inner app flag `{token}`"),
@@ -390,11 +433,27 @@ mod tests {
         assert!(unk_after_profile.found.contains("--unknown"));
 
         // Missing value for value-taking flags.
-        for missing in [["--profile"], ["--patch"], ["--from-default-profile"]] {
+        for missing in [
+            ["--config"],
+            ["--profile"],
+            ["--patch"],
+            ["--workspace"],
+            ["--from-default-profile"],
+        ] {
             let err = split_launcher_args(&missing).unwrap_err();
             assert_eq!(err.code, ErrorCode::InvalidInput);
             assert!(err.found.contains("missing value"));
         }
+
+        // Empty `--config` / `--workspace` values rejected.
+        assert_eq!(
+            split_launcher_args(&["--config="]).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            split_launcher_args(&["--workspace=   "]).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
 
         // Invalid profile names rejected per profile.ts:179-184.
         for bad in ["", ".", "..", "a/b", "a\\b", "node_modules"] {

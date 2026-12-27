@@ -91,6 +91,7 @@ name = "harness-cli"
 version = "0.1.0-dev.1"
 dependencies = [
  "harness-caps",
+ "harness-config",
  "harness-cordis",
  "harness-core",
  "harness-llm",

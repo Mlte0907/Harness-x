@@ -20,4 +20,5 @@ harness-cordis = { path = "../harness-cordis" }
 harness-llm = { path = "../harness-llm" }
 harness-core = { path = "../harness-core" }
 harness-settings = { path = "../harness-settings" }
+harness-config = { path = "../harness-config" }
 harness-transport = { path = "../harness-transport" }

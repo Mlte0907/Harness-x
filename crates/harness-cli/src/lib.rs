@@ -11,10 +11,12 @@
 //!   - `upstream/dsh/packages/boot/app-boot/src/profile.ts:176-184,810` (`--profile <name>`,
 //!     profile name validation rejecting `""`, `/`, `\`, `.`, `..`, `node_modules`;
 //!     `--dump-default-config`)
-//!   - `upstream/dsh/packages/boot/app-boot/src/index.ts:548` & `README.md:52,56,67`
-//!     (`--patch <path>`, `--from-default-profile <template>`, `--dump-config`,
-//!     `--dump-config-schema`)
-//!   - `upstream/dsh/packages/boot/app-boot/src/profile-context.ts:27` (`overlayPaths` in argv order)
+//!   - `upstream/dsh/packages/boot/app-boot/src/index.ts:96-109,548-657` & `README.md:52,56,67`
+//!     (`resolveConfigPath` `--config <path>`, `--patch <path>`, `--from-default-profile <template>`,
+//!     `--dump-config`, `--dump-config-schema`)
+//!   - `upstream/dsh/packages/boot/app-boot/src/profile-context.ts:27,93-102` (`overlayPaths` in argv order)
+//!   - `upstream/dsh/packages/bundle/{base,headless}/cordis.patch.yml` &
+//!     `sdk-preset/presets/standard.patch.yml` (disk config & agent-preset composition samples)
 //!   - `upstream/dsh/packages/llm/llm-deepseek/src/{config,adapter,host}.ts` (`DEEPSEEK_BASE_URL`
 //!     fallback, fail-closed `MISSING_CREDENTIAL`, Messages provider wiring)
 //!   - `upstream/dsh/vendor/cordis/src/{context,events,fiber,reflect,registry}.ts` (canonical Cordis
@@ -43,19 +45,25 @@
 
 pub mod boot;
 pub mod cmdline;
+pub mod config_wiring;
 pub mod contract_diff;
 pub mod host;
 pub mod launcher;
 pub mod provider_wiring;
+pub mod smoke;
 pub mod tools;
 
 pub use boot::{
-    run_cli_with_env, run_demo, run_headless, DemoRunOutput, HeadlessBootOutcome,
-    HeadlessRunConfig, HeadlessRunReport,
+    run_cli_with_env, run_cli_with_host, run_demo, run_headless, DemoRunOutput,
+    HeadlessBootOutcome, HeadlessRunConfig, HeadlessRunReport,
 };
 pub use cmdline::{
     dispatch_cmdline_action, provide_cmdline, AppExit, AppReady, CmdlineArgs, CmdlineHost,
     CmdlineOutcome, TerminalOutcome,
+};
+pub use config_wiring::{
+    load_and_compose_disk_config, render_default_config_dump, ComposedDiskConfig, DiskConfigHost,
+    LiveDiskConfigHost, MemoryDiskConfigHost,
 };
 pub use contract_diff::run_cordis_contract_scenario;
 pub use host::{LiveHost, LiveHostConfig, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_PROCESS_TIMEOUT_MS};
@@ -67,6 +75,10 @@ pub use provider_wiring::{
     resolve_cli_provider, AssembledMessagesProvider, CliProviderResolution,
     ENV_DEEPSEEK_BASE_URL, ENV_LLM_API_KEY_ENV, ENV_LLM_BASE_URL, ENV_LLM_MODEL,
     ENV_LLM_PROVIDER_ID,
+};
+pub use smoke::{
+    extract_endpoint_host, guard_public_endpoint_opt_in, redact_harness_error,
+    resolve_smoke_provider, run_smoke_session, SmokeMode, SmokeReport, SmokeSessionConfig,
 };
 pub use tools::{
     coding_tools, fs_edit_tool, fs_read_tool, fs_write_tool, shell_tool, CodingToolsConfig,
