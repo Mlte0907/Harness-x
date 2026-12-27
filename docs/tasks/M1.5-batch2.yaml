@@ -1,0 +1,47 @@
+# M1.5 收口 batch2: 真实 TLS LLM 传输 (所有者 2026-12-27 授权继续)
+# 缺口来源: docs/m1-acceptance.md §4; 选型见 M1.5-batch1.yaml dependency_audit.tls_reserved_batch2
+batch: M1.5-batch2
+upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+remaining_after_batch:
+  - 跨进程 DSH rc1 Node 自动 diff (M1.5-batch3)
+  - 0.1.0 tag: 验收全过 + 所有者确认后, 本批不发版
+
+dependency_audit:
+  decided_by: Muse (2026-12-27 实测 crates.io 解析, 见 M1.5-batch1.yaml)
+  crates:
+    - ureq 3 (default-features=false, features=[rustls-no-provider, rustls-webpki-roots])
+    - rustls 0.23 (default-features=false, features=[ring, std, tls12])
+    - serde 1 (derive)
+    - serde_json 1
+  license: MIT OR Apache-2.0
+  isolation: 仅新 crate harness-transport 依赖; harness-llm/core/types/log/caps 保持零外部依赖
+  rules: [版本钉 workspace.dependencies, Cargo.lock 提交, TLS 证书校验禁止关闭, 无 aws-lc C 构建链]
+
+hard_constraints:
+  - API key 只经 env 注入 (env var 名引用, 对照 harness-settings CredentialRef 语义); 明文永不入日志/错误/Debug/仓库
+  - 测试用 mock/本地回环 (127.0.0.1 TcpListener) 不烧真实额度, 不发真实请求到付费端点
+  - TLS 证书校验不许关 (无 danger_accept_invalid_certs 等任何开关)
+  - 错误脱敏延续 harness-llm redact_secrets; 响应体回显进错误前必须脱敏+截断
+  - base_url 校验对照 config.ts:335-341: HTTP(S) root, 无 credentials/query/fragment; 非回环地址必须 https
+
+cards:
+  - card_id: M1.5-004
+    upstream_group: packages/llm/llm-deepseek (adapter.ts/transport.ts/serialize.ts/translate.ts/messages-api.ts/config.ts)
+    target_crate: harness-transport (new, 唯一 ureq/rustls/serde 依赖方)
+    priority: P0
+    invariants: [1, 2, 3]
+    acceptance:
+      - MessagesProvider 实现 harness_llm::LlmProvider: POST {messagesApiRoot(base_url)}/messages, headers content-type/accept text/event-stream/anthropic-version 2023-06-01 + auth header (adapter.ts:160-175)
+      - 请求体序列化子集: model/system/messages(text/tool_use/tool_result)/tools/max_tokens/temperature/stop/stream=true, 对照 serialize.ts; 未支持块结构化拒绝不静默丢弃
+      - 响应 SSE 流经 harness-llm SseParser+Assembler 组装 CompletionResponse (对照 translate.ts 事件映射子集: message_start/content_block_delta/message_delta/message_stop/error)
+      - HTTP 错误分类对照 transport.ts providerError (401/403 AUTH, 402/QUOTA, 429 RATE_LIMIT+Retry-After, 400/413 INVALID_REQUEST, 5xx SERVER, 其余 HTTP_<status>); 非 JSON 网关错误以状态码为准
+      - 超时 (connect/read/total 可配有上限) 与响应体大小上限; 重定向拒绝 (adapter.ts redirect error)
+      - env key 缺失 fail-closed MissingCredential, 不发请求; Debug/错误不含明文 key (回归单测)
+      - 本地回环集成测试: TcpListener mock server 验证请求头/体、SSE 组装、429 分类、key 不泄漏; 零真实网络请求
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, disable-tls-verify, real-network-in-tests]
+    known_differences:
+      - "同步阻塞 ureq 3 + rustls 0.23 (ring + webpki-roots) 实现 harness_llm::LlmProvider::complete, 无异步 ReadableStream/AbortSignal/idleWatchdog (以 timeout_connect/timeout_per_read/timeout_global + max_response_bytes 替代)"
+      - "请求序列化子集仅覆盖 model/system/messages(text/tool_use/tool_result)/tools/max_tokens/temperature/stop_sequences/stream=true; 出站 ContentBlock::Reasoning 与非对应角色的 tool 块显式返回 UnsupportedContent 不静默丢弃, 未发送 thinking/output_config 字段, AssistantMessage 暂不持久化原生 thinking replay signature"
+      - "未实现 DSH Files API (DeepSeekFileStore/RequestFiles/MESSAGES_FILES_BETA)、图片附件 (prepareImages/inlineImages)、mid-conversation tool_addition/tool_removal (MESSAGES_TOOL_CHANGES_BETA)、request-extensions、attributionHeaders/x-deepseek-harness-user-id 及 /models 列表缓存"
+      - "base_url 校验在 DSH config.ts:335-341 基础上进一步收紧: 非回环地址强制 https://, 明文 http:// 仅允许回环 (localhost/127.0.0.0/8/[::1]) 供本地测试; 同时对 connect/read/total 超时与响应体/错误体字节数设硬上限"
+      - "认证头固定为 x-api-key, 经 CredentialRef (env var 名) 在每次 complete 调用时通过 ProcessEnvLookup 或测试注入 EnvLookup 懒解析并经 normalize_api_key 校验, 未实现 DSH onRequestError 凭据刷新/revoked 中止回调"
