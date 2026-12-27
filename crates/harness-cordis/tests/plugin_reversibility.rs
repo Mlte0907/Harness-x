@@ -410,3 +410,121 @@ fn fiber_restart_reloads_plugin_and_rejects_when_dependency_disappears() {
     fiber.dispose().unwrap();
     assert_eq!(fiber.state(), FiberState::Disposed);
 }
+
+#[test]
+fn fiber_restart_unload_failure_exits_unloading_and_remains_disposable() {
+    let root = Context::root();
+    let cleanup_log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let log_for_plugin = Arc::clone(&cleanup_log);
+
+    let fiber = root
+        .plugin(FnPlugin::new("unload-fails-on-restart", move |ctx| {
+            ctx.provide("transient-svc", "v1".to_owned())?;
+            let l1 = Arc::clone(&log_for_plugin);
+            ctx.effect_fn("ok-first", move || {
+                l1.lock().unwrap().push("ok-first");
+                Ok(())
+            })?;
+            let l2 = Arc::clone(&log_for_plugin);
+            ctx.effect_fn("boom-second", move || {
+                l2.lock().unwrap().push("boom-second");
+                Err(HarnessError::new(
+                    ErrorCode::EffectFailed,
+                    "clean unload",
+                    "unload disposable failed",
+                    "test::restart_unload_fail",
+                    "fix unload disposable",
+                ))
+            })?;
+            Ok(())
+        }))
+        .unwrap();
+
+    assert_eq!(fiber.state(), FiberState::Active);
+    assert!(root.has("transient-svc").unwrap());
+
+    // Restart fails during unload, but all disposables run and fiber MUST NOT stay stuck in Unloading.
+    let err = fiber.restart().unwrap_err();
+    assert_eq!(err.code, ErrorCode::EffectFailed);
+    assert!(err.found.contains("unload disposable failed"));
+    assert_eq!(
+        *cleanup_log.lock().unwrap(),
+        vec!["boom-second", "ok-first"]
+    );
+    assert!(!root.has("transient-svc").unwrap());
+    assert!(fiber.get_effects().is_empty());
+    assert_eq!(fiber.state(), FiberState::Pending);
+    assert_ne!(fiber.state(), FiberState::Unloading);
+
+    // Fiber can still be cleanly disposed and detached from registry.
+    fiber.dispose().unwrap();
+    assert_eq!(fiber.state(), FiberState::Disposed);
+    assert_eq!(fiber.uid(), None);
+    assert_eq!(root.registry().size(), 0);
+}
+
+#[test]
+fn fiber_restart_apply_failure_rolls_back_partial_services_and_effects_then_marks_failed() {
+    let root = Context::root();
+    let run_count = Arc::new(Mutex::new(0u32));
+    let rollback_order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    let rc = Arc::clone(&run_count);
+    let rb = Arc::clone(&rollback_order);
+    let fiber = root
+        .plugin(FnPlugin::new("flaky-restart", move |ctx| {
+            let mut count = rc.lock().unwrap();
+            *count += 1;
+            let n = *count;
+            if n == 1 {
+                ctx.provide("gen-svc", 1u32)?;
+                return Ok(());
+            }
+
+            // Second run (restart) registers partial service, effects, and listener before failing.
+            ctx.provide("partial-svc", 2u32)?;
+            let rb1 = Arc::clone(&rb);
+            ctx.effect_fn("partial-eff-1", move || {
+                rb1.lock().unwrap().push("partial-eff-1");
+                Ok(())
+            })?;
+            ctx.on_emit::<AuditEvent>(|_| Ok(()))?;
+            let rb2 = Arc::clone(&rb);
+            ctx.effect_fn("partial-eff-2", move || {
+                rb2.lock().unwrap().push("partial-eff-2");
+                Ok(())
+            })?;
+
+            Err(HarnessError::new(
+                ErrorCode::EffectFailed,
+                "restart apply ok",
+                "restart apply exploded midway",
+                "test::restart_apply_fail",
+                "fix restart apply",
+            ))
+        }))
+        .unwrap();
+
+    assert_eq!(*root.locate::<u32>("gen-svc").unwrap(), 1);
+    assert_eq!(fiber.state(), FiberState::Active);
+
+    let err = fiber.restart().unwrap_err();
+    assert_eq!(err.code, ErrorCode::EffectFailed);
+    assert!(err.found.contains("restart apply exploded midway"));
+
+    // All partial disposables were drained in reverse order, services/listeners gone, state Failed.
+    assert_eq!(fiber.state(), FiberState::Failed);
+    assert_eq!(
+        *rollback_order.lock().unwrap(),
+        vec!["partial-eff-2", "partial-eff-1"]
+    );
+    assert!(!root.has("gen-svc").unwrap());
+    assert!(!root.has("partial-svc").unwrap());
+    assert_eq!(root.events().listener_count(AuditEvent::NAME), 0);
+    assert!(fiber.get_effects().is_empty());
+
+    // Disposing a Failed fiber works cleanly and removes it from registry.
+    fiber.dispose().unwrap();
+    assert_eq!(fiber.state(), FiberState::Disposed);
+    assert_eq!(root.registry().size(), 0);
+}

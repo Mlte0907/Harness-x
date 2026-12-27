@@ -249,8 +249,11 @@ impl RegistryService {
 
     /// Mount `plugin` in the current context with explicitly approved [`Grant`] entries.
     ///
-    /// Even when mounted from a parent context that holds grants, the child plugin only receives
-    /// capabilities explicitly listed in `grants` (no ambient grant inheritance).
+    /// Enforces monotonic capability attenuation (Invariant #2): every capability in `grants`
+    /// must already be authorized by `self.ctx.gate()` (including on root, where `root_gate`
+    /// defines the delegatable upper bound). Even when mounted from a parent context that holds
+    /// grants, the child plugin only receives capabilities explicitly listed in `grants` (no
+    /// ambient grant inheritance).
     pub fn plugin_with_grants<P: Plugin>(
         &self,
         plugin: P,
@@ -420,6 +423,138 @@ mod tests {
         assert_eq!(err.code, ErrorCode::EffectFailed);
         assert!(!root.has("ephemeral").unwrap());
         assert_eq!(*rolled_back.lock().unwrap(), vec!["cleanup-1"]);
+        assert_eq!(root.registry().size(), 0);
+    }
+
+    #[test]
+    fn deny_all_plugin_cannot_escalate_caps_via_child_plugin_with_grants() {
+        let sim = Arc::new(SimHost::new(5_000));
+        let root_gate = CapabilityGate::from_grants(
+            "root",
+            [Grant::direct([Cap::Fs, Cap::Clock, Cap::Process])],
+        );
+        let root = Context::root_with_host(Arc::clone(&sim) as Arc<dyn HostCaps>, root_gate);
+
+        let child_ran = Arc::new(AtomicBool::new(false));
+        let child_ran_outer = Arc::clone(&child_ran);
+
+        // Outer plugin has default caps=[] (no grants); attempting to mint Cap::Fs for a child
+        // inside apply() must fail closed with CapabilityDenied without calling child apply().
+        let outer = root
+            .plugin(FnPlugin::new("deny-all-parent", move |ctx| {
+                let flag1 = Arc::clone(&child_ran_outer);
+                let err_declared = ctx
+                    .plugin_with_grants(
+                        FnPlugin::new("escalated-declared", move |_| {
+                            flag1.store(true, Ordering::SeqCst);
+                            Ok(())
+                        })
+                        .with_declared_caps([Cap::Fs]),
+                        [Grant::direct([Cap::Fs])],
+                    )
+                    .unwrap_err();
+                assert_eq!(err_declared.code, ErrorCode::CapabilityDenied);
+                assert!(err_declared.found.contains("Fs"));
+
+                let flag2 = Arc::clone(&child_ran_outer);
+                let err_undeclared = ctx
+                    .plugin_with_grants(
+                        FnPlugin::new("escalated-undeclared", move |_| {
+                            flag2.store(true, Ordering::SeqCst);
+                            Ok(())
+                        }),
+                        [Grant::direct([Cap::Fs])],
+                    )
+                    .unwrap_err();
+                assert_eq!(err_undeclared.code, ErrorCode::CapabilityDenied);
+                Ok(())
+            }))
+            .unwrap();
+
+        assert!(!child_ran.load(Ordering::SeqCst));
+        assert!(!root.registry().has("escalated-declared"));
+        assert!(!root.registry().has("escalated-undeclared"));
+        outer.dispose().unwrap();
+
+        // Root with deny-all gate also enforces the upper bound: cannot grant Cap::Fs.
+        let deny_root = Context::root_with_deny_all_host(sim as Arc<dyn HostCaps>);
+        let root_child_ran = Arc::new(AtomicBool::new(false));
+        let rcr = Arc::clone(&root_child_ran);
+        let err = deny_root
+            .plugin_with_grants(
+                FnPlugin::new("root-escalated", move |_| {
+                    rcr.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+                .with_declared_caps([Cap::Fs]),
+                [Grant::direct([Cap::Fs])],
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::CapabilityDenied);
+        assert!(!root_child_ran.load(Ordering::SeqCst));
+        assert_eq!(deny_root.registry().size(), 0);
+    }
+
+    #[test]
+    fn plugin_with_fs_cap_cannot_grant_process_cap_to_child_plugin() {
+        let sim = Arc::new(SimHost::new(5_000));
+        let root_gate = CapabilityGate::from_grants(
+            "root",
+            [Grant::direct([Cap::Fs, Cap::Clock, Cap::Process])],
+        );
+        let root = Context::root_with_host(Arc::clone(&sim) as Arc<dyn HostCaps>, root_gate);
+
+        let process_child_ran = Arc::new(AtomicBool::new(false));
+        let pcr = Arc::clone(&process_child_ran);
+        let fs_child_ran = Arc::new(AtomicBool::new(false));
+        let fcr = Arc::clone(&fs_child_ran);
+
+        let parent = root
+            .plugin_with_grants(
+                FnPlugin::new("fs-only-parent", move |ctx| {
+                    // Attempting to grant Cap::Process when parent only holds Cap::Fs is rejected.
+                    let flag = Arc::clone(&pcr);
+                    let err = ctx
+                        .plugin_with_grants(
+                            FnPlugin::new("process-child", move |_| {
+                                flag.store(true, Ordering::SeqCst);
+                                Ok(())
+                            })
+                            .with_declared_caps([Cap::Process]),
+                            [Grant::direct([Cap::Process])],
+                        )
+                        .unwrap_err();
+                    assert_eq!(err.code, ErrorCode::CapabilityDenied);
+                    assert!(err.found.contains("Process"));
+
+                    // Delegating a subset of parent's own caps (Cap::Fs) succeeds.
+                    let fs_flag = Arc::clone(&fcr);
+                    let _child_ok = ctx.plugin_with_grants(
+                        FnPlugin::new("fs-child", move |cctx| {
+                            fs_flag.store(true, Ordering::SeqCst);
+                            let fs = cctx.fs_cap()?;
+                            fs.write_string(&SafePath::new("child/ok.txt")?, "delegated")?;
+                            assert_eq!(
+                                cctx.process_cap().unwrap_err().code,
+                                ErrorCode::CapabilityDenied
+                            );
+                            Ok(())
+                        })
+                        .with_declared_caps([Cap::Fs]),
+                        [Grant::direct([Cap::Fs])],
+                    )?;
+                    Ok(())
+                })
+                .with_declared_caps([Cap::Fs]),
+                [Grant::direct([Cap::Fs])],
+            )
+            .unwrap();
+
+        assert!(!process_child_ran.load(Ordering::SeqCst));
+        assert!(!root.registry().has("process-child"));
+        assert!(fs_child_ran.load(Ordering::SeqCst));
+        assert!(root.registry().has("fs-child"));
+        parent.dispose().unwrap();
         assert_eq!(root.registry().size(), 0);
     }
 }

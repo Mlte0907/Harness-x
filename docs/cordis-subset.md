@@ -84,7 +84,7 @@
 |---|---|---|---|
 | `DispatchMode` (`:37`) | 子集简化 | `events::DispatchMode` (`Emit`/`Serial`/`Bail`/`Waterfall`) | 4 种同步/顺序模式语义对齐；`parallel` 因与纯 `std` 同步模型冲突刻意不假装实现，已在 `known_differences` 登记。 |
 | `isBailed` (`:12`) | 已移植 | `events::Bailable` + `is_bailed` | `Option::Some(_)` 与 `true` 触发 bail，`None` 与 `false` 继续。 |
-| `EventOptions` (`:124`) | 已移植 | `events::EventOptions` (`prepend`, `global`) | 完整保留前置插入与全局标记选项。 |
+| `EventOptions` (`:124`) | 子集简化 | `events::EventOptions` (`prepend`, `global`) | `prepend` 全通道完整对齐；`global` 对齐上游 `events.ts:190-192` + `reflect.ts:395,412`（仅在有 `Context.filter` 时绕过过滤；普通事件无 `thisArg[Context.filter]` 默认向全部监听器派发）。M0 内置 `ServiceEvent` (`internal/service`) 已按上游语义对 `owner_scope` 做隔离作用域过滤并由 `global: true` 绕过；用户自定义事件的 `thisArg[Context.filter]` 暂不移植。 |
 | `Hook` (`:132`) | 子集简化 | 内部 `HookEntry` | 保留 `removed: AtomicBool` 快照跳过语义（派发期间动态注销立即生效）。 |
 | `EventsService` (`:143`) | 子集简化 | `events::EventsService` | 已移植类型化 `on_*`/`once_*` 与 `emit`/`serial`/`bail`/`waterfall` + `listener_count`；`parallel` 与弱类型 `dispatch(type, args[])` 暂不移植。 |
 | `Events` 内置事件 (`:373`) | 子集简化 | `Event` trait + `StatusEvent` / `PluginEvent` / `ServiceEvent` | 移植核心生命周期事件（`internal/status`/`internal/plugin`/`internal/service`）；proxy/config 拦截事件（`internal/get`/`set`/`update`/`commit`/`config`/`listener`/`dispatch`）留待后续按需扩充。 |

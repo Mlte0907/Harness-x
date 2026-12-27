@@ -102,11 +102,19 @@ pub fn is_bailed<T: Bailable>(value: &T) -> bool {
 /// Options accepted when registering an event listener.
 ///
 /// Mirrors `interface EventOptions` (`upstream/dsh/vendor/cordis/src/events.ts:124-129`).
+///
+/// Subset semantics (`docs/cordis-subset.md` §6):
+/// - `prepend`: inserts before existing listeners on the same event channel.
+/// - `global`: in upstream `events.ts:190-192`, `global` bypasses `thisArg[Context.filter]`
+///   (plain `ctx.emit(name, ...)` has no filter and delivers to all listeners). In M0, built-in
+///   [`ServiceEvent`] (`internal/service`) applies upstream's isolation-scope filter
+///   (`reflect.ts:395,412`), which `global: true` bypasses; custom `thisArg[Context.filter]` on
+///   arbitrary user events is not yet ported.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EventOptions {
     /// Insert the listener before existing listeners for the same event.
     pub prepend: bool,
-    /// Receive the event regardless of scope filter checks.
+    /// Receive filtered events (such as isolated `ServiceEvent`) regardless of scope filter checks.
     pub global: bool,
 }
 
@@ -195,12 +203,52 @@ type WaterfallCallback<E> = Arc<
 
 struct HookEntry {
     id: u64,
-    #[allow(dead_code)]
     owner_scope: ScopeId,
-    #[allow(dead_code)]
     global: bool,
     removed: AtomicBool,
     callback: Arc<dyn Any + Send + Sync>,
+}
+
+/// Synchronizes single-shot listener firing with post-registration disposer installation so a
+/// concurrent first-frame dispatch can never skip hook removal (`own-design`).
+struct OnceDisposerGate {
+    inner: Mutex<(bool, Option<Disposable>)>,
+}
+
+impl OnceDisposerGate {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new((false, None)),
+        }
+    }
+
+    /// Claim the single execution. Returns `None` if already fired; otherwise `Some(disposer)`
+    /// where any installed `Disposable` should be disposed outside the lock.
+    fn try_fire(&self) -> Option<Option<Disposable>> {
+        let mut guard = self.inner.lock().expect("OnceDisposerGate mutex poisoned");
+        if guard.0 {
+            return None;
+        }
+        guard.0 = true;
+        Some(guard.1.take())
+    }
+
+    /// Install the registered disposer; if the listener already fired concurrently before
+    /// installation completed, immediately dispose it outside the lock.
+    fn install(&self, disposer: Disposable) {
+        let already_fired = {
+            let mut guard = self.inner.lock().expect("OnceDisposerGate mutex poisoned");
+            if guard.0 {
+                true
+            } else {
+                guard.1 = Some(disposer.clone());
+                false
+            }
+        };
+        if already_fired {
+            let _ = disposer.dispose();
+        }
+    }
 }
 
 struct EventBucket {
@@ -330,6 +378,25 @@ pub(crate) fn emit_internal<E: Event<Output = ()>>(
         bus.snapshot_hooks::<E>(HookChannel::Emit)?
     };
     dispatch_emit::<E>(hooks, payload)
+}
+
+/// Internal helper emitting built-in events with an upstream-aligned scope filter
+/// (`events.ts:190-192`: `hook.global || filter(hook.owner_scope)`), evaluating `filter` outside
+/// the event bus lock to preserve strict lock ordering.
+pub(crate) fn emit_internal_filtered<E: Event<Output = ()>>(
+    runtime: &Arc<CordisRuntime>,
+    payload: &E::Payload,
+    mut filter: impl FnMut(ScopeId) -> bool,
+) -> Result<(), HarnessError> {
+    let hooks = {
+        let bus = runtime.events.lock().expect("EventBusState mutex poisoned");
+        bus.snapshot_hooks::<E>(HookChannel::Emit)?
+    };
+    let filtered: Vec<Arc<HookEntry>> = hooks
+        .into_iter()
+        .filter(|hook| hook.global || filter(hook.owner_scope))
+        .collect();
+    dispatch_emit::<E>(filtered, payload)
 }
 
 fn dispatch_emit<E: Event>(
@@ -531,25 +598,18 @@ impl EventsService {
         options: EventOptions,
         listener: impl Fn(&E::Payload) -> Result<(), HarnessError> + Send + Sync + 'static,
     ) -> Result<Disposable, HarnessError> {
-        let fired = Arc::new(AtomicBool::new(false));
-        let disposer_slot: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
-        let slot_for_cb = Arc::clone(&disposer_slot);
+        let gate = Arc::new(OnceDisposerGate::new());
+        let gate_for_cb = Arc::clone(&gate);
         let disposer = self.on_emit_with::<E>(options, move |payload| {
-            if fired.swap(true, Ordering::SeqCst) {
+            let Some(maybe_d) = gate_for_cb.try_fire() else {
                 return Ok(());
-            }
-            let maybe_d = slot_for_cb
-                .lock()
-                .expect("once_emit disposer slot poisoned")
-                .take();
+            };
             if let Some(d) = maybe_d {
                 let _ = d.dispose();
             }
             listener(payload)
         })?;
-        *disposer_slot
-            .lock()
-            .expect("once_emit disposer slot poisoned") = Some(disposer.clone());
+        gate.install(disposer.clone());
         Ok(disposer)
     }
 
@@ -585,25 +645,18 @@ impl EventsService {
             + Sync
             + 'static,
     ) -> Result<Disposable, HarnessError> {
-        let fired = Arc::new(AtomicBool::new(false));
-        let disposer_slot: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
-        let slot_for_cb = Arc::clone(&disposer_slot);
+        let gate = Arc::new(OnceDisposerGate::new());
+        let gate_for_cb = Arc::clone(&gate);
         let disposer = self.on_bail_with::<E>(EventOptions::default(), move |payload| {
-            if fired.swap(true, Ordering::SeqCst) {
+            let Some(maybe_d) = gate_for_cb.try_fire() else {
                 return Ok(None);
-            }
-            let maybe_d = slot_for_cb
-                .lock()
-                .expect("once_bail disposer slot poisoned")
-                .take();
+            };
             if let Some(d) = maybe_d {
                 let _ = d.dispose();
             }
             listener(payload)
         })?;
-        *disposer_slot
-            .lock()
-            .expect("once_bail disposer slot poisoned") = Some(disposer.clone());
+        gate.install(disposer.clone());
         Ok(disposer)
     }
 
@@ -671,25 +724,18 @@ impl EventsService {
             + Sync
             + 'static,
     ) -> Result<Disposable, HarnessError> {
-        let fired = Arc::new(AtomicBool::new(false));
-        let disposer_slot: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
-        let slot_for_cb = Arc::clone(&disposer_slot);
+        let gate = Arc::new(OnceDisposerGate::new());
+        let gate_for_cb = Arc::clone(&gate);
         let disposer = self.on_waterfall_with::<E>(EventOptions::default(), move |payload, next| {
-            if fired.swap(true, Ordering::SeqCst) {
+            let Some(maybe_d) = gate_for_cb.try_fire() else {
                 return next();
-            }
-            let maybe_d = slot_for_cb
-                .lock()
-                .expect("once_waterfall disposer slot poisoned")
-                .take();
+            };
             if let Some(d) = maybe_d {
                 let _ = d.dispose();
             }
             listener(payload, next)
         })?;
-        *disposer_slot
-            .lock()
-            .expect("once_waterfall disposer slot poisoned") = Some(disposer.clone());
+        gate.install(disposer.clone());
         Ok(disposer)
     }
 
@@ -1023,5 +1069,157 @@ mod tests {
 
         let dispatch_err = root.emit::<ConflictingPing>(&123).unwrap_err();
         assert_eq!(dispatch_err.code, ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn service_event_respects_isolation_scope_filter_and_global_override() {
+        use crate::context::ScopeLabel;
+
+        let root = Context::root();
+        let child = root.child();
+        let shared = ScopeLabel::fresh();
+        let iso_a = root.isolate_with("db", shared).unwrap();
+        let iso_b = root.isolate_with("db", shared).unwrap();
+        let iso_ns = root.isolate_namespace("alpha").unwrap();
+
+        let root_local = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+        let root_global = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+        let peer_local = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+
+        let rl = Arc::clone(&root_local);
+        let _s1 = root
+            .on_emit::<ServiceEvent>(move |ev| {
+                rl.lock().unwrap().push((ev.name.clone(), ev.provided));
+                Ok(())
+            })
+            .unwrap();
+
+        let rg = Arc::clone(&root_global);
+        let _s2 = root
+            .on_emit_with::<ServiceEvent>(
+                EventOptions {
+                    prepend: false,
+                    global: true,
+                },
+                move |ev| {
+                    rg.lock().unwrap().push((ev.name.clone(), ev.provided));
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        let pl = Arc::clone(&peer_local);
+        let _s3 = iso_b
+            .on_emit::<ServiceEvent>(move |ev| {
+                pl.lock().unwrap().push((ev.name.clone(), ev.provided));
+                Ok(())
+            })
+            .unwrap();
+
+        // 1. Non-isolated child provision is visible to root_local, root_global, and peer_local
+        //    (since peer_local only isolated "db", not "cache").
+        let d_cache = child.provide("cache", 1u32).unwrap();
+        assert_eq!(*root_local.lock().unwrap(), vec![("cache".into(), true)]);
+        assert_eq!(*root_global.lock().unwrap(), vec![("cache".into(), true)]);
+        assert_eq!(*peer_local.lock().unwrap(), vec![("cache".into(), true)]);
+        d_cache.dispose().unwrap();
+
+        root_local.lock().unwrap().clear();
+        root_global.lock().unwrap().clear();
+        peer_local.lock().unwrap().clear();
+
+        // 2. Isolated "db" in iso_a: root_local (global=false) is filtered out;
+        //    root_global (global=true) and joined peer iso_b receive both provide & dispose!
+        let d_db = iso_a.provide("db", "iso-db".to_owned()).unwrap();
+        d_db.dispose().unwrap();
+
+        assert!(root_local.lock().unwrap().is_empty());
+        assert_eq!(
+            *root_global.lock().unwrap(),
+            vec![("db".into(), true), ("db".into(), false)]
+        );
+        assert_eq!(
+            *peer_local.lock().unwrap(),
+            vec![("db".into(), true), ("db".into(), false)]
+        );
+
+        root_local.lock().unwrap().clear();
+        root_global.lock().unwrap().clear();
+
+        // 3. Namespace-isolated "alpha:svc": root_local filtered out, root_global receives it.
+        let d_alpha = iso_ns.provide("alpha:svc", 7u32).unwrap();
+        d_alpha.dispose().unwrap();
+        assert!(root_local.lock().unwrap().is_empty());
+        assert_eq!(
+            *root_global.lock().unwrap(),
+            vec![("alpha:svc".into(), true), ("alpha:svc".into(), false)]
+        );
+    }
+
+    #[test]
+    fn once_disposer_gate_disposes_when_fired_before_install() {
+        let gate = OnceDisposerGate::new();
+        let disposed_count = Arc::new(Mutex::new(0u32));
+        let dc = Arc::clone(&disposed_count);
+        let disposer = Disposable::new("once-hook", move || {
+            *dc.lock().unwrap() += 1;
+            Ok(())
+        });
+
+        // Simulate concurrent first-frame race: event fires BEFORE `install(disposer)` completes.
+        let first = gate.try_fire();
+        assert!(first.is_some());
+        assert!(first.unwrap().is_none());
+
+        // Second concurrent fire is rejected.
+        assert!(gate.try_fire().is_none());
+
+        // When registration installs the disposer, it immediately disposes the hook!
+        gate.install(disposer.clone());
+        assert!(disposer.is_disposed());
+        assert_eq!(*disposed_count.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn once_emit_concurrent_first_frame_always_unregisters_hook() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        for _ in 0..64 {
+            let root = Context::root();
+            let fired = Arc::new(Mutex::new(0u32));
+            let barrier = Arc::new(Barrier::new(2));
+
+            let b_emit = Arc::clone(&barrier);
+            let ctx_emit = root.clone();
+            let t_emit = thread::spawn(move || {
+                b_emit.wait();
+                ctx_emit.emit::<PingEvent>(&"race-1".into()).unwrap();
+            });
+
+            let f_cb = Arc::clone(&fired);
+            barrier.wait();
+            let _disp = root
+                .once_emit::<PingEvent>(move |_| {
+                    *f_cb.lock().unwrap() += 1;
+                    Ok(())
+                })
+                .unwrap();
+
+            t_emit.join().unwrap();
+
+            // Trigger a second emit in case the concurrent emit ran before registration finished.
+            root.emit::<PingEvent>(&"race-2".into()).unwrap();
+            assert_eq!(*fired.lock().unwrap(), 1);
+            assert_eq!(
+                root.events().listener_count(PingEvent::NAME),
+                0,
+                "once_emit hook must never leak after firing"
+            );
+            assert!(
+                root.fiber().get_effects().is_empty(),
+                "once_emit fiber disposable must be removed after firing"
+            );
+        }
     }
 }

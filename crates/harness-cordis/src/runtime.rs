@@ -138,6 +138,46 @@ impl RuntimeState {
         None
     }
 
+    fn effective_namespace_isolation(&self, start_scope: ScopeId, ns: &str) -> Option<ScopeId> {
+        let mut curr = Some(start_scope);
+        while let Some(scope_id) = curr {
+            let node = self.scopes.get(&scope_id)?;
+            if node.own_isolated_namespaces.contains(ns) {
+                return Some(scope_id);
+            }
+            curr = node.parent;
+        }
+        None
+    }
+
+    fn remove_service_impl_if_uid(
+        &mut self,
+        scope_id: ScopeId,
+        isolate_label: Option<ScopeLabel>,
+        normalized_name: &str,
+        impl_uid: u64,
+    ) {
+        if let Some(node) = self.scopes.get_mut(&scope_id) {
+            if node
+                .local_services
+                .get(normalized_name)
+                .is_some_and(|e| e.uid == impl_uid)
+            {
+                node.local_services.remove(normalized_name);
+            }
+        }
+        if let Some(iso) = isolate_label {
+            let key = (iso, normalized_name.to_owned());
+            if self
+                .shared_isolated_services
+                .get(&key)
+                .is_some_and(|e| e.uid == impl_uid)
+            {
+                self.shared_isolated_services.remove(&key);
+            }
+        }
+    }
+
     fn is_ancestor_or_same_fiber(&self, maybe_ancestor: FiberId, descendant: FiberId) -> bool {
         let mut curr = Some(descendant);
         while let Some(fid) = curr {
@@ -302,6 +342,30 @@ impl CordisRuntime {
     pub(crate) fn parent_scope_id(&self, scope_id: ScopeId) -> Option<ScopeId> {
         let state = self.state.lock().expect("CordisRuntime state mutex poisoned");
         state.scopes.get(&scope_id).and_then(|s| s.parent)
+    }
+
+    /// Returns whether `scope_a` and `scope_b` resolve service `normalized_name` within the same
+    /// isolation scope (matching `upstream/dsh/vendor/cordis/src/reflect.ts:395,412`).
+    pub(crate) fn same_service_isolation(
+        &self,
+        scope_a: ScopeId,
+        scope_b: ScopeId,
+        normalized_name: &str,
+    ) -> bool {
+        let state = self.state.lock().expect("CordisRuntime state mutex poisoned");
+        if state.effective_isolation(scope_a, normalized_name)
+            != state.effective_isolation(scope_b, normalized_name)
+        {
+            return false;
+        }
+        if let Some((ns, _)) = normalized_name.split_once(':') {
+            if state.effective_namespace_isolation(scope_a, ns)
+                != state.effective_namespace_isolation(scope_b, ns)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     pub(crate) fn resolve_intercepts(
@@ -526,6 +590,21 @@ impl CordisRuntime {
 
         let (impl_uid, isolate_label) = {
             let mut state = self.state.lock().expect("CordisRuntime state mutex poisoned");
+            let rec = state.fibers.get(&fiber_id).ok_or_else(|| {
+                inactive_effect_error(
+                    fiber_id,
+                    FiberState::Disposed,
+                    "harness-cordis::reflect::ReflectService::provide",
+                )
+            })?;
+            if rec.uid.is_none() || matches!(rec.state, FiberState::Unloading | FiberState::Disposed) {
+                return Err(inactive_effect_error(
+                    fiber_id,
+                    rec.state,
+                    "harness-cordis::reflect::ReflectService::provide",
+                ));
+            }
+
             let isolate_label = state.effective_isolation(scope_id, &normalized);
 
             // Check duplicate in same scope node.
@@ -586,7 +665,7 @@ impl CordisRuntime {
         let rt_for_dispose = Arc::clone(self);
         let name_for_dispose = normalized.clone();
         let label = format!("ctx.provide(\"{normalized}\")");
-        let disposable = self.register_fiber_disposable(
+        let result = self.register_fiber_disposable(
             fiber_id,
             EffectMeta::leaf(label),
             move || {
@@ -595,44 +674,56 @@ impl CordisRuntime {
                         .state
                         .lock()
                         .expect("CordisRuntime state mutex poisoned");
-                    if let Some(node) = state.scopes.get_mut(&scope_id) {
-                        if node
-                            .local_services
-                            .get(&name_for_dispose)
-                            .is_some_and(|e| e.uid == impl_uid)
-                        {
-                            node.local_services.remove(&name_for_dispose);
-                        }
-                    }
-                    if let Some(iso) = isolate_label {
-                        let key = (iso, name_for_dispose.clone());
-                        if state
-                            .shared_isolated_services
-                            .get(&key)
-                            .is_some_and(|e| e.uid == impl_uid)
-                        {
-                            state.shared_isolated_services.remove(&key);
-                        }
-                    }
+                    state.remove_service_impl_if_uid(
+                        scope_id,
+                        isolate_label,
+                        &name_for_dispose,
+                        impl_uid,
+                    );
                 }
-                let _ = crate::events::emit_internal::<ServiceEvent>(
+                let rt_for_filter = Arc::clone(&rt_for_dispose);
+                let name_for_filter = name_for_dispose.clone();
+                let _ = crate::events::emit_internal_filtered::<ServiceEvent>(
                     &rt_for_dispose,
                     &ServiceChange {
                         name: name_for_dispose,
                         scope_id,
                         provided: false,
                     },
+                    move |owner_scope| {
+                        rt_for_filter.same_service_isolation(
+                            owner_scope,
+                            scope_id,
+                            &name_for_filter,
+                        )
+                    },
                 );
                 Ok(())
             },
-        )?;
+        );
 
-        let _ = crate::events::emit_internal::<ServiceEvent>(
+        let disposable = match result {
+            Ok(disposable) => disposable,
+            Err(err) => {
+                // Roll back orphan local/shared service entries if the fiber concurrently became
+                // inactive before disposable registration completed (uid-matched removal).
+                let mut state = self.state.lock().expect("CordisRuntime state mutex poisoned");
+                state.remove_service_impl_if_uid(scope_id, isolate_label, &normalized, impl_uid);
+                return Err(err);
+            }
+        };
+
+        let rt_for_filter = Arc::clone(self);
+        let name_for_filter = normalized.clone();
+        let _ = crate::events::emit_internal_filtered::<ServiceEvent>(
             self,
             &ServiceChange {
                 name: normalized,
                 scope_id,
                 provided: true,
+            },
+            move |owner_scope| {
+                rt_for_filter.same_service_isolation(owner_scope, scope_id, &name_for_filter)
             },
         );
 
@@ -750,8 +841,31 @@ impl CordisRuntime {
             ));
         }
 
-        // 1. Validate capability declarations against approved Grants (Invariant #2: deny-by-default).
+        // 1. Validate monotonic capability attenuation against parent_ctx.gate() AND verify
+        //    declared_caps against approved Grants (Invariant #2: deny-by-default & no escalation).
         let gate = CapabilityGate::from_grants(plugin_name.clone(), grants);
+        for cap in gate.granted_caps() {
+            parent_ctx.gate().check(cap).map_err(|_| {
+                HarnessError::new(
+                    ErrorCode::CapabilityDenied,
+                    format!(
+                        "parent context `{}` to hold Cap::{cap} before delegating it to plugin `{plugin_name}`",
+                        parent_ctx.gate().subject()
+                    ),
+                    format!(
+                        "parent context `{}` attempted to grant Cap::{cap} to `{plugin_name}` without holding it (parent granted caps: {:?})",
+                        parent_ctx.gate().subject(),
+                        parent_ctx.gate().granted_caps()
+                    ),
+                    "harness-cordis::registry::RegistryService::plugin_with_grants (Invariant #2 / monotonic capability attenuation)",
+                    format!(
+                        "only delegate capabilities already authorized on parent context `{}` (root_gate defines the upper bound)",
+                        parent_ctx.gate().subject()
+                    ),
+                )
+            })?;
+        }
+
         for cap in plugin.declared_caps() {
             gate.check(cap).map_err(|_| {
                 HarnessError::new(
@@ -983,7 +1097,7 @@ impl CordisRuntime {
     /// Unload effects and immediately re-run a plugin fiber (`upstream/dsh/vendor/cordis/src/fiber.ts:836`).
     pub(crate) fn restart_fiber(self: &Arc<Self>, fiber_id: FiberId) -> Result<(), HarnessError> {
         self.assert_fiber_active(fiber_id)?;
-        let (drained, plugin, scope_id, gate, inject_keys, name) = {
+        let (old_state, drained, plugin, scope_id, gate, inject_keys, name) = {
             let mut state = self.state.lock().expect("CordisRuntime state mutex poisoned");
             let name = state.fiber_name(fiber_id);
             let rec = state.fibers.get_mut(&fiber_id).ok_or_else(|| {
@@ -993,6 +1107,7 @@ impl CordisRuntime {
                     "harness-cordis::fiber::FiberHandle::restart",
                 )
             })?;
+            let old_state = rec.state;
             let next = rec.state.transition_to(FiberState::Unloading)?;
             rec.state = next;
             let drained = rec.disposables.drain_reverse();
@@ -1000,8 +1115,18 @@ impl CordisRuntime {
             let scope_id = rec.scope_id;
             let gate = rec.gate.clone();
             let inject_keys: Vec<String> = rec.inject.keys().cloned().collect();
-            (drained, plugin, scope_id, gate, inject_keys, name)
+            (old_state, drained, plugin, scope_id, gate, inject_keys, name)
         };
+
+        let _ = crate::events::emit_internal::<StatusEvent>(
+            self,
+            &StatusChange {
+                fiber_id,
+                name: name.clone(),
+                old_state,
+                new_state: FiberState::Unloading,
+            },
+        );
 
         let mut errors = Vec::new();
         for disposable in drained {
@@ -1009,19 +1134,26 @@ impl CordisRuntime {
                 errors.push((disposable.meta().label, err));
             }
         }
-        aggregate_disposal_errors(
+        if let Err(unload_err) = aggregate_disposal_errors(
             errors,
             "harness-cordis::fiber::FiberHandle::restart::unload",
-        )?;
+        ) {
+            // Leave `Unloading` via legal edge `Unloading -> Pending` (`FiberState::can_transition_to`)
+            // so the fiber never gets stuck in `Unloading` and remains cleanly disposable/restartable.
+            let _ = self.transition_fiber_state(fiber_id, FiberState::Pending);
+            return Err(unload_err);
+        }
 
         // Re-verify declared inject dependencies before reloading.
         let mut missing = Vec::new();
         for dep in &inject_keys {
-            if self
-                .locate_service_impl(scope_id, fiber_id, dep, true)?
-                .is_none()
-            {
-                missing.push(dep.clone());
+            match self.locate_service_impl(scope_id, fiber_id, dep, true) {
+                Ok(Some(_)) => {}
+                Ok(None) => missing.push(dep.clone()),
+                Err(err) => {
+                    let _ = self.transition_fiber_state(fiber_id, FiberState::Pending);
+                    return Err(err);
+                }
             }
         }
         if !missing.is_empty() {
@@ -1047,7 +1179,25 @@ impl CordisRuntime {
                     Ok(())
                 }
                 Err(err) => {
-                    let _ = self.transition_fiber_state(fiber_id, FiberState::Failed);
+                    // Roll back any partial disposables/services/listeners registered during the
+                    // failed `apply()` in reverse order (LIFO) before transitioning to `Failed`.
+                    let partial_disposables = {
+                        let mut state = self
+                            .state
+                            .lock()
+                            .expect("CordisRuntime state mutex poisoned");
+                        state
+                            .fibers
+                            .get_mut(&fiber_id)
+                            .map(|rec| rec.disposables.drain_reverse())
+                            .unwrap_or_default()
+                    };
+                    for disposable in partial_disposables {
+                        let _ = run_disposable(&disposable);
+                    }
+                    if self.fiber_state(fiber_id) == FiberState::Loading {
+                        let _ = self.transition_fiber_state(fiber_id, FiberState::Failed);
+                    }
                     Err(err)
                 }
             }
@@ -1096,5 +1246,102 @@ impl CordisRuntime {
             "harness-cordis::registry::RegistryService::delete (upstream: vendor/cordis/src/registry.ts:249)",
         )?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::FnPlugin;
+    use std::sync::Barrier;
+    use std::thread;
+
+    #[test]
+    fn remove_service_impl_if_uid_deletes_local_and_shared_only_on_uid_match() {
+        let root = Context::root();
+        let label = ScopeLabel::fresh();
+        let iso = root.isolate_with("db", label).unwrap();
+        let _d = iso.provide("db", "v1".to_owned()).unwrap();
+
+        let (actual_uid, scope_id) = {
+            let state = root.runtime().state.lock().unwrap();
+            let entry = state
+                .scopes
+                .get(&iso.scope_id())
+                .unwrap()
+                .local_services
+                .get("db")
+                .unwrap();
+            assert!(state
+                .shared_isolated_services
+                .contains_key(&(label, "db".to_owned())));
+            (entry.uid, iso.scope_id())
+        };
+
+        // Non-matching uid must NOT remove either local or shared entry.
+        {
+            let mut state = root.runtime().state.lock().unwrap();
+            state.remove_service_impl_if_uid(scope_id, Some(label), "db", actual_uid + 999);
+            assert!(state
+                .scopes
+                .get(&scope_id)
+                .unwrap()
+                .local_services
+                .contains_key("db"));
+            assert!(state
+                .shared_isolated_services
+                .contains_key(&(label, "db".to_owned())));
+        }
+
+        // Matching uid removes BOTH local and shared isolated entries cleanly.
+        {
+            let mut state = root.runtime().state.lock().unwrap();
+            state.remove_service_impl_if_uid(scope_id, Some(label), "db", actual_uid);
+            assert!(!state
+                .scopes
+                .get(&scope_id)
+                .unwrap()
+                .local_services
+                .contains_key("db"));
+            assert!(!state
+                .shared_isolated_services
+                .contains_key(&(label, "db".to_owned())));
+        }
+    }
+
+    #[test]
+    fn concurrent_provide_and_dispose_leaves_no_orphan_local_or_shared_service() {
+        for _ in 0..32 {
+            let root = Context::root();
+            let label = ScopeLabel::fresh();
+            let iso = root.isolate_with("ephemeral", label).unwrap();
+            let fiber = iso.plugin(FnPlugin::new("racer", |_| Ok(()))).unwrap();
+            let plugin_ctx = fiber.ctx().clone();
+            let barrier = Arc::new(Barrier::new(2));
+
+            let b1 = Arc::clone(&barrier);
+            let f1 = fiber.clone();
+            let t_dispose = thread::spawn(move || {
+                b1.wait();
+                let _ = f1.dispose();
+            });
+
+            barrier.wait();
+            let _ = plugin_ctx.provide("ephemeral", 123u64);
+            t_dispose.join().unwrap();
+            fiber.dispose().unwrap();
+
+            // Regardless of interleaving, once disposed there must be zero orphan service entries.
+            let state = root.runtime().state.lock().unwrap();
+            assert!(!state
+                .scopes
+                .get(&iso.scope_id())
+                .unwrap()
+                .local_services
+                .contains_key("ephemeral"));
+            assert!(!state
+                .shared_isolated_services
+                .contains_key(&(label, "ephemeral".to_owned())));
+        }
     }
 }

@@ -47,6 +47,7 @@ cards:
       - "EventsService.serial 同步顺序语义: 上游 `events.ts:257` 为 `async serial` 逐个 `await` 监听器直至首个 bail 值；本子集保持严格按注册顺序逐个执行与 `is_bailed` 短路返回语义，不含 `async/await`。"
       - "own-design (强类型 Event trait 替代 TS `Events` 接口合并): 以 `trait Event { const NAME; type Payload; type Output; }` + `TypeId` 校验替代动态 `args: any[]`，防止同名事件载荷类型错配。"
       - "Fiber 同步生命周期与错误聚合: `Effect`/`Disposable` 为纯同步 `FnOnce() -> Result<(), HarnessError>`（省略 `Promise`/`AsyncIterable` 与 `inertia`/`signal`/`task`/`await`/`update` 热配置）；`CordisError(INACTIVE_EFFECT)` 统一映射为五字段 `HarnessError(ErrorCode::InvalidState)`；单个 disposable 失败不阻断其余清理，多失败聚合为 `HarnessError(ErrorCode::EffectFailed)`。"
+      - "EventOptions.global 与 Context.filter 子集简化: 上游 `events.ts:190-192` 中 `global` 仅绕过 `thisArg[Context.filter]`（普通 `ctx.emit(name, ...)` 无 `thisArg` 过滤器，默认投递给全部监听器）。M0 对内置 `ServiceEvent` (`internal/service`) 按上游 `reflect.ts:395,412` 落地隔离作用域过滤（`global: true` 绕过），用户自定义事件的 `thisArg[Context.filter]` 暂不移植（见 `docs/cordis-subset.md` §6）。"
       - "子集取舍: `ValidationError`/`resolveConfig`（依赖 `@standard-schema/spec`）及 proxy/config 拦截事件（`internal/get`/`set`/`update`/`commit`/`config`/`listener`/`dispatch`）暂不移植，逐项见 `docs/cordis-subset.md`。"
     # status: agy M0-006 已实现并自测通过（待 Muse 审核 + Gemini 最高模型复核）
 # 主人硬要求：读完三份源码再动手，现编 API 直接打回
