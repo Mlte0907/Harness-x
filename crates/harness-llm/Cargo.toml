@@ -1,0 +1,9 @@
+[package]
+name = "harness-llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HarnessX LLM abstraction: provider-neutral messages, streaming assembler, error taxonomy, pure retry policy, SSE parser, and deterministic MockProvider."
+
+[dependencies]
+harness-types = { path = "../harness-types" }

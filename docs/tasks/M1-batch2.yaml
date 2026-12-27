@@ -1,0 +1,81 @@
+# M1 第二批任务卡（2026-12-27 主人说继续，今日 agy 批次授权延续）
+# 基线: DSH 0.4.0rc1 (tag dsh-v0.4.0-rc.1) @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+# M1 定义: plan §6 harness-core agent loop+工具注册表; harness-llm; interaction 审批;
+#   preset/bundle; CLI; 阶段末发 0.1.0。本批 llm 抽象 + agent loop，preset/CLI/interaction 下批。
+# 上游 sparse 已扩: packages/{llm,preset,bundle,settings,credentials,boot}（只读检出）
+# 分工: agy 写 / Muse 审 / Gemini 最高模型复核; P0 低档不放行，主人已批准 flash 先例，档位标注。
+# 附带: M1-batch1 复审 A1-A3 非阻塞建议顺手修（M1-005）。
+cards:
+  - card_id: M1-003
+    upstream_group: packages/llm/llm
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-llm
+    priority: P0
+    invariants: [1, 2, 3]
+    acceptance:
+      - "新建 crate harness-llm（workspace member，零外部依赖纯 std）: 消息/内容子集 Message/Role/ContentBlock（text/tool_use/tool_result 子集），对照 packages/llm/llm/src/message.ts、content.ts、types.ts；图片/文件等未移植块登记 known_differences"
+      - "Provider 抽象: LlmProvider trait（同步 complete 子集，own-design 标注同步化）+ CallConfig（model/max_tokens/temperature 子集，对照 call-config.ts）+ Usage/StopReason（对照 types.ts）"
+      - "流式子集: StreamEvent（text delta/tool call delta/done/error 子集，对照 assistant-stream.ts）+ Assembler 把事件序列组装为完整 AssistantMessage（对照 assembler.ts），乱序/截断结构化报错"
+      - "错误分类: LlmError 映射 harness-types ErrorCode，API key/凭据绝不进错误与日志（对照 error.ts、adapter-failure.ts）；重试策略子集 retry-policy.ts（可重试分类+退避计算纯函数，不真睡）"
+      - "SSE 解析纯函数子集: 对照 packages/llm/llm-deepseek/src/sse.ts，输入字节行输出事件，不做网络 IO（不变式 3，真实 TLS transport 下批经 HostCaps）"
+      - "MockProvider 确定性测试替身（own-design）: 脚本化回复队列，供 agent loop 测试"
+      - "单测: assembler 组装/截断报错、SSE 解析、重试分类、mock 回复；cargo test -p harness-llm 通过"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline]
+    known_differences:
+      - "ContentBlock 子集仅实现 text/reasoning/tool_use/tool_result；DSH 的 image/file/tool-addition/tool-removal 块与 content.ts 附件/工具增量投影推迟到后续批次（且 tool-call 按本卡要求命名为 ContentBlock::ToolUse）"
+      - "LlmProvider::complete 为同步单次请求子集（own-design，纯 std 零外部依赖）；DSH LlmAdapter.stream 异步流、LlmRuntime Cordis waterfall（llm/stream）、prepareCall、prompt cache 与真实 TLS HTTP transport 推迟到下批经 HostCaps 落地"
+      - "Assembler 对乱序块索引、关闭后迟到 delta、终结后事件及未闭合显式 BlockStart 返回结构化 LlmError（MalformedResponse / StreamClosed），严格于 DSH BlockAssembler.push 静默丢弃迟到 delta 的策略"
+      - "AssistantStreamAccumulator 紧凑时间差分压缩（assistant-stream.ts）与 ReplayEnvelope 适配器私有重放态暂未移植，仅移植 StreamEvent 与 is_token_delta/is_visible_event/event_has_visible_text"
+      - "RetryPolicy 仅提供纯函数分类与退避计算（显式传入 jitter_unit，不真睡、不读系统时钟/环境 RNG）；DSH retry-policy.ts 的 schemastery schema 与 llm-retry 插件事件执行推迟"
+      - "SSE 解析器（sse.rs）为纯 std 逐行/字节解析 + 最小 RFC-8259 JSON 校验（对照 llm-deepseek/src/sse.ts），无 ReadableStream/网络 IO；MockProvider 为自有确定性测试替身（own-design）"
+  - card_id: M1-004
+    upstream_group: packages/core/agent-loop + packages/core/agent
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-core
+    priority: P0
+    invariants: [1, 2, 3, 4]
+    acceptance:
+      - "Agent loop 子集: harness-core 新增 agent_loop 模块，注入 LlmProvider + ToolsService + 日志 sink；一轮 = 组装消息→provider complete→无 tool_use 则终结返回文本，有 tool_use 则经 ToolsService::dispatch 执行→tool_result 回填→下一轮，对照 packages/core/agent-loop/src/agent.ts、index.ts"
+      - "不变式 1: 每条进模型上下文的消息/工具结果先经 sink 留痕再送 provider；被门禁拦截的工具结果同样回填模型且留痕（M1-002 衔接）"
+      - "终止条件: max_turns 上限结构化报错不无限循环；provider 错误结构化上抛不吞；concludes_turn 工具结果终结（对照 M1-002 ToolExecutionSuccess）"
+      - "Inbox 子集: 用户消息入队/取出（对照 inbox.ts 核心语义），忙时排队不丢"
+      - "单测: 纯文本一轮终结、工具调用多轮、未授权工具拦截回填、max_turns、provider 错误、inbox 排队；cargo test --workspace 通过；生产零直接 IO"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline]
+    known_differences:
+      - "AgentLoop 为同步驱动子集（own-design，依赖注入 LlmProvider + ToolsService + AgentLogSink，零直接 IO）；DSH ReactLoopAgent 的异步 AbortSignal/cancel、runMaintenance、whenIdle、并发工具批处理（maxParallelToolCalls）与 Cordis waterfall 扩展点（agent/pre-step、agent/request、agent/request-finish、agent/turn-stopping）推迟到后续批次"
+      - "新增显式 AgentLoopConfig::max_turns 步数上限与消费型 AgentLoop::close(self)（own-design，不变式 4）；DSH 通过外部取消/hook 控制循环上限"
+      - "工具调用门禁拦截（ToolsService::dispatch 返回 CapabilityDenied/NotFound）在本子集中转换为 is_error=true 的 tool_result 并先经 AgentLogSink 留痕后回填模型；审计 sink 自身故障则保持 fail-closed 直接上抛"
+      - "AgentInbox / InboxHandle 实现 next-turn 与 next-step 队列核心语义（重复 MessageId 校验、next-step 优先 claim/clear、忙时线程安全排队不丢）；DSH inbox.ts 的持久 session 投影（agent/inbox/spliced）、splice 任意偏移与崩溃恢复 returnClaims/restoreInterrupted 推迟"
+      - "内部消息 ID 使用确定性单调计数器（agent-msg-N）而非随机 UUID，确保零环境副作用与确定性回放"
+  - card_id: M1-005
+    upstream_group: n/a（M1-batch1 Gemini 复审 A1-A3 自有修复）
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-cordis + harness-core
+    priority: P0
+    invariants: [1, 4]
+    acceptance:
+      - "A1 loader.rs 回滚路径 dispose 错误附加到主错误 mount_err 上下文，不静默丢弃"
+      - "A2 tools registry 拦截路径 sink 故障时错误上下文保留原始拦截原因（fail-closed 不变）"
+      - "A3 Loader::with_root 非空根组 id 不再静默忽略：要么生效要么结构化报错，二选一并测试"
+      - "单测覆盖三项；cargo test --workspace 通过"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline]
+    known_differences:
+      - "A1/A2/A3 为 HarnessX 自有修复（own-design）：A1 将 loader 回滚期 dispose 错误附加到主 mount_err 的 found/fix_hint 而保留主错误码；A2 在拦截路径 sink 写失败时保留原始拦截码与原因并维持 fail-closed；A3 选择让 Loader::with_root 非空根组 id 生效（作为全路径前缀并参与 resolve/plan/load/fiber_of，非法含分隔符或纯空白根 id 返回结构化 InvalidInput）"
+required_reading:
+  dsh_source:
+    - upstream/dsh/packages/llm/llm/src/{types,message,content,call-config,error,assembler,assistant-stream,retry-policy}.ts
+    - upstream/dsh/packages/llm/llm-deepseek/src/sse.ts
+    - upstream/dsh/packages/core/agent-loop/src/{agent,index,inbox,assistant-stream}.ts
+    - upstream/dsh/packages/core/agent/src/{types,runtime-types}.ts
+  rust_side:
+    - AGENTS.md
+    - docs/harnessx-plan-v3.md  # §3 P0 表、§6 M1
+    - docs/blood-design.md
+    - crates/harness-core/src/lib.rs
+    - crates/harness-cordis/src/loader.rs
+  blood_source:
+    - upstream/blood-guide/{overview,effects,ownership,packages,testing,traps,style}.txt
+provenance_acceptance:
+  - "每个新模块 lib.rs 顶部注释标注对照 DSH 原文件路径 + Blood 出处"
+  - "无出处或现编 API = 打回；自有设计显式标注 own-design 并说明理由"
+  - "known_differences 交卡时回填本文件"

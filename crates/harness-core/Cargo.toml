@@ -9,6 +9,7 @@ description = "HarnessX core runtime: tool registry, capability-gated dispatch, 
 harness-types = { path = "../harness-types" }
 harness-caps = { path = "../harness-caps" }
 harness-cordis = { path = "../harness-cordis" }
+harness-llm = { path = "../harness-llm" }
 
 [dev-dependencies]
 harness-log = { path = "../harness-log" }

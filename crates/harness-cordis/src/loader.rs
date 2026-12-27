@@ -418,12 +418,24 @@ impl Loader {
 
     /// Resolve a configured entry by full `:`-separated id (mirrors `EntryTree.resolve` in
     /// `upstream/dsh/vendor/loader/src/config/tree.ts:138`).
+    ///
+    /// When the root [`EntryGroup`] carries a non-empty id (constructed via `EntryGroup::new(...)`
+    /// and passed to [`Loader::with_root`]), `full_id` must begin with that root id prefix
+    /// (`"<root_id>:<child_id>"`).
     pub fn resolve(&self, full_id: &str) -> Option<&Entry> {
         if full_id.is_empty() {
             return None;
         }
         let segments: Vec<&str> = full_id.split(ENTRY_ID_SEP).collect();
-        self.root.resolve_path(&segments)
+        if self.root.id.is_empty() {
+            self.root.resolve_path(&segments)
+        } else {
+            let (first, rest) = segments.split_first()?;
+            if *first != self.root.id || rest.is_empty() {
+                return None;
+            }
+            self.root.resolve_path(rest)
+        }
     }
 
     /// Returns `true` if this loader currently holds mounted plugin fibers.
@@ -562,11 +574,28 @@ impl Loader {
                         fiber,
                     });
                 }
-                Err(mount_err) => {
+                Err(mut mount_err) => {
                     // Roll back every already-mounted entry in reverse order (LIFO) so the
                     // service registry and context return cleanly to their pre-load state.
+                    // Never silently discard rollback disposal errors: attach them to `mount_err`.
+                    let mut rollback_errors: Vec<String> = Vec::new();
                     for prev in mounted.into_iter().rev() {
-                        let _ = prev.fiber.dispose();
+                        if let Err(dispose_err) = prev.fiber.dispose() {
+                            rollback_errors.push(format!("{}: {dispose_err}", prev.full_id));
+                        }
+                    }
+                    if !rollback_errors.is_empty() {
+                        mount_err.found = format!(
+                            "{} [rollback disposal errors ({}): {}]",
+                            mount_err.found,
+                            rollback_errors.len(),
+                            rollback_errors.join("; ")
+                        );
+                        mount_err.fix_hint = format!(
+                            "{} (also fix failing rollback disposables: {})",
+                            mount_err.fix_hint,
+                            rollback_errors.join("; ")
+                        );
                     }
                     return Err(mount_err);
                 }
@@ -603,7 +632,21 @@ impl Loader {
         let mut flattened: Vec<FlattenedEntry<'_>> = Vec::new();
         let mut seen_ids: BTreeSet<String> = BTreeSet::new();
 
-        self.collect_group(&self.root, None, self.root.disabled, &mut seen_ids, &mut flattened)?;
+        let root_prefix = if self.root.id.is_empty() {
+            None
+        } else {
+            validate_local_id(&self.root.id, "root group")?;
+            seen_ids.insert(self.root.id.clone());
+            Some(self.root.id.as_str())
+        };
+
+        self.collect_group(
+            &self.root,
+            root_prefix,
+            self.root.disabled,
+            &mut seen_ids,
+            &mut flattened,
+        )?;
 
         // Map each normalized service name provided by an active entry -> entry index.
         let mut provider_of: BTreeMap<String, usize> = BTreeMap::new();
@@ -1301,5 +1344,152 @@ mod tests {
         assert_eq!(mounted, vec!["consumer"]);
         assert!(!skipped_ran.load(Ordering::SeqCst));
         loader.unload().unwrap();
+    }
+
+    #[test]
+    fn a1_rollback_dispose_errors_are_attached_to_primary_mount_error() {
+        let root = Context::root();
+        let disposed = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let d1 = Arc::clone(&disposed);
+        let e1 = Entry::new(
+            "first",
+            FnPlugin::new("first", move |ctx| {
+                ctx.provide("svc1", 1u32)?;
+                let dd = Arc::clone(&d1);
+                ctx.effect_fn("first-dispose-fails", move || {
+                    dd.lock().unwrap().push("dispose:first");
+                    Err(HarnessError::new(
+                        ErrorCode::EffectFailed,
+                        "clean dispose of first",
+                        "rollback-boom-first",
+                        "test::a1",
+                        "fix first cleanup",
+                    ))
+                })?;
+                Ok(())
+            }),
+        )
+        .with_provide(["svc1"]);
+
+        let d2 = Arc::clone(&disposed);
+        let e2 = Entry::new(
+            "second",
+            FnPlugin::new("second", move |ctx| {
+                let _ = ctx.locate::<u32>("svc1")?;
+                ctx.provide("svc2", 2u32)?;
+                let dd = Arc::clone(&d2);
+                ctx.effect_fn("second-dispose-fails", move || {
+                    dd.lock().unwrap().push("dispose:second");
+                    Err(HarnessError::new(
+                        ErrorCode::EffectFailed,
+                        "clean dispose of second",
+                        "rollback-boom-second",
+                        "test::a1",
+                        "fix second cleanup",
+                    ))
+                })?;
+                Ok(())
+            }),
+        )
+        .with_inject(Inject::required(["svc1"]))
+        .with_provide(["svc2"]);
+
+        let e3 = Entry::new(
+            "third-fails",
+            FnPlugin::new("third-fails", |_ctx| {
+                Err(HarnessError::new(
+                    ErrorCode::InvalidState,
+                    "third mounts cleanly",
+                    "primary-mount-failure-in-third",
+                    "test::a1::third",
+                    "fix third mount",
+                ))
+            }),
+        )
+        .with_inject(Inject::required(["svc2"]));
+
+        let mut loader = Loader::new(root.clone());
+        loader.add_entry(e1).add_entry(e2).add_entry(e3);
+
+        let err = loader.load().unwrap_err();
+        // Primary mount error code and message preserved.
+        assert_eq!(err.code, ErrorCode::InvalidState);
+        assert!(
+            err.found.contains("primary-mount-failure-in-third"),
+            "primary error missing: {}",
+            err.found
+        );
+        // Rollback disposal failures from BOTH earlier entries attached, not silently dropped.
+        assert!(
+            err.found.contains("rollback disposal errors (2)"),
+            "rollback errors missing: {}",
+            err.found
+        );
+        assert!(err.found.contains("second") && err.found.contains("rollback-boom-second"));
+        assert!(err.found.contains("first") && err.found.contains("rollback-boom-first"));
+        // Rollback still ran in LIFO order despite disposal failures.
+        assert_eq!(*disposed.lock().unwrap(), vec!["dispose:second", "dispose:first"]);
+        assert!(!loader.is_loaded());
+    }
+
+    #[test]
+    fn a3_with_root_non_empty_id_prefixes_entries_and_rejects_invalid_root_id() {
+        let root_ctx = Context::root();
+
+        // 1. Valid non-empty root id takes effect in plan(), load(), resolve(), and fiber_of().
+        let named_root = EntryGroup::new("app")
+            .with_entry(
+                Entry::new(
+                    "db",
+                    FnPlugin::new("db", |ctx| {
+                        ctx.provide("db", "ok".to_owned())?;
+                        Ok(())
+                    }),
+                )
+                .with_provide(["db"]),
+            )
+            .with_group(EntryGroup::new("infra").with_entry(
+                Entry::new(
+                    "cache",
+                    FnPlugin::new("cache", |ctx| {
+                        let _ = ctx.locate::<String>("db")?;
+                        Ok(())
+                    }),
+                )
+                .with_inject(Inject::required(["db"])),
+            ));
+
+        let mut loader = Loader::with_root(root_ctx.clone(), named_root);
+        assert_eq!(loader.resolve("app:db").unwrap().name(), "db");
+        assert_eq!(loader.resolve("app:infra:cache").unwrap().name(), "cache");
+        // Unprefixed path must NOT match when root has a non-empty id.
+        assert!(loader.resolve("db").is_none());
+        assert!(loader.resolve("infra:cache").is_none());
+
+        let planned = loader.plan().unwrap();
+        assert_eq!(planned, vec!["app:db", "app:infra:cache"]);
+        let mounted = loader.load().unwrap();
+        assert_eq!(mounted, vec!["app:db", "app:infra:cache"]);
+        assert!(loader.fiber_of("app:db").is_some());
+        assert!(loader.fiber_of("app:infra:cache").is_some());
+        loader.unload().unwrap();
+
+        // 2. Invalid non-empty root ids (containing separator ':' or whitespace-only) fail structurally.
+        let mut bad_sep_loader = Loader::with_root(
+            root_ctx.clone(),
+            EntryGroup::new("bad:root").with_entry(Entry::new("x", FnPlugin::new("x", |_| Ok(())))),
+        );
+        let sep_err = bad_sep_loader.plan().unwrap_err();
+        assert_eq!(sep_err.code, ErrorCode::InvalidInput);
+        assert!(sep_err.expected.contains("root group"));
+        assert!(bad_sep_loader.load().is_err());
+
+        let bad_ws_loader = Loader::with_root(
+            root_ctx,
+            EntryGroup::new("   ").with_entry(Entry::new("x", FnPlugin::new("x", |_| Ok(())))),
+        );
+        let ws_err = bad_ws_loader.plan().unwrap_err();
+        assert_eq!(ws_err.code, ErrorCode::InvalidInput);
     }
 }

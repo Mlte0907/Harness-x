@@ -400,10 +400,27 @@ impl ToolsService {
             arguments: request.arguments.clone(),
             outcome: ToolDispatchOutcome::Intercepted {
                 code: code.to_owned(),
-                reason,
+                reason: reason.clone(),
             },
         };
-        self.sink.record(&record)
+        self.sink.record(&record).map_err(|sink_err| {
+            HarnessError::new(
+                sink_err.code,
+                sink_err.expected,
+                format!(
+                    "{} [original interception: code={}, tool=`{}`, reason={}]",
+                    sink_err.found, code, request.tool_name, reason
+                ),
+                format!(
+                    "{} -> harness-core::tools::ToolsService::record_intercepted",
+                    sink_err.location
+                ),
+                format!(
+                    "{} (dispatch remained fail-closed; original interception `{code}` was preserved)",
+                    sink_err.fix_hint
+                ),
+            )
+        })
     }
 }
 
@@ -878,5 +895,59 @@ mod tests {
             SessionEvent::ToolCallRecorded { tool_name, arguments, .. }
                 if tool_name == "ping" && arguments == "hi"
         ));
+    }
+
+    #[test]
+    fn a2_intercepted_dispatch_preserves_original_reason_when_sink_fails_fail_closed() {
+        let failing_sink = Arc::new(FnToolSink::new(|_rec| {
+            Err(HarnessError::new(
+                ErrorCode::IoError,
+                "audit sink writable",
+                "simulated disk full on tool sink",
+                "test::a2::sink",
+                "free disk space",
+            ))
+        }));
+        let svc = ToolsService::new(failing_sink);
+        let executed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&executed);
+        svc.register(
+            ToolDefinition::new("secret_tool", "Needs Fs cap", move |_| {
+                flag.store(true, Ordering::SeqCst);
+                Ok(ToolExecutionSuccess::text("should never run"))
+            })
+            .with_declared_caps([Cap::Fs]),
+        )
+        .unwrap();
+
+        // 1. CapabilityDenied interception + failing sink -> fails closed AND preserves CAPABILITY_DENIED reason.
+        let gate = CapabilityGate::deny_all("untrusted");
+        let err = svc
+            .dispatch(&req("c-cap", "secret_tool", "arg"), &gate)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert!(err.found.contains("simulated disk full on tool sink"));
+        assert!(
+            err.found.contains("CAPABILITY_DENIED"),
+            "original interception code missing: {}",
+            err.found
+        );
+        assert!(
+            err.found.contains("secret_tool") && err.found.contains("Fs"),
+            "original interception details missing: {}",
+            err.found
+        );
+        assert!(!executed.load(Ordering::SeqCst), "must remain fail-closed");
+
+        // 2. PreToolDecision::Ask fail-closed interception + failing sink -> preserves APPROVAL_UNAVAILABLE.
+        let fs_gate = CapabilityGate::from_grants("agent", [Grant::direct([Cap::Fs])]);
+        let _pre = svc.add_pre_hook(|_| PreToolDecision::ask("needs explicit human consent"));
+        let err_ask = svc
+            .dispatch(&req("c-ask", "secret_tool", "arg"), &fs_gate)
+            .unwrap_err();
+        assert_eq!(err_ask.code, ErrorCode::IoError);
+        assert!(err_ask.found.contains(APPROVAL_UNAVAILABLE));
+        assert!(err_ask.found.contains("needs explicit human consent"));
+        assert!(!executed.load(Ordering::SeqCst), "must remain fail-closed");
     }
 }

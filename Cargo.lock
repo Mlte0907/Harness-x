@@ -23,7 +23,15 @@ version = "0.1.0-dev.1"
 dependencies = [
  "harness-caps",
  "harness-cordis",
+ "harness-llm",
  "harness-log",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-llm"
+version = "0.1.0-dev.1"
+dependencies = [
  "harness-types",
 ]
 

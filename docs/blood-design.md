@@ -2,7 +2,7 @@
 
 > 定位：Blood（[anomalyco/blood](https://github.com/anomalyco/blood)，agent-first 系统语言，本机实装 0.0.23）提供**纪律**，不提供主干。原因：pre-alpha、1.0 前无兼容承诺、所有权检查有已知漏洞、TLS/加密包未审计——Harness 直接持有用户 API Key、Shell PTY 与文件系统权限，API key 不进 Blood。Blood 本体只允许以零 TLS 独立进程（stdio MCP / JSON-RPC）做可选 sidecar（M6）。
 >
-> 本文件逐条记录每条 Blood 思路对应 HarnessX 哪个模块/机制与落地状态。状态口径：未开始 / 进行中 / 已落地。**当前状态（2026-12-27）：M1 进行中**，M0 阶段门闭环，M1-001/002 已合并（workspace + `harness-types` / `harness-caps` / `harness-log` / `harness-cordis` / `harness-core`，79 测试全绿，开发构建 `0.1.0-dev.1`，零外部依赖），与 `AGENTS.md` 一致；下表反映当前各条纪律的实际落地状态。
+> 本文件逐条记录每条 Blood 思路对应 HarnessX 哪个模块/机制与落地状态。状态口径：未开始 / 进行中 / 已落地。**当前状态（2026-12-27）：M1 进行中**，M0 阶段门闭环，M1-001~005 已合并（workspace + `harness-types` / `harness-caps` / `harness-log` / `harness-cordis` / `harness-core` / `harness-llm`，106 测试全绿，开发构建 `0.1.0-dev.1`，零外部依赖），与 `AGENTS.md` 一致；下表反映当前各条纪律的实际落地状态。
 
 ## 逐条映射
 
