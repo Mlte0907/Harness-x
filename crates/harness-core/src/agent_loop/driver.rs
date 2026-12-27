@@ -37,7 +37,8 @@ use harness_types::{ErrorCode, HarnessError, MessageId, SessionId};
 use crate::agent_loop::inbox::{InboxHandle, InboxTarget};
 use crate::agent_loop::sink::{AgentLogEntry, AgentLogSink, TurnEndReason};
 use crate::tools::{
-    ToolExecutionRequest, ToolExecutionResult, ToolInput, ToolRegistry, ToolsService,
+    ToolDispatchError, ToolExecutionRequest, ToolExecutionResult, ToolInput, ToolRegistry,
+    ToolsService,
 };
 
 /// Default upper bound on model steps per turn (`own-design`).
@@ -447,7 +448,7 @@ impl AgentLoop {
                     tool_name.clone(),
                     ToolInput::text(arguments),
                 );
-                let (rendered, is_error) = match self.tools.dispatch(&tool_req, gate) {
+                let (rendered, is_error) = match self.tools.dispatch_classified(&tool_req, gate) {
                     Ok(ToolExecutionResult::Success(success)) => {
                         let text = success.content.join("\n");
                         if success.concludes_turn {
@@ -459,15 +460,16 @@ impl AgentLoop {
                     Ok(ToolExecutionResult::Failure(failure)) => {
                         (failure.content.join("\n"), true)
                     }
-                    // M1-002 integration: capability-gate denial & unknown tool interception are
-                    // fed back to the model as tool error results AND logged before next step.
-                    Err(err)
-                        if matches!(err.code, ErrorCode::CapabilityDenied | ErrorCode::NotFound) =>
-                    {
-                        (format!("Error [{}]: {}", err.code, err), true)
-                    }
-                    // Audit-sink or infrastructure failures remain fail-closed and abort the turn.
-                    Err(infra_err) => {
+                    // M1-002 integration + M1-008 A3: ONLY explicit tool-gate denials and unknown
+                    // tool interceptions are fed back to the model as tool error results.
+                    Err(
+                        ToolDispatchError::CapabilityDenied(err)
+                        | ToolDispatchError::ToolNotFound(err),
+                    ) => (format!("Error [{}]: {}", err.code, err), true),
+                    // Audit-sink failures (even when carrying ErrorCode::CapabilityDenied or
+                    // NotFound from an underlying denied log backend) ALWAYS abort the turn
+                    // fail-closed without feeding a tool_result back to the model (Invariant #1).
+                    Err(ToolDispatchError::AuditSinkFailed(infra_err)) => {
                         let reason = TurnEndReason::Error {
                             code: infra_err.code.as_str().to_owned(),
                             message: infra_err.found.clone(),

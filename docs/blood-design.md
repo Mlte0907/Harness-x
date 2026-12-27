@@ -2,7 +2,7 @@
 
 > 定位：Blood（[anomalyco/blood](https://github.com/anomalyco/blood)，agent-first 系统语言，本机实装 0.0.23）提供**纪律**，不提供主干。原因：pre-alpha、1.0 前无兼容承诺、所有权检查有已知漏洞、TLS/加密包未审计——Harness 直接持有用户 API Key、Shell PTY 与文件系统权限，API key 不进 Blood。Blood 本体只允许以零 TLS 独立进程（stdio MCP / JSON-RPC）做可选 sidecar（M6）。
 >
-> 本文件逐条记录每条 Blood 思路对应 HarnessX 哪个模块/机制与落地状态。状态口径：未开始 / 进行中 / 已落地。**当前状态（2026-12-27）：M1 进行中**，M0 阶段门闭环，M1-001~005 已合并（workspace + `harness-types` / `harness-caps` / `harness-log` / `harness-cordis` / `harness-core` / `harness-llm`，106 测试全绿，开发构建 `0.1.0-dev.1`，零外部依赖），与 `AGENTS.md` 一致；下表反映当前各条纪律的实际落地状态。
+> 本文件逐条记录每条 Blood 思路对应 HarnessX 哪个模块/机制与落地状态。状态口径：未开始 / 进行中 / 已落地。**当前状态（2026-12-27）：M1 进行中**，M0 阶段门闭环，M1-001~008 已实现（M1-001~005 已合并 + M1-006~008 待审：workspace + `harness-types` / `harness-caps` / `harness-log` / `harness-cordis` / `harness-core` / `harness-llm`，121 测试全绿，开发构建 `0.1.0-dev.1`，零外部依赖），与 `AGENTS.md` 一致；下表反映当前各条纪律的实际落地状态。
 
 ## 逐条映射
 
@@ -11,7 +11,7 @@
 - Blood 原型：`blood pkg add` 拒绝静默写入，强制列出 `caps`/`Grant`，供应链权限显式审批；`package.blood` 的 caps 能力沙盒（.Fs/.Net/.Db 限权，越权 check 拒绝）。
 - HarnessX 落地：`harness-caps` 权限网关。插件/MCP 安装时解析权限清单（`plugins.lock.toml` 式声明：`caps`、`allowed_paths`、`denied_caps`），未授权拒绝激活；运行期网关统一拦截，子进程默认清空敏感环境变量、限制工作目录，沙盒后端（bwrap/Landlock/Seatbelt）兜底。
 - 对应不变式：#2 Deny-by-Default Capabilities。
-- 状态：进行中（M0-003 `harness-caps` 已合并 `Cap` / `Grant` / `CapabilityGate` 默认全拒绝模型与 `ApprovalPolicy` / `ApprovalOutcome`；M0-005/006 `harness-cordis` 已合并插件默认 `caps = []` 挂载、`GatedHostCaps` 与 `plugin_with_grants` 能力单调衰减校验；清单解析、M1 审批流与沙盒后端待续）。
+- 状态：进行中（M0-003 `harness-caps` 已合并 `Cap` / `Grant` / `CapabilityGate` 默认全拒绝模型与 `ApprovalPolicy` / `ApprovalOutcome`；M0-005/006 `harness-cordis` 已合并插件默认 `caps = []` 挂载、`GatedHostCaps` 与 `plugin_with_grants` 能力单调衰减校验；M1-002/007 已实现 `ToolsService` 工具门禁、`ApprovalService` 审批 seam（单调请求 ID、成对 `asked`/`decided` 审计、同步应答链、`allowed-once` 不写永久 Grant）与 `permission-presets` 类型校验；清单解析与沙盒后端待续）。
 
 ### 2. needs / provide 静态能力收口 → HostCaps
 
@@ -55,7 +55,7 @@
 ### 8. 编译期所有权 / 无 GC / 小二进制 → Rust 主干
 
 - Blood 与 Rust 同生态位（无 GC、编译期所有权、原生 + Wasm）。选 Rust 因 Harness 需要 `dyn Trait` 动态工具表、一等闭包、异步状态机与稳定生态——这正是 Blood 为消除生命周期标注主动移除的部分，也是纯 Blood 重写承接不了 Cordis 动态插件树的根本原因。
-- 状态：进行中（M0-001~006 Rust Cargo workspace + `harness-types` / `harness-caps` / `harness-log` / `harness-cordis` 已合并，67 测试全绿，零外部依赖）。
+- 状态：进行中（M0-001~006 + M1-001~008 Rust Cargo workspace + `harness-types` / `harness-caps` / `harness-log` / `harness-cordis` / `harness-core` / `harness-llm`，121 测试全绿，零外部依赖）。
 
 ## 可选 Blood sidecar（M6）
 

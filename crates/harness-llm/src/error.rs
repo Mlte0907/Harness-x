@@ -424,8 +424,10 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
 /// Scrub common API key / Bearer token / credential patterns from text before storing in
 /// `LlmError`, `HarnessError`, or logs (`own-design`, enforcing `secret-in-code-or-log`).
 pub fn redact_secrets(input: &str) -> String {
-    let pass1 = redact_bearer_tokens(input);
-    let pass2 = redact_key_value_secrets(&pass1);
+    // Scrub key-value pairs first so `Authorization: <scheme> <token>` redacts scheme + token
+    // together before standalone `Bearer <token>` scrubbing runs (M1-008 A2).
+    let pass1 = redact_key_value_secrets(input);
+    let pass2 = redact_bearer_tokens(&pass1);
     redact_sk_tokens(&pass2)
 }
 
@@ -508,6 +510,34 @@ fn redact_key_value_secrets(input: &str) -> String {
                                 break;
                             }
                             j += 1;
+                        }
+                        // For `authorization` headers (`Authorization: Basic <b64>`,
+                        // `Authorization: Token <tok>`, `Authorization: Bearer <tok>`, etc.),
+                        // scrub the scheme AND the whitespace-separated credential payload
+                        // together so non-Bearer schemes never leak raw credentials (M1-008 A2).
+                        if !quoted && j > val_start && key == b"authorization" {
+                            let mut k = j;
+                            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                                k += 1;
+                            }
+                            if k > j && k < bytes.len() {
+                                if bytes[k] == b'"' || bytes[k] == b'\'' {
+                                    let q2 = bytes[k];
+                                    k += 1;
+                                    while k < bytes.len() && bytes[k] != q2 {
+                                        k += 1;
+                                    }
+                                    if k < bytes.len() && bytes[k] == q2 {
+                                        k += 1;
+                                    }
+                                    j = k;
+                                } else if is_token_char(bytes[k]) {
+                                    while k < bytes.len() && is_token_char(bytes[k]) {
+                                        k += 1;
+                                    }
+                                    j = k;
+                                }
+                            }
                         }
                         if j > val_start {
                             out.push_str(&input[i..i + klen]);
@@ -645,5 +675,60 @@ mod tests {
         assert!(scrubbed.contains("中文错误"));
         assert!(scrubbed.contains("失败"));
         assert!(!scrubbed.contains("abcdef1234567890"));
+    }
+
+    #[test]
+    fn a2_redact_secrets_scrubs_authorization_scheme_and_token_for_basic_token_and_custom() {
+        let cases = [
+            (
+                "Authorization: Basic dXNlcjpzZWNyZXQ= rejected",
+                "dXNlcjpzZWNyZXQ=",
+            ),
+            (
+                "authorization: Token ghp_MySecretToken987654, status=401",
+                "ghp_MySecretToken987654",
+            ),
+            (
+                "Authorization=ApiKey key_live_supersecret_001 (denied)",
+                "key_live_supersecret_001",
+            ),
+            (
+                "Authorization:   Digest   opaque_cred_xyz_999\nnext=ok",
+                "opaque_cred_xyz_999",
+            ),
+            (
+                "Authorization: Basic \"quoted_secret_pass_42\"",
+                "quoted_secret_pass_42",
+            ),
+            (
+                "Authorization: Bearer sk-live-bearer-secret-12345 and trailing",
+                "sk-live-bearer-secret-12345",
+            ),
+        ];
+
+        for (raw, secret) in cases {
+            let scrubbed = redact_secrets(raw);
+            assert!(
+                !scrubbed.contains(secret),
+                "secret `{secret}` leaked in `{scrubbed}` from `{raw}`"
+            );
+            assert!(
+                scrubbed.contains("[REDACTED]"),
+                "expected [REDACTED] marker in `{scrubbed}`"
+            );
+            let err = LlmError::new(
+                LlmFailureCode::Auth,
+                raw,
+                "test::a2",
+                "check credential ref",
+            );
+            assert!(!err.message.contains(secret));
+            assert!(!err.to_harness_error().to_string().contains(secret));
+        }
+
+        // Trailing non-secret text after newline or punctuation remains intact.
+        let preserved = redact_secrets("Authorization: Basic dXNlcjpwYXNz\nX-Trace: req-99");
+        assert!(!preserved.contains("dXNlcjpwYXNz"));
+        assert!(preserved.contains("X-Trace: req-99"));
     }
 }

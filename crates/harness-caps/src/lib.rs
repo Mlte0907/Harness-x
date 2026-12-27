@@ -3,9 +3,12 @@
 //!
 //! # Provenance
 //! - **DSH baseline** (`dsh-v0.4.0-rc.1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`):
-//!   - `upstream/dsh/packages/interaction/user-approval/src/index.ts` (`ApprovalPolicy`: `'ask' | 'never'`, fail-closed semantics)
-//!   - `upstream/dsh/packages/interaction/user-approval/src/types.ts` (`ApprovalOutcome`: `'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'`)
-//!   - `upstream/dsh/packages/interaction/permission-presets/src/index.ts` & `types.ts` (permission presets / fail-closed policy composition)
+//!   - `upstream/dsh/packages/interaction/user-approval/src/index.ts:57-73,127-346` (`ApprovalPolicy`,
+//!     `ApprovalRequest`, `ApprovalService`: policy-before-answerers, fail-closed semantics)
+//!   - `upstream/dsh/packages/interaction/user-approval/src/types.ts:17-92` (`ApprovalRequestId`,
+//!     `ApprovalOutcome`, paired `approval/asked` + `approval/decided` audit contract, answerer chain)
+//!   - `upstream/dsh/packages/interaction/permission-presets/src/types.ts:15-41` & `index.ts:3,69-74,211-226`
+//!     (`PresetOption`, `PermissionCatalog`, `PermissionSelection`, reserved-key & default validation)
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/packages.txt:15-19,28-30` (`caps`: `.Fs .Net .Process .Env .Stdio .Tty .Clock .Random .Db .Scheduler` or `[]`; `Grant { via, caps }`)
 //!   - `upstream/blood-guide/effects.txt:5-23` (`needs`/`provide` capability injection, `Clock.Fixed`)
@@ -20,9 +23,17 @@
 pub mod approval;
 pub mod gate;
 pub mod host;
+pub mod permission_presets;
 pub mod sim;
 
-pub use approval::{ApprovalOutcome, ApprovalPolicy};
+pub use approval::{
+    AnswererReply, ApprovalAnswerer, ApprovalAuditEvent, ApprovalLogSink, ApprovalOutcome,
+    ApprovalPolicy, ApprovalRequest, ApprovalRequestError, ApprovalRequestId, ApprovalService,
+    FnApprovalAnswerer, FnApprovalSink, MemoryApprovalSink,
+};
 pub use gate::{Cap, CapabilityGate, Grant};
 pub use host::{ClockCap, FsCap, HostCaps, ProcessCap, ProcessOutput, ProcessSpec};
+pub use permission_presets::{
+    PermissionCatalog, PermissionSelection, PresetOption, AUTO_PRESET, CUSTOM_PRESET,
+};
 pub use sim::SimHost;

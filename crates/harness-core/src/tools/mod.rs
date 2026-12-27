@@ -17,10 +17,11 @@ pub mod registry;
 pub mod sink;
 
 pub use contracts::{
-    tool_not_found_error, PostToolDecision, PreToolDecision, ToolDefinition, ToolErrorInfo,
-    ToolExecutionFailure, ToolExecutionRequest, ToolExecutionResult, ToolExecutionSuccess,
-    ToolFailure, ToolGuardDenial, ToolInput, ToolMetadata, APPROVAL_ERROR_NAME,
-    APPROVAL_UNAVAILABLE, RUN_CODE_NAME, TOOL_ABORTED_BEFORE_DISPATCH,
+    tool_not_found_error, PostToolDecision, PreToolDecision, ToolDefinition, ToolDispatchError,
+    ToolErrorInfo, ToolExecutionFailure, ToolExecutionRequest, ToolExecutionResult,
+    ToolExecutionSuccess, ToolFailure, ToolGuardDenial, ToolInput, ToolMetadata,
+    APPROVAL_CANCELLED, APPROVAL_ERROR_NAME, APPROVAL_REJECTED, APPROVAL_UNAVAILABLE,
+    RUN_CODE_NAME, TOOL_ABORTED_BEFORE_DISPATCH,
 };
 pub use registry::{ToolRegistry, ToolsService};
 pub use sink::{FnToolSink, MemoryToolSink, ToolDispatchOutcome, ToolDispatchRecord, ToolLogSink};

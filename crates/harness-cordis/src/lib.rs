@@ -20,6 +20,12 @@
 //!   - `upstream/dsh/vendor/cordis/src/utils.ts` (`DisposableList`, `normalizeServiceName`)
 //!   - `upstream/dsh/vendor/loader/src/index.ts` & `config/{entry,group,tree,utils}.ts` (`Loader`,
 //!     `Entry`, `EntryGroup`, `EntryTree.sep`, static entry validation & inject merging)
+//!   - `upstream/dsh/packages/preset/agent-preset/src/index.ts` &
+//!     `packages/preset/agent-preset-registry/src/{definition,types,preset,index}.ts`
+//!     (`PresetDefinition`, `entry_list_problem`, `AgentPresetRegistry`, `AgentPresetRow`,
+//!     `AgentPresetRoster`, `no-default`/`not-found`/`invalid` selection semantics, M1-001 `Loader::plan` bridge)
+//!   - `upstream/dsh/packages/bundle/base/src/index.ts` (bundle carries no runtime API; patch YAML
+//!     layer deferred)
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/packages.txt:15-30` (`caps = []` deny-by-default, explicit `Grant`)
 //!   - `upstream/blood-guide/effects.txt:5-63` (`needs`/`provide`, LIFO `defer`/`errdefer`)
@@ -52,6 +58,7 @@ pub mod context;
 pub mod events;
 pub mod fiber;
 pub mod loader;
+pub mod preset;
 pub mod reflect;
 pub mod registry;
 mod runtime;
@@ -68,6 +75,12 @@ pub use fiber::{
     FiberId, FiberState,
 };
 pub use loader::{Entry, EntryGroup, EntryNode, Loader, ENTRY_ID_SEP};
+pub use preset::{
+    entry_list_problem, to_entry_group, AgentPreset, AgentPresetConfig, AgentPresetRegistry,
+    AgentPresetRegistryConfig, AgentPresetRoster, AgentPresetRow, EntryListProblem,
+    PresetDefinition, PresetEntryRow, PresetValue, ERR_PRESET_INVALID, ERR_PRESET_NOT_FOUND,
+    ERR_PRESET_NO_DEFAULT,
+};
 pub use reflect::{locate, ReflectService};
 pub use registry::{FnPlugin, Inject, Plugin, PluginRuntimeInfo, RegistryService};
 pub use service::{Service, ServiceMeta};

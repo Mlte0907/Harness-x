@@ -37,6 +37,10 @@ pub struct SseEvent {
 #[derive(Debug, Default)]
 pub struct SseParser {
     line_buf: String,
+    /// Up to 3 buffered trailing bytes from an incomplete multi-byte UTF-8 sequence split across
+    /// `push_bytes` chunks (`own-design`, M1-008 A1).
+    utf8_pending: [u8; 3],
+    utf8_pending_len: usize,
     started: bool,
     pending_cr: bool,
     event_name: Option<String>,
@@ -64,25 +68,121 @@ impl SseParser {
         self.last_event_id.as_deref()
     }
 
-    /// Returns `true` if there is an unterminated line fragment or undispatched frame buffered.
+    /// Returns `true` if there is an unterminated line fragment, incomplete trailing UTF-8 byte
+    /// sequence, or undispatched frame buffered.
     pub fn has_pending_partial(&self) -> bool {
-        !self.line_buf.is_empty()
+        self.utf8_pending_len > 0
+            || !self.line_buf.is_empty()
             || self.has_data
             || self.event_name.is_some()
             || self.retry.is_some()
     }
 
     /// Feed raw UTF-8 bytes into the parser and return any complete frames emitted.
+    ///
+    /// Incomplete multi-byte UTF-8 sequences at chunk boundaries (`Utf8Error::error_len().is_none()`,
+    /// at most 3 bytes) are buffered and joined with the next `push_bytes` call. Call [`Self::finish`]
+    /// at end-of-stream to reject truncated trailing UTF-8 bytes.
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, LlmError> {
-        let text = std::str::from_utf8(bytes).map_err(|e| {
-            LlmError::new(
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut events = Vec::new();
+        let mut rest = bytes;
+
+        // Complete any pending multi-byte UTF-8 sequence carried over from a prior chunk.
+        if self.utf8_pending_len > 0 {
+            let k = self.utf8_pending_len;
+            let take = rest.len().min(4 - k);
+            let mut tmp = [0u8; 4];
+            tmp[..k].copy_from_slice(&self.utf8_pending[..k]);
+            tmp[k..k + take].copy_from_slice(&rest[..take]);
+            let total = k + take;
+
+            match std::str::from_utf8(&tmp[..total]) {
+                Ok(text) => {
+                    self.utf8_pending_len = 0;
+                    events.extend(self.push_str(text));
+                    rest = &rest[take..];
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        // Pending bytes were an incomplete leading sequence, so any valid prefix
+                        // necessarily spans beyond `k`.
+                        debug_assert!(valid_up_to > k);
+                        let valid = std::str::from_utf8(&tmp[..valid_up_to])
+                            .expect("valid_up_to guarantees valid UTF-8 prefix");
+                        self.utf8_pending_len = 0;
+                        events.extend(self.push_str(valid));
+                        rest = &rest[valid_up_to - k..];
+                    } else if err.error_len().is_none() {
+                        // Still incomplete; `total` is strictly <= 3 because any 4-byte sequence
+                        // either decodes or reports `error_len().is_some()`.
+                        debug_assert!(total <= 3);
+                        self.utf8_pending[..total].copy_from_slice(&tmp[..total]);
+                        self.utf8_pending_len = total;
+                        return Ok(events);
+                    } else {
+                        return Err(LlmError::new(
+                            LlmFailureCode::MalformedResponse,
+                            format!("SSE stream contains invalid UTF-8: {err}"),
+                            "harness-llm::sse::SseParser::push_bytes",
+                            "ensure provider response chunks are valid UTF-8 before feeding to SseParser",
+                        ));
+                    }
+                }
+            }
+        }
+
+        if rest.is_empty() {
+            return Ok(events);
+        }
+
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                events.extend(self.push_str(text));
+                Ok(events)
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    let valid = std::str::from_utf8(&rest[..valid_up_to])
+                        .expect("valid_up_to guarantees valid UTF-8 prefix");
+                    events.extend(self.push_str(valid));
+                }
+                if err.error_len().is_none() {
+                    let tail = &rest[valid_up_to..];
+                    debug_assert!(!tail.is_empty() && tail.len() <= 3);
+                    self.utf8_pending[..tail.len()].copy_from_slice(tail);
+                    self.utf8_pending_len = tail.len();
+                    Ok(events)
+                } else {
+                    Err(LlmError::new(
+                        LlmFailureCode::MalformedResponse,
+                        format!("SSE stream contains invalid UTF-8: {err}"),
+                        "harness-llm::sse::SseParser::push_bytes",
+                        "ensure provider response chunks are valid UTF-8 before feeding to SseParser",
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Signal end-of-stream and verify no incomplete trailing UTF-8 bytes remain buffered.
+    pub fn finish(&mut self) -> Result<(), LlmError> {
+        if self.utf8_pending_len > 0 {
+            let dangling = self.utf8_pending_len;
+            self.utf8_pending_len = 0;
+            return Err(LlmError::new(
                 LlmFailureCode::MalformedResponse,
-                format!("SSE stream contains invalid UTF-8: {e}"),
-                "harness-llm::sse::SseParser::push_bytes",
-                "ensure provider response chunks are valid UTF-8 before feeding to SseParser",
-            )
-        })?;
-        Ok(self.push_str(text))
+                format!("SSE stream ended with {dangling} incomplete trailing UTF-8 byte(s)"),
+                "harness-llm::sse::SseParser::finish",
+                "ensure provider byte stream is not truncated mid-UTF-8 character",
+            ));
+        }
+        Ok(())
     }
 
     /// Feed a text chunk (may split arbitrarily across lines/frames) and return complete frames.
@@ -208,7 +308,9 @@ pub fn parse_sse_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<SseE
 /// Pure function parsing complete SSE frames from UTF-8 bytes (no network I/O).
 pub fn parse_sse_bytes(bytes: &[u8]) -> Result<Vec<SseEvent>, LlmError> {
     let mut parser = SseParser::new();
-    parser.push_bytes(bytes)
+    let events = parser.push_bytes(bytes)?;
+    parser.finish()?;
+    Ok(events)
 }
 
 /// Parse complete DeepSeek Messages SSE frames with JSON object validation, `event:` vs JSON
@@ -591,5 +693,41 @@ data: incomplete-without-blank-line";
         assert_eq!(events[0].data, "first");
         assert_eq!(events[1].event.as_deref(), Some("ping"));
         assert_eq!(events[1].data, "second");
+    }
+
+    #[test]
+    fn a1_push_bytes_buffers_multibyte_utf8_across_arbitrary_chunks_and_checks_tail_on_finish() {
+        // Contains BOM (3 bytes), 2-byte UTF-8 (é), 3-byte CJK (你好), and 4-byte emoji (🚀).
+        let raw = "\u{FEFF}event: delta\ndata: café 你好 🚀\n\n";
+        let bytes = raw.as_bytes();
+
+        for chunk_size in 1..=5 {
+            let mut parser = SseParser::new();
+            let mut events = Vec::new();
+            for chunk in bytes.chunks(chunk_size) {
+                events.extend(parser.push_bytes(chunk).unwrap());
+            }
+            parser.finish().unwrap();
+            assert!(!parser.has_pending_partial());
+            assert_eq!(events.len(), 1, "chunk_size={chunk_size}");
+            assert_eq!(events[0].event.as_deref(), Some("delta"));
+            assert_eq!(events[0].data, "café 你好 🚀");
+        }
+
+        // Truncated multi-byte UTF-8 tail is buffered during streaming and rejected on `finish()`.
+        let mut truncated = SseParser::new();
+        let evs = truncated.push_bytes(b"data: ok\n\n\xF0\x9F\x98").unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].data, "ok");
+        assert!(truncated.has_pending_partial());
+        let fin_err = truncated.finish().unwrap_err();
+        assert_eq!(fin_err.code, LlmFailureCode::MalformedResponse);
+        assert!(fin_err.message.contains("incomplete trailing UTF-8"));
+
+        // Genuinely invalid UTF-8 byte sequence fails immediately on `push_bytes`.
+        let mut invalid = SseParser::new();
+        let _ = invalid.push_bytes(b"data: \xE4").unwrap();
+        let err = invalid.push_bytes(b"\x20bad\n\n").unwrap_err();
+        assert_eq!(err.code, LlmFailureCode::MalformedResponse);
     }
 }

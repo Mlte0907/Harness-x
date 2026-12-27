@@ -25,15 +25,17 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use harness_caps::CapabilityGate;
+use harness_caps::{
+    ApprovalOutcome, ApprovalRequest, ApprovalRequestError, ApprovalService, Cap, CapabilityGate,
+};
 use harness_cordis::{Disposable, Service};
 use harness_types::{ErrorCode, HarnessError};
 
 use crate::tools::contracts::{
-    tool_not_found_error, PostToolDecision, PreToolDecision, ToolDefinition, ToolErrorInfo,
-    ToolExecutionFailure, ToolExecutionRequest, ToolExecutionResult, ToolFailure, ToolGuardDenial,
-    ToolMetadata, APPROVAL_ERROR_NAME, APPROVAL_UNAVAILABLE, RUN_CODE_NAME,
-    TOOL_ABORTED_BEFORE_DISPATCH,
+    tool_not_found_error, PostToolDecision, PreToolDecision, ToolDefinition, ToolDispatchError,
+    ToolErrorInfo, ToolExecutionFailure, ToolExecutionRequest, ToolExecutionResult, ToolFailure,
+    ToolGuardDenial, ToolMetadata, APPROVAL_CANCELLED, APPROVAL_ERROR_NAME, APPROVAL_REJECTED,
+    APPROVAL_UNAVAILABLE, RUN_CODE_NAME, TOOL_ABORTED_BEFORE_DISPATCH,
 };
 use crate::tools::sink::{ToolDispatchOutcome, ToolDispatchRecord, ToolLogSink};
 
@@ -87,6 +89,7 @@ pub struct ToolsService {
     state: Arc<Mutex<ToolsState>>,
     next_id: Arc<AtomicU64>,
     sink: Arc<dyn ToolLogSink>,
+    approval: Option<Arc<ApprovalService>>,
 }
 
 impl ToolsService {
@@ -96,7 +99,23 @@ impl ToolsService {
             state: Arc::new(Mutex::new(ToolsState::default())),
             next_id: Arc::new(AtomicU64::new(1)),
             sink,
+            approval: None,
         }
+    }
+
+    /// Attach an [`ApprovalService`] seam so unauthorized tool calls and `PreToolDecision::Ask`
+    /// requests consult the approval answerer chain (`M1-007`, Invariants #1 & #2).
+    ///
+    /// One-shot `ApprovalOutcome::AllowedOnce` permits ONLY the single call without writing any
+    /// permanent `Grant` into the caller's `CapabilityGate`.
+    pub fn with_approval(mut self, approval: Arc<ApprovalService>) -> Self {
+        self.approval = Some(approval);
+        self
+    }
+
+    /// Inspect the optional attached [`ApprovalService`].
+    pub fn approval(&self) -> Option<&Arc<ApprovalService>> {
+        self.approval.as_ref()
     }
 
     /// Number of currently registered tools.
@@ -197,17 +216,23 @@ impl ToolsService {
         })
     }
 
-    /// Dispatch a single tool invocation by name through capability gating, pre-execute decisions,
-    /// monotonic guards, tool execution, post-execute decisions, and audit logging.
+    /// Dispatch a single tool invocation by name through capability gating (with optional
+    /// [`ApprovalService`] one-shot approval seam), pre-execute decisions, monotonic guards, tool
+    /// execution, post-execute decisions, and audit logging.
     ///
     /// Ordering & invariants:
     /// 1. Lookup tool -> missing tool records `Intercepted(UNKNOWN_TOOL)` to sink and returns
     ///    `Err(HarnessError { code: ErrorCode::NotFound, .. })`.
-    /// 2. Capability gate check (Invariant #2) -> any `declared_caps` not granted by `gate` records
-    ///    `Intercepted(CAPABILITY_DENIED)` to sink, skips execution, and returns
-    ///    `Err(HarnessError { code: ErrorCode::CapabilityDenied, .. })`.
-    /// 3. Pre-execute policy (`PreToolDecision`) -> `Deny`/`Cancel`/`Ask` (fail-closed) skips
-    ///    execution, records `Intercepted` to sink, and returns `Ok(ToolExecutionResult::Failure)`.
+    /// 2. Capability gate check (Invariant #2) -> any `declared_caps` not granted by `gate`:
+    ///    - If an [`ApprovalService`] is attached (`M1-007`), requests approval once; `AllowedOnce`
+    ///      permits ONLY this call without writing any permanent `Grant`; `Rejected`, `Cancelled`,
+    ///      `Unavailable`, or answerer failure skips execution, records `Intercepted`, and returns
+    ///      `Ok(ToolExecutionResult::Failure)` with the matching `APPROVAL_*` code.
+    ///    - Otherwise records `Intercepted(CAPABILITY_DENIED)` and returns
+    ///      `Err(HarnessError { code: ErrorCode::CapabilityDenied, .. })`.
+    /// 3. Pre-execute policy (`PreToolDecision`) -> `Deny`/`Cancel` or `Ask` (via attached
+    ///    `ApprovalService`, or fail-closed `APPROVAL_UNAVAILABLE` if none) skips execution on
+    ///    denial, records `Intercepted` to sink, and returns `Ok(ToolExecutionResult::Failure)`.
     /// 4. Monotonic `ToolGuard` chain -> first `Some(denial)` skips execution, records `Intercepted`
     ///    to sink, and returns `Ok(ToolExecutionResult::Failure)` with the denial reason.
     /// 5. Tool handler runs outside any internal lock -> `Success` or `Failure`.
@@ -219,6 +244,18 @@ impl ToolsService {
         request: &ToolExecutionRequest,
         gate: &CapabilityGate,
     ) -> Result<ToolExecutionResult, HarnessError> {
+        self.dispatch_classified(request, gate)
+            .map_err(ToolDispatchError::into_harness_error)
+    }
+
+    /// Like [`Self::dispatch`], returning [`ToolDispatchError`] so callers such as `AgentLoop`
+    /// unambiguously distinguish tool-gate/lookup interceptions from fatal audit-sink failures
+    /// (`M1-008` A3, Invariants #1 & #2).
+    pub fn dispatch_classified(
+        &self,
+        request: &ToolExecutionRequest,
+        gate: &CapabilityGate,
+    ) -> Result<ToolExecutionResult, ToolDispatchError> {
         // Snapshot tool definition and hook chains under a brief lock, then release before running
         // any user callbacks or sink I/O.
         let (maybe_tool, available_names, pre_hooks, guards, post_hooks) = {
@@ -244,13 +281,34 @@ impl ToolsService {
         // 1. Tool existence check (contracts.ts:407 ToolNotFoundError).
         let Some(tool) = maybe_tool else {
             let err = tool_not_found_error(&request.tool_name, &available_names);
-            self.record_intercepted(request, "UNKNOWN_TOOL", err.to_string())?;
-            return Err(err);
+            self.record_intercepted(request, "UNKNOWN_TOOL", err.to_string())
+                .map_err(ToolDispatchError::AuditSinkFailed)?;
+            return Err(ToolDispatchError::ToolNotFound(err));
         };
 
-        // 2. Deny-by-default capability gate check (Invariant #2).
-        for &cap in tool.declared_caps() {
-            if gate.check(cap).is_err() {
+        // 2. Deny-by-default capability gate check (Invariant #2) + M1-007 approval seam.
+        let missing_caps: Vec<Cap> = tool
+            .declared_caps()
+            .iter()
+            .copied()
+            .filter(|&cap| gate.check(cap).is_err())
+            .collect();
+        if !missing_caps.is_empty() {
+            if let Some(ref approval) = self.approval {
+                let cap_names: Vec<&str> = missing_caps.iter().map(|c| c.as_str()).collect();
+                let reason = format!(
+                    "tool `{}` requires ungranted capabilities {:?} for subject `{}`",
+                    tool.name(),
+                    cap_names,
+                    gate.subject()
+                );
+                if let Some(failure) = self.request_approval_or_fail(approval, request, reason)? {
+                    return Ok(ToolExecutionResult::Failure(failure));
+                }
+                // `AllowedOnce` grants ONLY this invocation; `gate` is borrowed immutably so no
+                // permanent `Grant` is ever written.
+            } else {
+                let cap = missing_caps[0];
                 let err = HarnessError::new(
                     ErrorCode::CapabilityDenied,
                     format!(
@@ -270,8 +328,9 @@ impl ToolsService {
                         tool.name()
                     ),
                 );
-                self.record_intercepted(request, ErrorCode::CapabilityDenied.as_str(), err.to_string())?;
-                return Err(err);
+                self.record_intercepted(request, ErrorCode::CapabilityDenied.as_str(), err.to_string())
+                    .map_err(ToolDispatchError::AuditSinkFailed)?;
+                return Err(ToolDispatchError::CapabilityDenied(err));
             }
         }
 
@@ -284,7 +343,8 @@ impl ToolsService {
                         .as_ref()
                         .map(|i| i.code.clone())
                         .unwrap_or_else(|| "PRE_TOOL_DENIED".to_owned());
-                    self.record_intercepted(request, &code, reason.clone())?;
+                    self.record_intercepted(request, &code, reason.clone())
+                        .map_err(ToolDispatchError::AuditSinkFailed)?;
                     let failure = ToolExecutionFailure::from_failure(ToolFailure {
                         message: reason,
                         info,
@@ -296,7 +356,8 @@ impl ToolsService {
                         "tool \"{}\" was cancelled before dispatch",
                         request.tool_name
                     );
-                    self.record_intercepted(request, TOOL_ABORTED_BEFORE_DISPATCH, reason.clone())?;
+                    self.record_intercepted(request, TOOL_ABORTED_BEFORE_DISPATCH, reason.clone())
+                        .map_err(ToolDispatchError::AuditSinkFailed)?;
                     let failure = ToolExecutionFailure::from_failure(ToolFailure::with_info(
                         reason,
                         ToolErrorInfo::new("AbortError", TOOL_ABORTED_BEFORE_DISPATCH),
@@ -304,19 +365,31 @@ impl ToolsService {
                     return Ok(ToolExecutionResult::Failure(failure));
                 }
                 PreToolDecision::Ask { reason } => {
-                    // Fail closed when no approval service is attached (pipeline.ts:552).
-                    let msg = reason.unwrap_or_else(|| {
-                        format!(
-                            "tool \"{}\" requires approval, but no approval channel is available",
-                            request.tool_name
-                        )
-                    });
-                    self.record_intercepted(request, APPROVAL_UNAVAILABLE, msg.clone())?;
-                    let failure = ToolExecutionFailure::from_failure(ToolFailure::with_info(
-                        msg,
-                        ToolErrorInfo::new(APPROVAL_ERROR_NAME, APPROVAL_UNAVAILABLE),
-                    ));
-                    return Ok(ToolExecutionResult::Failure(failure));
+                    if let Some(ref approval) = self.approval {
+                        let ask_reason = reason.unwrap_or_else(|| {
+                            format!("tool \"{}\" requires explicit approval", request.tool_name)
+                        });
+                        if let Some(failure) =
+                            self.request_approval_or_fail(approval, request, ask_reason)?
+                        {
+                            return Ok(ToolExecutionResult::Failure(failure));
+                        }
+                    } else {
+                        // Fail closed when no approval service is attached (pipeline.ts:552).
+                        let msg = reason.unwrap_or_else(|| {
+                            format!(
+                                "tool \"{}\" requires approval, but no approval channel is available",
+                                request.tool_name
+                            )
+                        });
+                        self.record_intercepted(request, APPROVAL_UNAVAILABLE, msg.clone())
+                            .map_err(ToolDispatchError::AuditSinkFailed)?;
+                        let failure = ToolExecutionFailure::from_failure(ToolFailure::with_info(
+                            msg,
+                            ToolErrorInfo::new(APPROVAL_ERROR_NAME, APPROVAL_UNAVAILABLE),
+                        ));
+                        return Ok(ToolExecutionResult::Failure(failure));
+                    }
                 }
             }
         }
@@ -329,7 +402,8 @@ impl ToolsService {
                     .as_ref()
                     .map(|i| i.code.clone())
                     .unwrap_or_else(|| "TOOL_GUARD_DENIED".to_owned());
-                self.record_intercepted(request, &code, denial.reason.clone())?;
+                self.record_intercepted(request, &code, denial.reason.clone())
+                    .map_err(ToolDispatchError::AuditSinkFailed)?;
                 let failure = ToolExecutionFailure::from_failure(ToolFailure {
                     message: denial.reason,
                     info: denial.info,
@@ -383,9 +457,85 @@ impl ToolsService {
             arguments: request.arguments.clone(),
             outcome,
         };
-        self.sink.record(&record)?;
+        self.sink
+            .record(&record)
+            .map_err(ToolDispatchError::AuditSinkFailed)?;
 
         Ok(result)
+    }
+
+    /// Invoke the attached [`ApprovalService`] for `request`. Returns `Ok(None)` ONLY on
+    /// `ApprovalOutcome::AllowedOnce`; returns `Ok(Some(failure))` after recording an intercepted
+    /// tool audit entry on `Rejected`/`Cancelled`/`Unavailable`/answerer failure; propagates
+    /// `Err(ToolDispatchError::AuditSinkFailed)` if either approval or tool audit sink fails.
+    fn request_approval_or_fail(
+        &self,
+        approval: &ApprovalService,
+        request: &ToolExecutionRequest,
+        reason: String,
+    ) -> Result<Option<ToolExecutionFailure>, ToolDispatchError> {
+        let approval_req = ApprovalRequest::new(request.tool_name.clone())
+            .with_call_id(request.call_id.clone())
+            .with_reason(reason);
+        match approval.request_classified(&approval_req) {
+            Ok(outcome) if outcome.is_granted() => Ok(None),
+            Ok(outcome) => {
+                let (code, msg) = match outcome {
+                    ApprovalOutcome::Rejected => (
+                        APPROVAL_REJECTED,
+                        format!("tool \"{}\" approval was rejected", request.tool_name),
+                    ),
+                    ApprovalOutcome::Cancelled => (
+                        APPROVAL_CANCELLED,
+                        format!("tool \"{}\" approval was cancelled", request.tool_name),
+                    ),
+                    ApprovalOutcome::Unavailable => (
+                        APPROVAL_UNAVAILABLE,
+                        format!(
+                            "tool \"{}\" requires approval, but no approval answerer was available",
+                            request.tool_name
+                        ),
+                    ),
+                    ApprovalOutcome::AllowedOnce => unreachable!("is_granted() handled above"),
+                };
+                self.record_intercepted(request, code, msg.clone())
+                    .map_err(ToolDispatchError::AuditSinkFailed)?;
+                Ok(Some(ToolExecutionFailure::from_failure(
+                    ToolFailure::with_info(msg, ToolErrorInfo::new(APPROVAL_ERROR_NAME, code)),
+                )))
+            }
+            Err(ApprovalRequestError::AnswererFailed { error, .. }) => {
+                let msg = format!(
+                    "tool \"{}\" approval failed closed (answerer error): {}",
+                    request.tool_name, error
+                );
+                self.record_intercepted(request, APPROVAL_UNAVAILABLE, msg.clone())
+                    .map_err(ToolDispatchError::AuditSinkFailed)?;
+                Ok(Some(ToolExecutionFailure::from_failure(
+                    ToolFailure::with_info(
+                        msg,
+                        ToolErrorInfo::new(APPROVAL_ERROR_NAME, APPROVAL_UNAVAILABLE),
+                    ),
+                )))
+            }
+            Err(ApprovalRequestError::InvalidRequest(error)) => {
+                let msg = format!(
+                    "tool \"{}\" approval request invalid: {}",
+                    request.tool_name, error
+                );
+                self.record_intercepted(request, APPROVAL_UNAVAILABLE, msg.clone())
+                    .map_err(ToolDispatchError::AuditSinkFailed)?;
+                Ok(Some(ToolExecutionFailure::from_failure(
+                    ToolFailure::with_info(
+                        msg,
+                        ToolErrorInfo::new(APPROVAL_ERROR_NAME, APPROVAL_UNAVAILABLE),
+                    ),
+                )))
+            }
+            Err(ApprovalRequestError::AuditSinkFailed(sink_err)) => {
+                Err(ToolDispatchError::AuditSinkFailed(sink_err))
+            }
+        }
     }
 
     fn record_intercepted(
@@ -949,5 +1099,115 @@ mod tests {
         assert!(err_ask.found.contains(APPROVAL_UNAVAILABLE));
         assert!(err_ask.found.contains("needs explicit human consent"));
         assert!(!executed.load(Ordering::SeqCst), "must remain fail-closed");
+    }
+
+    #[test]
+    fn m1_007_approval_seam_allows_once_without_permanent_grant_and_blocks_other_outcomes() {
+        use harness_caps::{
+            AnswererReply, ApprovalAuditEvent, ApprovalLogSink, FnApprovalAnswerer,
+            MemoryApprovalSink,
+        };
+        use std::collections::VecDeque;
+
+        let tool_sink = Arc::new(MemoryToolSink::new());
+        let approval_sink = Arc::new(MemoryApprovalSink::new());
+        let scripted = Arc::new(Mutex::new(VecDeque::from([
+            Ok(AnswererReply::Outcome(ApprovalOutcome::AllowedOnce)),
+            Ok(AnswererReply::Outcome(ApprovalOutcome::Rejected)),
+            Ok(AnswererReply::Outcome(ApprovalOutcome::Cancelled)),
+            Ok(AnswererReply::Outcome(ApprovalOutcome::Unavailable)),
+        ])));
+        let scripted_c = Arc::clone(&scripted);
+        let approval = Arc::new(
+            ApprovalService::new(Arc::clone(&approval_sink) as Arc<dyn ApprovalLogSink>)
+                .with_answerer(Arc::new(FnApprovalAnswerer::new(move |_| {
+                    scripted_c
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or(Ok(AnswererReply::Delegate))
+                }))),
+        );
+
+        let svc = ToolsService::new(Arc::clone(&tool_sink) as Arc<dyn ToolLogSink>)
+            .with_approval(approval);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let runs_c = Arc::clone(&runs);
+        svc.register(
+            ToolDefinition::new("write_disk", "Needs Fs", move |_| {
+                runs_c.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolExecutionSuccess::text("written"))
+            })
+            .with_declared_caps([Cap::Fs]),
+        )
+        .unwrap();
+
+        let gate = CapabilityGate::deny_all("agent");
+        // 1. AllowedOnce permits ONLY this invocation; `gate` still has caps = [].
+        let r1 = svc.dispatch(&req("c1", "write_disk", "a"), &gate).unwrap();
+        assert!(r1.is_success());
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(gate.granted_caps().is_empty(), "allowed-once must never write a permanent Grant");
+
+        // 2. Second call MUST ask again; Rejected blocks execution and returns APPROVAL_REJECTED.
+        let r2 = svc.dispatch(&req("c2", "write_disk", "b"), &gate).unwrap();
+        assert!(r2.is_error());
+        assert_eq!(
+            r2.as_failure().unwrap().error.info.as_ref().unwrap().code,
+            APPROVAL_REJECTED
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // 3. Cancelled blocks execution and returns APPROVAL_CANCELLED.
+        let r3 = svc.dispatch(&req("c3", "write_disk", "c"), &gate).unwrap();
+        assert!(r3.is_error());
+        assert_eq!(
+            r3.as_failure().unwrap().error.info.as_ref().unwrap().code,
+            APPROVAL_CANCELLED
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // 4. Unavailable blocks execution and returns APPROVAL_UNAVAILABLE.
+        let r4 = svc.dispatch(&req("c4", "write_disk", "d"), &gate).unwrap();
+        assert!(r4.is_error());
+        assert_eq!(
+            r4.as_failure().unwrap().error.info.as_ref().unwrap().code,
+            APPROVAL_UNAVAILABLE
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // Approval sink recorded 4 strict asked/decided pairs (8 events).
+        let a_events = approval_sink.events();
+        assert_eq!(a_events.len(), 8);
+        assert!(matches!(
+            &a_events[1],
+            ApprovalAuditEvent::Decided {
+                outcome: ApprovalOutcome::AllowedOnce,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &a_events[3],
+            ApprovalAuditEvent::Decided {
+                outcome: ApprovalOutcome::Rejected,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &a_events[5],
+            ApprovalAuditEvent::Decided {
+                outcome: ApprovalOutcome::Cancelled,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &a_events[7],
+            ApprovalAuditEvent::Decided {
+                outcome: ApprovalOutcome::Unavailable,
+                ..
+            }
+        ));
+        // Tool sink recorded 1 succeeded + 3 intercepted records.
+        assert_eq!(tool_sink.len(), 4);
     }
 }

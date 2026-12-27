@@ -54,8 +54,9 @@ pub use agent_loop::{
 };
 pub use tools::{
     tool_not_found_error, FnToolSink, MemoryToolSink, PostToolDecision, PreToolDecision,
-    ToolDefinition, ToolDispatchOutcome, ToolDispatchRecord, ToolErrorInfo, ToolExecutionFailure,
-    ToolExecutionRequest, ToolExecutionResult, ToolExecutionSuccess, ToolFailure, ToolGuardDenial,
-    ToolInput, ToolLogSink, ToolMetadata, ToolRegistry, ToolsService, APPROVAL_ERROR_NAME,
+    ToolDefinition, ToolDispatchError, ToolDispatchOutcome, ToolDispatchRecord, ToolErrorInfo,
+    ToolExecutionFailure, ToolExecutionRequest, ToolExecutionResult, ToolExecutionSuccess,
+    ToolFailure, ToolGuardDenial, ToolInput, ToolLogSink, ToolMetadata, ToolRegistry,
+    ToolsService, APPROVAL_CANCELLED, APPROVAL_ERROR_NAME, APPROVAL_REJECTED,
     APPROVAL_UNAVAILABLE, RUN_CODE_NAME, TOOL_ABORTED_BEFORE_DISPATCH,
 };

@@ -10,8 +10,8 @@
 //!     `ToolExecutionFailure`, `ToolExecutionResult`)
 //!   - `upstream/dsh/packages/core/tools/src/contracts.ts:491-535` (`PreToolDecision`,
 //!     `PostToolDecision`, `ToolGuard`, `ToolGuardDenial`)
-//!   - `upstream/dsh/packages/core/tools/src/error-codes.ts:9,18` (`APPROVAL_ERROR_NAME`,
-//!     `APPROVAL_UNAVAILABLE`)
+//!   - `upstream/dsh/packages/core/tools/src/error-codes.ts:9,12,15,18` (`APPROVAL_ERROR_NAME`,
+//!     `APPROVAL_REJECTED`, `APPROVAL_CANCELLED`, `APPROVAL_UNAVAILABLE`)
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/packages.txt:15-30` (`declared_caps = []` default)
 //!   - `upstream/blood-guide/style.txt:36-46` (discriminated enums for execution outcome & decisions)
@@ -40,9 +40,49 @@ pub const TOOL_ABORTED_BEFORE_DISPATCH: &str = "ABORTED_BEFORE_DISPATCH";
 /// (`upstream/dsh/packages/core/tools/src/error-codes.ts:9`).
 pub const APPROVAL_ERROR_NAME: &str = "ApprovalError";
 
+/// Approval code for a call the user rejected
+/// (`upstream/dsh/packages/core/tools/src/error-codes.ts:12`).
+pub const APPROVAL_REJECTED: &str = "APPROVAL_REJECTED";
+
+/// Approval code for an approval request cancelled without a caller cancellation
+/// (`upstream/dsh/packages/core/tools/src/error-codes.ts:15`).
+pub const APPROVAL_CANCELLED: &str = "APPROVAL_CANCELLED";
+
 /// Approval code for a call that needs approval when no approval channel is available
 /// (`upstream/dsh/packages/core/tools/src/error-codes.ts:18`).
 pub const APPROVAL_UNAVAILABLE: &str = "APPROVAL_UNAVAILABLE";
+
+/// Explicit error taxonomy for [`crate::ToolsService::dispatch_classified`] separating
+/// recoverable tool-gate interceptions from fatal audit-sink failures (`own-design`, M1-008 A3 /
+/// Invariants #1 & #2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolDispatchError {
+    /// Requested tool name is not registered (`UNKNOWN_TOOL`); already recorded to `ToolLogSink`.
+    ToolNotFound(HarnessError),
+    /// Caller's `CapabilityGate` denied one or more `declared_caps` (when no approval seam
+    /// granted the call); already recorded to `ToolLogSink`.
+    CapabilityDenied(HarnessError),
+    /// Injected `ToolLogSink` or `ApprovalLogSink` failed to commit an audit event.
+    /// Callers MUST abort fail-closed and NEVER feed this back as a model tool result, even when
+    /// the underlying sink error happens to carry `ErrorCode::CapabilityDenied` or `NotFound`.
+    AuditSinkFailed(HarnessError),
+}
+
+impl ToolDispatchError {
+    /// Convert into the underlying structured [`HarnessError`].
+    pub fn into_harness_error(self) -> HarnessError {
+        match self {
+            Self::ToolNotFound(e) | Self::CapabilityDenied(e) | Self::AuditSinkFailed(e) => e,
+        }
+    }
+
+    /// Borrow the underlying structured [`HarnessError`].
+    pub fn as_harness_error(&self) -> &HarnessError {
+        match self {
+            Self::ToolNotFound(e) | Self::CapabilityDenied(e) | Self::AuditSinkFailed(e) => e,
+        }
+    }
+}
 
 /// Tool invocation arguments (`own-design`: pure-std opaque string or key-value map until JSON
 /// Schema validation in `schema.ts` / `json-schema.ts` is ported).

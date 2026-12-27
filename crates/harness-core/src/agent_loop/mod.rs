@@ -537,4 +537,186 @@ mod tests {
         );
         let _ = agent.close();
     }
+
+    #[test]
+    fn a3_tool_sink_capability_denied_aborts_turn_instead_of_feeding_tool_result() {
+        use crate::tools::FnToolSink;
+
+        // Simulate a ToolLogSink backed by a denied FsCap/ClockCap log that returns
+        // ErrorCode::CapabilityDenied! AgentLoop MUST distinguish this from a tool-gate denial
+        // and abort the turn without feeding back a tool_result or invoking step 2.
+        for (tool_caps, label) in [
+            (vec![], "authorized tool with denied tool sink"),
+            (vec![Cap::Fs], "unauthorized tool with denied tool sink"),
+        ] {
+            let agent_sink = Arc::new(MemoryAgentSink::new());
+            let denied_tool_sink = Arc::new(FnToolSink::new(|_| {
+                Err(HarnessError::new(
+                    ErrorCode::CapabilityDenied,
+                    "FsCap granted to session log sink",
+                    "tool audit sink denied Cap::Fs",
+                    "test::a3::tool_sink",
+                    "grant Cap::Fs to audit log sink",
+                ))
+            }));
+            let tools = ToolsService::new(denied_tool_sink);
+            tools
+                .register(
+                    ToolDefinition::new("probe", "Probe tool", |_| {
+                        Ok(ToolExecutionSuccess::text("ran"))
+                    })
+                    .with_declared_caps(tool_caps),
+                )
+                .unwrap();
+
+            let mock = Arc::new(
+                MockProvider::new("mock")
+                    .with_tool_calls(
+                        None,
+                        vec![(
+                            ToolCallId::new("call-a3").unwrap(),
+                            "probe".into(),
+                            "{}".into(),
+                        )],
+                    )
+                    .with_text("step 2 must NEVER run"),
+            );
+            let mut agent = AgentLoop::new(
+                base_config(),
+                Arc::clone(&mock) as Arc<dyn LlmProvider>,
+                tools,
+                Arc::clone(&agent_sink) as Arc<dyn AgentLogSink>,
+            )
+            .unwrap();
+
+            let gate = CapabilityGate::deny_all("agent");
+            let err = agent.run_text_turn("run probe", &gate).unwrap_err();
+            assert_eq!(err.code, ErrorCode::CapabilityDenied, "{label}");
+            assert!(
+                err.found.contains("tool audit sink denied Cap::Fs"),
+                "{label}: found={}",
+                err.found
+            );
+            // Step 2 MUST NOT run and NO tool_result message may be committed!
+            assert_eq!(mock.recorded_requests().len(), 1, "{label}");
+            assert!(
+                !agent_sink
+                    .committed_messages()
+                    .iter()
+                    .any(|m| m.role == Role::Tool),
+                "{label}: sink failure must not produce a model-visible tool_result"
+            );
+            let _ = agent.close();
+        }
+    }
+
+    #[test]
+    fn m1_007_agent_loop_approval_seam_one_shot_and_fail_closed_tool_result_feedback() {
+        use crate::tools::{APPROVAL_REJECTED, APPROVAL_UNAVAILABLE};
+        use harness_caps::{
+            AnswererReply, ApprovalLogSink, ApprovalOutcome, ApprovalService, FnApprovalAnswerer,
+            MemoryApprovalSink,
+        };
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        let agent_sink = Arc::new(MemoryAgentSink::new());
+        let tool_sink = Arc::new(MemoryToolSink::new());
+        let approval_sink = Arc::new(MemoryApprovalSink::new());
+
+        let answers = Arc::new(Mutex::new(VecDeque::from([
+            Ok(AnswererReply::Outcome(ApprovalOutcome::AllowedOnce)),
+            Ok(AnswererReply::Outcome(ApprovalOutcome::Rejected)),
+            Ok(AnswererReply::Delegate), // falls through to Unavailable
+        ])));
+        let answers_c = Arc::clone(&answers);
+        let approval = Arc::new(
+            ApprovalService::new(Arc::clone(&approval_sink) as Arc<dyn ApprovalLogSink>)
+                .with_answerer(Arc::new(FnApprovalAnswerer::new(move |_| {
+                    answers_c
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or(Ok(AnswererReply::Delegate))
+                }))),
+        );
+
+        let tools = ToolsService::new(Arc::clone(&tool_sink) as Arc<dyn ToolLogSink>)
+            .with_approval(approval);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let runs_c = Arc::clone(&runs);
+        tools
+            .register(
+                ToolDefinition::new("write_file", "Write file", move |r| {
+                    runs_c.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolExecutionSuccess::text(format!(
+                        "ok:{}",
+                        r.arguments.to_log_string()
+                    )))
+                })
+                .with_declared_caps([Cap::Fs]),
+            )
+            .unwrap();
+
+        let mock = Arc::new(
+            MockProvider::new("mock")
+                .with_tool_calls(
+                    None,
+                    vec![
+                        (ToolCallId::new("c1").unwrap(), "write_file".into(), "f1".into()),
+                        (ToolCallId::new("c2").unwrap(), "write_file".into(), "f2".into()),
+                        (ToolCallId::new("c3").unwrap(), "write_file".into(), "f3".into()),
+                    ],
+                )
+                .with_text("Only f1 succeeded; f2 was rejected and f3 was unavailable."),
+        );
+        let provider: Arc<dyn LlmProvider> = Arc::new(LoggedBeforeProvider {
+            inner: Arc::clone(&mock),
+            sink: Arc::clone(&agent_sink),
+        });
+
+        let mut agent = AgentLoop::new(
+            base_config(),
+            provider,
+            tools,
+            Arc::clone(&agent_sink) as Arc<dyn AgentLogSink>,
+        )
+        .unwrap();
+
+        let gate = CapabilityGate::deny_all("agent");
+        let outcome = agent.run_text_turn("Write three files", &gate).unwrap();
+        assert_eq!(outcome.steps, 2);
+        // Only the first call ran (`allowed-once` did NOT persist to c2 or c3!).
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(gate.granted_caps().is_empty());
+
+        // Inspect tool_result messages fed back to step 2.
+        let reqs = mock.recorded_requests();
+        let tool_msgs: Vec<&Message> = reqs[1]
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .collect();
+        assert_eq!(tool_msgs.len(), 3);
+        assert!(!tool_msgs[0].is_error);
+        assert!(tool_msgs[1].is_error);
+        assert!(tool_msgs[2].is_error);
+
+        // Tool sink recorded 1 succeeded + 2 intercepted (REJECTED + UNAVAILABLE).
+        let recs = tool_sink.records();
+        assert_eq!(recs.len(), 3);
+        assert!(matches!(&recs[0].outcome, ToolDispatchOutcome::Succeeded(_)));
+        assert!(matches!(
+            &recs[1].outcome,
+            ToolDispatchOutcome::Intercepted { code, .. } if code == APPROVAL_REJECTED
+        ));
+        assert!(matches!(
+            &recs[2].outcome,
+            ToolDispatchOutcome::Intercepted { code, .. } if code == APPROVAL_UNAVAILABLE
+        ));
+        // Approval sink recorded 3 asked/decided pairs (6 events).
+        assert_eq!(approval_sink.len(), 6);
+
+        let _ = agent.close();
+    }
 }
