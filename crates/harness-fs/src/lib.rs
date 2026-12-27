@@ -1,7 +1,8 @@
 //! `harness-fs` — Filesystem capability seam, local host provider (`LocalFileSystem`),
 //! per-session observation policy (`ObservedStateGate`), pure patch parsing/application
-//! (`fs_patch`), bounded read windowing/rendering, contextual hunk diffing, and
-//! model-facing `read` / `write` / `edit` / `apply_patch` tools.
+//! (`fs_patch`), ripgrep-backed search (`search`: `glob` / `grep`), bounded read
+//! windowing/rendering, contextual hunk diffing, and model-facing `read` / `write` /
+//! `edit` / `apply_patch` / `glob` / `grep` tools.
 //!
 //! # Provenance
 //! - **DSH baseline** (`dsh-v0.4.0-rc.1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`):
@@ -64,14 +65,35 @@
 //!     `computeHunkDiffs`)
 //!   - `upstream/dsh/packages/fs/tool-fs/src/error.ts:28-41` (`remediateFsError`)
 //!   - `upstream/dsh/packages/fs/tool-fs/src/session-cwd.ts:17-25` (`sessionResolveOptions`)
+//!   - `upstream/dsh/packages/fs/tool-fs-search/src/index.ts:50-144` (`Config`, positive-int &
+//!     `MAX_TIMER_DELAY_MS` validation, `apply`)
+//!   - `upstream/dsh/packages/fs/tool-fs-search/src/search-core.ts:25-453` (`RAW_OUTPUT_MAX_BYTES`,
+//!     `SEARCH_TIMEOUT_MS`, `SEARCH_STDERR_MAX_BYTES`, `SEARCH_GRACE_MS`, `SEARCH_META_MAX_BYTES`,
+//!     `SearchErrorCode`, `SearchError`, `runRipgrep`, `interpretRipgrep`, `classifySearchRun`,
+//!     `withPartialDiagnostics`, `toWorkdirRelative`, `previewLine`, `retainGrepMatches`,
+//!     `retainGlobPaths`, `trySaveFormattedResult`)
+//!   - `upstream/dsh/packages/fs/tool-fs-search/src/glob.ts:24-409` (`GLOB_MAX_RESULTS`,
+//!     `GLOB_VCS_EXCLUDES`, `parseGlobArgs`, `buildGlobCommand`, `sampleAcrossTopLevel`,
+//!     `formatGlobOutput`, `presentGlobCall`, `presentGlobResult`)
+//!   - `upstream/dsh/packages/fs/tool-fs-search/src/grep.ts:23-386` (`GREP_MAX_MATCHES`,
+//!     `GREP_MAX_LINE_BYTES`, `validateInclude`, `parseGrepArgs`, `buildGrepCommand`,
+//!     `parseGrepMatches`, `formatGrepMatches`, `formatGrepOutput`, `presentGrepCall`,
+//!     `presentGrepResult`)
+//!   - `upstream/dsh/packages/fs/tool-fs-search/src/presentation.ts:38-192` (`SearchMeta`,
+//!     `groupMatchesByFile`, `grepSearchMeta`, `globSearchMeta`, `searchViewFromMeta`)
+//!   - `upstream/dsh/packages/util/ripgrep/src/index.ts:15-40` (`resolveRgPath`, `spawnRipgrep`
+//!     prepending `--no-config`)
+//!   - `upstream/dsh/packages/util/output-retention/src/index.ts:14-160,180-340` (`Omitted`,
+//!     `RetainedItems`, UTF-8 boundary-safe head preview)
 //! - **Blood discipline** (`blood 0.0.23`):
-//!   - `upstream/blood-guide/effects.txt:5-23` (all host `std::fs` I/O isolated inside
-//!     `harness-fs`; `harness-core` keeps zero ambient side effects, Invariant #3)
+//!   - `upstream/blood-guide/effects.txt:5-23` (all host `std::fs` and `rg` subprocess I/O
+//!     isolated inside `harness-fs` / `harness-exec`; `harness-core` keeps zero ambient side
+//!     effects, Invariant #3)
 //!   - `upstream/blood-guide/packages.txt:15-30` (`declared_caps = [Cap::Fs]` on `read`,
-//!     `write`, `edit`, and `apply_patch`, deny-by-default under `CapabilityGate`,
-//!     Invariant #2)
-//!   - `upstream/blood-guide/ownership.txt:39-48` (`#[must_use]` `StagingDir` consuming
-//!     `commit_link(self)` / `commit_rename(self)` / `abort(self)`, Invariant #4)
+//!     `write`, `edit`, `apply_patch`, `glob`, and `grep`, deny-by-default under
+//!     `CapabilityGate`, Invariant #2)
+//!   - `upstream/blood-guide/ownership.txt:39-48` (`#[must_use]` `StagingDir` and consuming
+//!     `LocalSubprocessHandle::close(self)`, Invariant #4)
 //!   - `upstream/blood-guide/style.txt:36-52` & `upstream/blood-guide/traps.txt` (closed
 //!     enums making invalid states unrepresentable, `patch/` directory grouping, UTF-8
 //!     boundary-safe streaming/truncation)
@@ -88,9 +110,14 @@
 //!   - `ObservedStateGate` uses an opaque [`FsObservationOwner`] string key rather than JS
 //!     `WeakMap<object, ...>` object identity.
 //!   - `sandbox` escalation fields (`ESCALATION_SCHEMA_FIELDS`, `sandboxPolicy`),
-//!     `exec-host` routing, `read_image`, and `tool-fs-search` are deferred to subsequent
-//!     batches; `LocalFileSystemConfig::confined_root` provides optional containment guard
-//!     defense-in-depth prior to the dedicated P0 `fs-sandbox` batch.
+//!     `exec-host` routing, `read_image`, and concrete `spillStore` backend are deferred to
+//!     subsequent batches; `LocalFileSystemConfig::confined_root` and
+//!     `SearchToolContext::confined_root` provide optional containment defense-in-depth prior
+//!     to the dedicated P0 `fs-sandbox` batch.
+//!   - Packaged `@vscode/ripgrep` is not bundled; `resolve_rg_path` checks explicit config
+//!     `rg_path`, then `HARNESS_RG_PATH`, then system `PATH` for `rg`, returning structured
+//!     `SearchError` when absent. `fs_tools` keeps its 4-tool signature; `glob`/`grep` are
+//!     exposed via `search_tools`, `glob_tool`, and `grep_tool`.
 //!   - Contextual hunk diffs use a pure-`std` LCS line diff with prefix/suffix trimming and
 //!     bounded DP cell budget instead of npm `diff`'s `structuredPatch` (falls back to a
 //!     single hunk over the trimmed changed span when huge).
@@ -104,6 +131,7 @@ pub mod patch;
 pub mod policy;
 pub mod read_render;
 pub mod seam;
+pub mod search;
 pub mod tools;
 pub mod types;
 
@@ -132,6 +160,26 @@ pub use read_render::{
     WindowResult, READ_LIMIT, READ_MAX_BYTES, READ_MAX_LINE_LENGTH, STREAM_MIN_SIZE,
 };
 pub use seam::{FileSystem, TextChunkStream};
+pub use search::{
+    build_glob_command, build_grep_command, classify_search_run, execute_glob, execute_grep,
+    format_glob_output, format_grep_matches, format_grep_output, format_retained_grep,
+    glob_card_page, glob_description, glob_search_meta, glob_tool, grep_description,
+    grep_search_meta, grep_tool, group_matches_by_file, interpret_ripgrep, parse_glob_args,
+    parse_grep_args, parse_grep_matches, present_glob_call, present_glob_result, present_grep_call,
+    present_grep_result, preview_line, render_glob_paths, resolve_rg_path, resolve_rg_path_with,
+    retain_glob_paths, retain_grep_matches, run_ripgrep, sample_across_top_level,
+    search_tools, search_view_from_json, search_view_from_meta, stderr_excerpt,
+    to_workdir_relative, try_save_formatted_result, validate_include, with_partial_diagnostics,
+    GenericCallView, GlobInput, GlobSample, GlobToolCaps, GlobToolOutcome, GrepInput, GrepMatch,
+    GrepToolCaps, GrepToolOutcome, Omitted, RetainedItems, RipgrepOutcome, RipgrepRun,
+    RunRipgrepRequest, SearchError, SearchErrorCode, SearchFileMatches, SearchLineMatch,
+    SearchMeta, SearchResultView, SearchRunOutcome, SearchToolConfig, SearchToolContext, SpillRef,
+    SpillStoreSeam, GLOB_GUIDANCE, GLOB_GUIDANCE_ORDER, GLOB_GUIDANCE_RETIREMENT, GLOB_MAX_RESULTS,
+    GLOB_PARAMETERS_SCHEMA, GLOB_VCS_EXCLUDES, GREP_GUIDANCE, GREP_GUIDANCE_ORDER,
+    GREP_GUIDANCE_RETIREMENT, GREP_MAX_LINE_BYTES, GREP_MAX_MATCHES, GREP_PARAMETERS_SCHEMA,
+    PARTIAL_SEARCH_NOTE, RAW_OUTPUT_MAX_BYTES, RG_PATH_ENV, SEARCH_ERROR_CODES, SEARCH_GRACE_MS,
+    SEARCH_META_MAX_BYTES, SEARCH_STDERR_MAX_BYTES, SEARCH_TIMEOUT_MS,
+};
 pub use tools::{
     edit_tool, execute_edit, execute_read, execute_write, format_edit_output, format_write_output,
     fs_tools, parse_edit_args, parse_read_args, parse_write_args, read_tool, write_tool, EditInput,

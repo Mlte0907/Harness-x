@@ -9,3 +9,4 @@ description = "Filesystem capability seam, local host provider, observation poli
 harness-types = { path = "../harness-types" }
 harness-caps = { path = "../harness-caps" }
 harness-core = { path = "../harness-core" }
+harness-exec = { path = "../harness-exec" }

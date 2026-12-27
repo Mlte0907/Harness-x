@@ -1,0 +1,105 @@
+# M2 第四批 tool-fs-search glob/grep (主人 2026-12-28 01:09 说继续, 今日 agy 批次授权延续)
+# 顺序按 plan v3 §6 M2「能干活」: fs-patch (batch3) 后 tool-fs-search。
+# 本批: search-core (rg 运行/分类/保留/预览) + glob 工具 + grep 工具落 harness-fs
+#   新增 search 模块, 经 harness-exec LocalSubprocess 跑系统 ripgrep (rg)。
+# 延后登记: exec-host 远程搜索, spillStore 格式化落盘 (trySaveFormattedResult
+#   只留 seam/None 路径), presentationMeta 卡片, fs-sandbox (P0 安全, Gemini
+#   最高档门禁), read-image/watch/tool-str-replace-editor。
+# 装配决策: 同 batch1-3, harness-cli 旧工具保持兼容装配不迁; glob/grep 工具
+#   在 harness-fs 内以 declared_caps=[Cap::Fs] 供后续 boot 切换; fs_tools 是否
+#   增含由 agy 按签名兼容性决定并登记 (增含须不破现有调用方)。
+batch: M2-batch4
+upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+remaining_after_batch:
+  - fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁, 等最高档恢复)
+  - tool-str-replace-editor / fs-exec-host / read-image / watch 后续批
+  - terminal/PTY, pwsh/Windows, mcp/compaction/context/skill/web 按 M2 顺序
+  - 版本号不发 0.1.1 (攒批/阶段门再 patch+1)
+
+hard_constraints:
+  - 密钥不入代码/日志/错误; 错误结构化 code+expected+found+location+fix_hint (AGENTS §6)
+  - core 零直接 IO 不变式不破: harness-core 不改; 子进程只经 harness-exec seam
+  - 纯 std 零新第三方依赖 (workspace 内新增 harness-fs -> harness-exec 依赖除外,
+    登记 known_differences; 同步 API own-design 适配)
+  - rg 以 argv 数组直跑不经 shell, pattern/path/include 不拼接进 shell 字符串;
+    子进程 env 沿用 harness-exec scrub (剥密钥类变量)
+  - 有界: raw stdout 上限/raw 溢出报错、stderr tail 上限、超时终止、结果保留上限
+    照上游常量 (RAW_OUTPUT_MAX_BYTES 等), 超限不静默截断冒充完整结果
+  - 路径安全: 搜索根相对 session cwd 解析, 结果转 workdir 相对路径照上游;
+    confined_root 若 FsToolContext 已有则沿用, 无则登记延后 sandbox 批
+  - 测试只用本地临时目录 + 系统 rg, 不联网不烧额度; rg 缺失时测试须显式 skip
+    并打印原因, 不许假绿
+  - lib.rs/search 模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回
+  - 动手前必读: upstream/dsh/packages/fs/tool-fs-search/src/{index,glob,grep,
+    search-core,presentation,direct-call}.ts, util/ripgrep/src/* (resolveRgPath),
+    util/text-search/src/index.ts (若 grep 依赖其语义), upstream/blood-guide/,
+    crates/harness-exec subprocess/local 公开 API, crates/harness-fs tools.rs
+
+cards:
+  - card_id: M2-007
+    title: search-core (rg 运行/错误分类/保留/预览) 落 harness-fs::search
+    upstream_group: packages/fs/tool-fs-search
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-fs
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "常量对照 search-core.ts: RAW_OUTPUT_MAX_BYTES=20_000_000, SEARCH_TIMEOUT_MS=30_000, SEARCH_STDERR_MAX_BYTES=64KiB, SEARCH_GRACE_MS=3_000, SEARCH_META_MAX_BYTES=65_536"
+      - "SearchError/SearchErrorCode 对照 search-core.ts:67-99 全部错误码逐一映射, 结构化五字段, stderr excerpt 有界且不含 env/密钥"
+      - "run_ripgrep 对照 search-core.ts:270-340: 经 harness-exec LocalSubprocess argv 直跑, 超时/grace 终止, raw stdout 超上限 SEARCH_RAW_OUTPUT_OVERFLOW, exit 0/1/2+ 分类照 classifySearchRun/interpretRipgrep (1=无匹配非错误, 部分错误 partial 诊断照 withPartialDiagnostics)"
+      - "resolve_rg_path 对照 util/ripgrep: 配置/环境显式路径优先, 否则 PATH 查 rg 可执行文件, 缺失结构化报错不 panic (打包 @vscode/ripgrep 未移植登记)"
+      - "preview_line/retain_grep_matches/retain_glob_paths/to_workdir_relative 对照 search-core.ts:341-422: UTF-8 边界截断、保留上限与 truncated 标记、相对路径归一"
+      - "单测: 常量值/错误码映射/无匹配 exit1/坏 pattern exit2 分类/raw 溢出 (小上限注入)/超时终止 (小超时注入)/preview UTF-8 边界/保留截断/相对路径"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, shell-string-concat]
+    known_differences:
+      - "workspace 内新增 harness-fs -> harness-exec 依赖 (纯 std 零新第三方依赖); 同步 API (own-design) 替换 Node Promise/AbortSignal, 使用 Option<Arc<AtomicBool>> 取消 + LocalSubprocessHandle::wait_timeout + 显式 close(self) 消费"
+      - "打包 @vscode/ripgrep 及 Electron/pkg sidecar 未移植: resolve_rg_path 按显式配置 rg_path -> HARNESS_RG_PATH 环境变量 -> 系统 PATH 查找 rg, 缺失返回结构化 SearchError 不 panic"
+      - "SearchRunOutcome 采用 Blood 闭合枚举 Complete | Partial { incomplete } | Fatal(SearchError), 消除上游 error 与 incomplete 同时存在的非法状态"
+      - "spillStore 具体后端延后: try_save_formatted_result 仅保留 SpillStoreSeam trait 与默认 None 路径 (存储失败或未配置时吞错回退 inline 提示)"
+      - "exec-host 远程搜索延后至后续批; fs-sandbox 完整隔离延后至 P0 sandbox 批 (SearchToolContext 提供可选 confined_root 纵深防御, 默认 None 对齐裸上游)"
+  - card_id: M2-008
+    title: glob/grep 工具 (parse/build/format/present + ToolDefinition)
+    upstream_group: packages/fs/tool-fs-search
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-fs
+    priority: P1
+    invariants: [1, 2, 3, 4]
+    acceptance:
+      - "glob 对照 glob.ts: GLOB_MAX_RESULTS=100, GLOB_VCS_EXCLUDES 六项, parse_glob_args 校验, build_glob_command argv 逐项对照, sample_across_top_level 超上限采样, format_glob_output 文案/截断提示照上游"
+      - "grep 对照 grep.ts: GREP_MAX_MATCHES=250, GREP_MAX_LINE_BYTES=2000, parse_grep_args + include 校验照 validateInclude, build_grep_command argv 逐项对照 (含 --json 等上游旗标), parse_grep_matches 解析 rg --json match 记录/畸形记录报错, format_grep_matches/output 分组渲染照上游"
+      - "present_glob/grep_call/result 纯函数对照 presentation.ts + glob/grep present 段, 供后续 Host/Web 接入"
+      - "glob_tool/grep_tool ToolDefinition: name=glob/grep, 参数 schema 照上游 (pattern 必填, path/include 可选), declared_caps=[Cap::Fs], guidance/description 文案照上游 index/glob/grep"
+      - "Config caps 校验对照 index.ts apply: 正整数校验 + grace 上限, sampleOverCapGlobResults 显式开关"
+      - "单测 (临时目录真跑 rg): glob 命中/VCS 目录排除/超上限截断+采样/grep 命中分组/include 过滤/无匹配文案/坏正则报错/参数校验/工具定义 caps"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, shell-string-concat]
+    known_differences:
+      - "fs_tools(FsToolContext) 保持现有 4 工具签名 (read/write/edit/apply_patch) 不破现有调用方与测试; glob/grep 工具通过独立 search_tools(SearchToolContext) / glob_tool / grep_tool 暴露 (对齐上游 tool-fs 与 tool-fs-search 分包边界)"
+      - "harness-core::ToolDefinition 尚未扩展 parameters/guidance/timeoutMs/isConcurrencySafe/host 字段 (且本批不改 harness-core), 故上述文案/JSON schema 常量在 harness-fs::search 导出 (GLOB_GUIDANCE/GREP_GUIDANCE/GLOB_PARAMETERS_SCHEMA/GREP_PARAMETERS_SCHEMA 等) 供后续 boot 装配接入"
+      - "Cordis tools/post-execute 钩子与 direct-call.ts 嵌套 run_code 判定延后至后续运行时批; execute_glob/execute_grep 直接经可选 SpillStoreSeam (默认 None) 渲染与投影 presentationMeta"
+      - "纯 std 自研最小 RFC 8259 JSON 解析器 (crates/harness-fs/src/search/json.rs) 替代 JS JSON.parse, 用于 rg --json NDJSON 解析、严格参数类型校验与 search_view_from_json 离线回放窄化"
+      - "util/text-search 经核对为 UI 模糊列表索引 (fuzzysort), 与 tool-fs-search glob/grep 无依赖, 本批未移植"
+
+review_record:
+  agy: |
+    自测通过 (2026-12-27, 本机 /usr/bin/rg ripgrep 14.1.0):
+    - RUSTFLAGS="-D warnings" cargo check --workspace --all-targets: 0 warnings, 0 errors
+    - cargo test --workspace: 284 passed, 0 failed (原 268 + 新增 16 tests in crates/harness-fs/tests/search_tests.rs)
+    - 新增 16 测试覆盖:
+      1. search_core_constants_match_upstream (全部上游常量精确比对)
+      2. search_error_codes_and_structured_five_fields (4 错误码 + 五字段 + HarnessError/ToolFailure 转换)
+      3. stderr_excerpt_and_exit_classification_and_partial_diagnostics (exit 0/1/2/3, 坏正则/坏 glob, partial 诊断)
+      4. interpret_ripgrep_classifies_abort_signal_and_raw_overflow (abort/signal/null exit/stdout 截断与超 cap)
+      5. preview_line_utf8_boundaries_retention_and_workdir_relative (2/3/4 字节 UTF-8 截断边界、保留截断、相对路径含 .. 归一)
+      6. resolve_rg_path_precedence_and_missing_structured_error (config -> env -> PATH 优先级, 缺失/不可执行结构化报错)
+      7. run_ripgrep_enforces_overflow_timeout_no_config_and_env_scrub (小上限溢出、小超时终止、预取消、--no-config 与 env 脱敏)
+      8. glob_args_argv_sampling_and_formatting (参数校验、6 项成对 VCS 排除、目录前缀剪枝及 8KiB 上限、跨顶层轮询采样、文案渲染)
+      9. grep_args_include_argv_ndjson_parse_and_formatting (参数/include 校验、argv、rg --json 正常/CRLF/非 UTF-8 bytes/8 种畸形记录、分组格式化)
+      10. presentation_meta_capping_call_views_and_defensive_json_narrowing (call 标题、meta 字节上限裁剪、零结果卡片、跨 shape/畸形回退)
+      11. config_validation_guidance_schema_and_spill_seam (全部正整数校验 + graceMs 上限、guidance/schema/description、spill seam)
+      12. real_rg_glob_discovery_vcs_excludes_sampling_and_errors (临时目录真跑 rg: 隐藏/忽略文件、.git/.svn 含 path=.git 排除、exit 1、超限采样、坏 glob、confined_root 越界拒绝)
+      13. real_rg_grep_grouping_include_inert_hostile_and_errors (临时目录真跑 rg: 分组、include、--flag、无匹配、$(touch pwned) 惰性不执行、坏正则、缺目录、小上限溢出)
+      14. real_rg_grep_partial_result_on_unreadable_file (真跑 rg mode 000 不可读文件; 当前容器为 root uid 可读 000 文件, 测试按约定显式打印 SKIPPED 原因)
+      15. execute_glob_and_grep_partial_exit2_end_to_end (脚本 rg 端到端实测 execute_glob/execute_grep exit 2 partial 保留结果与尾注, 补全 root 容器覆盖)
+      16. tool_definitions_enforce_cap_fs_validate_json_args_and_dispatch (ToolsService + CapabilityGate 拒绝/Cap::Fs 放行 + MemoryToolSink 记录 + 严格 JSON 类型校验)
+  claude_review: "独立重跑 cargo test --workspace 284 passed (268+16) 0 failed (全量并行首跑曾 1 失败, 连续复跑 4 次全绿, 疑超时测试 flaky 登记); -D warnings 零警告; search 模块无 unsafe/无 shell 拼接; glob/grep argv 与上游 glob.ts/grep.ts 逐项一致; declared_caps=[Cap::Fs] 双工具核过; 版本号 0.1.0 未动, core/cli 未改, 通过"
+  gemini_rereview: "最高档 gemini-3.1-pro-preview 与 gemini-pro-latest 均 429, 降 gemini-3-flash-preview Approve 无阻塞 (标注档位; fs 非 P0 安全清单, sandbox 批须最高档); 建议: flaky 测试限并发/调超时、部署文档标注 ripgrep 运行时依赖、sandbox 批纳入 search 管控"
