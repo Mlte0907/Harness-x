@@ -1,0 +1,79 @@
+# M2 第二批 fs 文件层 (主人 2026-12-28 00:25 说继续, 今日 agy 批次授权延续)
+# 顺序按 plan v3 §6 M2「能干活」: subprocess/shell (batch1) 后 fs 工具。
+# 本批: fs seam + fs-local + fs-observation-policy + tool-fs read/write/edit 核心。
+# 延后登记: fs-patch/tool-fs apply-patch, tool-fs-search (glob/grep), fs-sandbox,
+#   tool-str-replace-editor, fs-exec-host, read-image, watch。
+# 装配决策: harness-cli 现有 fs_read/fs_write/fs_edit 工具保持 HostCaps 兼容装配不迁
+#   (保 SimHost 确定性回放与既有测试语义, 同 batch1 shell 决策); harness-fs 新供
+#   seam + local provider + read/write/edit 工具, boot 切换后续批对照后退役旧工具。
+batch: M2-batch2
+upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+remaining_after_batch:
+  - fs-patch + tool-fs apply-patch 后续批
+  - tool-fs-search glob/grep (ripgrep) 后续批
+  - fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁)
+  - tool-str-replace-editor / fs-exec-host / read-image / watch 后续批
+  - terminal/PTY, pwsh/Windows, mcp/compaction/context/skill/web 按 M2 顺序
+  - 版本号不发 0.1.1 (攒批/阶段门再 patch+1)
+
+hard_constraints:
+  - 密钥不入代码/日志/错误; 错误结构化 code+expected+found+location+fix_hint (AGENTS §6)
+  - core 零直接 IO 不变式不破: harness-core 不改; IO 只在 harness-fs provider 层
+  - 纯 std 零新第三方依赖 (同步 API own-design 适配, 登记 known_differences)
+  - 路径安全: resolve 归一化防 .. 逃逸出 cwd/root (对照 fs-local 语义, symlink 策略照上游)
+  - 写入原子性照上游 (临时文件+rename 或上游实际做法, 以源码为准不臆测)
+  - 测试只用本地临时目录, 不联网不烧额度
+  - lib.rs 标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回
+
+cards:
+  - card_id: M2-003
+    title: fs seam 类型/错误分类 + fs-local 本地 provider (新 crate harness-fs)
+    upstream_group: packages/fs/{fs,fs-local}
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-fs
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "types 对照 fs/src/types.ts: FsTargetKey/FsVersion 不透明品牌类型 (消费者不可伪造: 构造器 crate 内可见或 pub(crate)), FsObservation present/absent, FsTarget, FsInfo, FsPathInfo (含 symlink), FsDirEntry, FsWriteIntent createIfAbsent/replaceIfVersion, FsWriteOutcome/FsWriteBytesOutcome/FsEditRequest/FsEditOutcome/FsDeleteOutcome/FsMoveOutcome"
+      - "FS_ERROR_CODES 十六码对照 types.ts: FS_NOT_FOUND/FS_NOT_DIRECTORY/FS_NOT_TEXT/FS_NOT_REGULAR_FILE/FS_TOO_LARGE/FS_PERMISSION_DENIED/FS_SANDBOX_DENIED/FS_IO_ERROR/FS_STALE_VERSION/FS_NOT_OBSERVED/FS_AMBIGUOUS_EDIT/FS_EDIT_NOT_FOUND/FS_ABORTED/FS_PATCH_MISMATCH/FS_SAME_TARGET/FS_ALREADY_EXISTS; FsError 结构化"
+      - "errno 映射对照 fs/src/errno.ts fsErrorFromErrno: ENOENT/ENOTDIR/EACCES/EPERM/EEXIST 等照源码映射, 未知归 FS_IO_ERROR"
+      - "FileSystem trait 对照 fs/src/index.ts abstract: resolve/processPath/fileUrl/contains/stat/lstat/readText/streamText(同步适配)/readBytes(maxBytes)/readByteRange/listDir/writeText(intent)/writeBytes/editText/deleteFile/moveFile; patchText/watch 登记延后不实现或显式未支持错误 (照上游默认行为)"
+      - "LocalFileSystem 对照 fs-local/src/{index,fsio}.ts: expandHomePrefix, resolve cwd 相对+归一化, stat 版本令牌由高精度 stat 身份/新鲜度派生 (照源码字段), readText 非 UTF-8 -> FS_NOT_TEXT, readByteWindow/streamWholeText 有界, listDir 不读内容"
+      - "writeText: createIfAbsent 已存在 -> FS_NOT_OBSERVED; replaceIfVersion 缺失/不符 -> FS_STALE_VERSION; 无 intent 无条件覆盖; outcome before 有界基线 (二进制/超限 -> None), LF 归一化; 原子写照上游"
+      - "editText: oldString 非空校验, 唯一匹配或 replaceAll, 零匹配 FS_EDIT_NOT_FOUND, 多匹配非 replaceAll FS_AMBIGUOUS_EDIT, 行尾归一化后匹配照上游"
+      - "deleteFile/moveFile: 守卫语义与 outcome 照 fs/src/index.ts 签名注释+fs-local 实现; move 同目标 FS_SAME_TARGET, 目标已存在照上游"
+      - "win32.ts 只登记 known_differences 不移植"
+      - "单测: resolve 归一化/.. 逃逸/stat 版本随写变化/readText 二进制拒绝/readBytes 上限/readByteRange 窗口/listDir/write 三种 intent/edit 三路错误/delete/move 同目标与成功/errno 映射"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps]
+    known_differences:
+      - "同步 std API 替代 Promise/AsyncIterable/AbortSignal (own-design, 同 batch1); streamText 以 Box<dyn Iterator<Item = Result<String, FsError>> + Send> 同步分块迭代器适配"
+      - "watch 未移植 (后续批); patchText 未移植 (fs-patch 批); trait 默认返回显式未支持 FS_IO_ERROR (取消时返回 FS_ABORTED), 照上游 watch 默认行为"
+      - "Windows/win32 路径与 DACL 语义未移植"
+      - "FileOperationHooks (util-file-operations) 未到批次, hooks 参数省略"
+      - "LocalFileSystemConfig 增可选 confined_root (默认 None 保裸 fs-local 语义; 设值时 resolve 直接拒绝 .. / symlink 逃逸返回 FS_SANDBOX_DENIED); listDir 排序用确定性 UTF-8 词典序替代 JS localeCompare"
+
+  - card_id: M2-004
+    title: fs-observation-policy 观察策略 + tool-fs read/write/edit 工具
+    upstream_group: packages/fs/{fs-observation-policy,tool-fs}
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-fs
+    priority: P1
+    invariants: [1, 2, 3, 4]
+    acceptance:
+      - "observation policy 对照 fs-observation-policy/src/{index,types}.ts: 按 owner (session 不透明键) 记录 FsObservation, read/stat 后记录 present+version, absent 记录只授权 guarded create 不授权 edit; write/edit 前校验未观察 -> FS_NOT_OBSERVED, 版本过期 -> FS_STALE_VERSION (语义以源码为准)"
+      - "read 工具对照 tool-fs/src/{read,read-render,read-target,error}.ts: name=read, file_path 必填, offset 1-based 默认 1, limit 默认上限照 caps 常量, 行号渲染照 read-render, 目录/二进制/过大错误分类照上游, declared_caps=[Cap::Fs]"
+      - "write 工具对照 tool-fs/src/write.ts: name=write, file_path+content 必填, 经 observation policy 守卫 (未观察已存在文件拒绝覆盖照上游), outcome 渲染含 diff 基线照 mutation-result/diff.ts 核心"
+      - "edit 工具对照 tool-fs/src/edit.ts: name=edit, file_path/old_string/new_string 必填, replace_all 默认 false, 守卫同 write, 错误分类 FS_EDIT_NOT_FOUND/FS_AMBIGUOUS_EDIT 透传结构化"
+      - "session-cwd 对照 tool-fs/src/session-cwd.ts: 相对路径按 session cwd 解析 (own-design 适配登记若装配层未接)"
+      - "单测: read 行号+offset/limit 截断/目录拒绝/write 新建+未观察覆盖拒绝+观察后覆盖/edit 唯一+多匹配拒绝+replaceAll/policy absent 只许 create/工具参数校验"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps]
+    known_differences:
+      - "apply-patch/read-image/sandbox 工具面与 exec-host 路由未移植 (后续批); tool-fs/src/{apply-patch*,read-image,sandbox,exec-host}.ts 不在本批"
+      - "observation owner 以不透明字符串键 FsObservationOwner 替代 WeakMap object identity (own-design, 同步 Rust 无对象身份语义); session-cwd 经 FsToolContext 注入闭包适配"
+      - "harness-cli 旧 fs 工具保持兼容装配 (见批头决策), boot 切换后续批"
+      - "diff 渲染用纯 std 有界 LCS 行 diff 替代 npm diff structuredPatch (超 MAX_LCS_CELLS 预算退化为单 hunk); read_render max_line_length 按 Unicode char 计数替代 UTF-16 码元"
+
+review_record:
+  claude_review: "独立重跑 cargo test --workspace 254 passed (230+24); 出处标注/declared_caps=[Cap::Fs]/无 unsafe 无网络/仅 HOME env 读取核过, 通过"
+  gemini_rereview: "最高档 gemini-3.1-pro-preview 与 gemini-pro-latest 均 429, 降 gemini-3-flash-preview Approve 无阻塞 (标注档位; fs 非 P0 安全清单, sandbox 批须最高档)"
+  agy: "2026-12-28 M2-batch2 授权; 新增 crates/harness-fs 5702 行 (Cargo.toml 11 + src 4376 + tests 1315), 零新第三方依赖, harness-core/harness-cli 未改, 版本号未动; cargo test --workspace 254 passed (230 原有 + 24 新增 harness-fs) 0 failed; RUSTFLAGS='-D warnings' cargo check --workspace --all-targets 0 警告 (本机 toolchain 未安装 cargo-clippy, 已说明)"

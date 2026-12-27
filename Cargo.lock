@@ -140,6 +140,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-fs"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-core",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-llm"
 version = "0.1.0"
 dependencies = [
