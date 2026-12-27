@@ -1,0 +1,10 @@
+[package]
+name = "harness-cordis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cordis semantic subset runtime (context tree, service registry, fibers, reversible effects, typed events) for HarnessX."
+
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-caps = { path = "../harness-caps" }

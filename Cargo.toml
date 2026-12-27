@@ -4,6 +4,7 @@ members = [
     "crates/harness-types",
     "crates/harness-caps",
     "crates/harness-log",
+    "crates/harness-cordis",
 ]
 
 [workspace.package]

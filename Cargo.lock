@@ -10,6 +10,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-cordis"
+version = "0.1.0-dev.1"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-log"
 version = "0.1.0-dev.1"
 dependencies = [

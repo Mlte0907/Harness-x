@@ -35,6 +35,10 @@ pub enum ErrorCode {
     CorruptLog,
     /// Failed to serialize a value into its wire/log representation.
     SerializationError,
+    /// Operation attempted in an illegal lifecycle state (e.g. invalid `FiberState` transition or inactive fiber effect).
+    InvalidState,
+    /// One or more reversible effects, disposables, or event listeners failed during execution/cleanup.
+    EffectFailed,
 }
 
 impl ErrorCode {
@@ -52,6 +56,8 @@ impl ErrorCode {
             Self::SessionClosed => "SESSION_CLOSED",
             Self::CorruptLog => "CORRUPT_LOG",
             Self::SerializationError => "SERIALIZATION_ERROR",
+            Self::InvalidState => "INVALID_STATE",
+            Self::EffectFailed => "EFFECT_FAILED",
         }
     }
 }
@@ -145,6 +151,8 @@ mod tests {
             ErrorCode::SessionClosed,
             ErrorCode::CorruptLog,
             ErrorCode::SerializationError,
+            ErrorCode::InvalidState,
+            ErrorCode::EffectFailed,
         ];
         let mut seen = std::collections::BTreeSet::new();
         for code in codes {

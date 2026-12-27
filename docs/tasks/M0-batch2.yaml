@@ -1,0 +1,67 @@
+# M0 第二批任务卡（草案，2026-12-27 下午备好；待主人授权当日 agy 批次后派单）
+# 基线: DSH 0.4.0rc1 (tag dsh-v0.4.0-rc.1) @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+# 分工: agy 写 / Muse 审 / Gemini 最高模型复核；合并门禁三缺一不可
+# P0 模块（harness-cordis）Gemini 必须是最高模型档，低档复核不放行（AGENTS.md §1/§2）
+# 上游跟版扫描 2026-12-27 下午：DSH 最新仍为 dsh-v0.4.0-rc.1（2026-12-26 16:14 UTC 发布），
+#   基线之后无新 release，跟版队列为空。
+# LOC 盘点前置警告：本地 upstream/dsh 是 sparse checkout（git 自报 8% tracked files），
+#   现有 packages/ 仅 core/interaction/session/typert/util 五组共 190,105 LOC（747 个 .ts/.tsx），
+#   vendor/ 13 组 57,972 LOC；这不是全仓口径。逐组 LOC 盘点前须先扩 sparse 或走 GitHub tree，
+#   不许拿 sparse 数字修正工时。vendor/cordis 本地完整：9 文件 3,043 LOC（src/fiber.ts 888 最大）。
+cards:
+  - card_id: M0-005
+    upstream_group: vendor/cordis (context/registry/service/reflect)
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-cordis
+    priority: P0
+    invariants: [2, 3]
+    acceptance:
+      - "Context 上下文树：root/child 创建、父链查找、命名空间隔离（对照 vendor/cordis/src/context.ts:24,52 Namespace/Context）"
+      - "服务注册表：provide/locate 服务实现，子上下文遮蔽父级同名服务，注销后回落父级或报结构化错误（对照 reflect.ts:179 locate、reflect.ts:207 ReflectService、service.ts:126 行内 Service 定义）"
+      - "插件注册与依赖声明：Plugin 类型 + Inject 依赖声明，缺依赖时不启动并返回结构化 HarnessError，不静默降级（对照 registry.ts:19 Inject、registry.ts:92 Plugin、registry.ts:195 RegistryService）"
+      - "默认 caps=[] 全拒绝不变式在插件挂载路径上复查：无 Grant 的插件拿不到 HostCaps（衔接 harness-caps M0-003）"
+      - "单元测试：继承/遮蔽/注销回落/缺依赖拒绝/命名空间隔离，cargo test -p harness-cordis 通过；零外部依赖延续（纯 std，如需引入依赖先登记理由）"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline]
+    known_differences:
+      - "own-design (静态类型服务表替代 TS Proxy/reflect 动态属性): 上游 `ReflectService.handler` 通过 JS Proxy 动态拦截 `ctx.foo` 读写；Rust 侧无动态属性代理，改为 `provide<T>`/`locate<T>`/`get<T>`/`set<T>` 基于 `Arc<dyn Any + Send + Sync>` + `type_name::<T>()` 强类型检索，类型不匹配返回结构化 `HarnessError(InvalidInput)`。"
+      - "own-design (上下文树遮蔽与注销回落 vs 显式 isolate 隔离屏障): `Context::child()`/`extend()` 建立子作用域节点支持同名服务遮蔽与注销后回落父级；`Context::isolate(name)`/`isolate_with(name, ScopeLabel)` 与 `isolate_namespace(prefix)` 建立严格隔离屏障，注销后不跨屏障回落（对照 `context.ts:130`）。"
+      - "同步严格依赖拒绝: 上游 `ctx.plugin()` 缺依赖时创建 `PENDING` fiber 等待服务异步就绪；本子集按 M0-005 验收在挂载期同步校验全部 `Inject` 依赖，缺依赖直接拒绝启动并返回结构化 `HarnessError(NotFound)`，不调用 `apply`、不静默降级。"
+      - "能力门禁衔接 (Invariant #2): Rust `Plugin` 新增 `declared_caps()`（默认 `[]`）与 `Context::plugin_with_grants()`；`Context::plugin()` 默认赋予 `CapabilityGate::deny_all`（不继承父级 Grant），无 Grant 时访问 `host_caps`/`fs_cap`/`clock_cap`/`process_cap` 均返回 `ErrorCode::CapabilityDenied`。"
+      - "子集取舍: JS 专属 API（`Context.is`、`Proxy`、`accessor`、`mixin` 运行期代理、`trace`/`bind`、`@Inject` 装饰器、`Plugin.Constructor`/`Transform`、`logger.ts`、`cosmokit::Volatile`）暂不移植，逐项见 `docs/cordis-subset.md`。"
+    # status: agy M0-005 已实现并自测通过（待 Muse 审核 + Gemini 最高模型复核）
+  - card_id: M0-006
+    upstream_group: vendor/cordis (fiber/events)
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-cordis
+    priority: P0
+    invariants: [1, 4]
+    acceptance:
+      - "Fiber 生命周期状态机：FiberState 各状态转移合法性，非法转移返回结构化错误（对照 fiber.ts:182 FiberState、fiber.ts:219 Fiber、fiber.ts:192 CordisError）"
+      - "可逆 effect：Effect/Disposable 注册与逆序 dispose，dispose 幂等，单个 disposable 抛错不阻断其余清理且错误聚合上报（对照 fiber.ts:104 Disposable、fiber.ts:113 Effect、fiber.ts:149 runDisposable）"
+      - "类型化事件分发子集：emit/serial/bail/waterfall 四种 DispatchMode 语义与上游一致，parallel 如与 Rust 同步模型冲突须登记 known_differences 不许假装实现（对照 events.ts:37 DispatchMode、events.ts:143 EventsService）"
+      - "插件挂载/卸载可逆性集成测试：挂载提供服务+注册 effect，卸载后服务消失、effect 全部逆序清理、上下文回到挂载前状态（M0 阶段门验收项，plan §6）"
+      - "cargo test -p harness-cordis 通过；生产代码零直接 fs/时间/进程调用（不变式 3 复查）"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline]
+    known_differences:
+      - "EventsService.parallel 不实现（不假装实现）: 上游 `events.ts:37,213` 的 `parallel` 依赖 JS 异步 `Promise.allSettled` 并发调度，与 M0 纯 `std` 同步模型冲突；`DispatchMode` 仅暴露 `Emit`/`Serial`/`Bail`/`Waterfall` 四态（按 Blood 纪律令未实现态不可构造），异步并发事件留待引入 async runtime 后补齐。"
+      - "EventsService.serial 同步顺序语义: 上游 `events.ts:257` 为 `async serial` 逐个 `await` 监听器直至首个 bail 值；本子集保持严格按注册顺序逐个执行与 `is_bailed` 短路返回语义，不含 `async/await`。"
+      - "own-design (强类型 Event trait 替代 TS `Events` 接口合并): 以 `trait Event { const NAME; type Payload; type Output; }` + `TypeId` 校验替代动态 `args: any[]`，防止同名事件载荷类型错配。"
+      - "Fiber 同步生命周期与错误聚合: `Effect`/`Disposable` 为纯同步 `FnOnce() -> Result<(), HarnessError>`（省略 `Promise`/`AsyncIterable` 与 `inertia`/`signal`/`task`/`await`/`update` 热配置）；`CordisError(INACTIVE_EFFECT)` 统一映射为五字段 `HarnessError(ErrorCode::InvalidState)`；单个 disposable 失败不阻断其余清理，多失败聚合为 `HarnessError(ErrorCode::EffectFailed)`。"
+      - "子集取舍: `ValidationError`/`resolveConfig`（依赖 `@standard-schema/spec`）及 proxy/config 拦截事件（`internal/get`/`set`/`update`/`commit`/`config`/`listener`/`dispatch`）暂不移植，逐项见 `docs/cordis-subset.md`。"
+    # status: agy M0-006 已实现并自测通过（待 Muse 审核 + Gemini 最高模型复核）
+# 主人硬要求：读完三份源码再动手，现编 API 直接打回
+required_reading:
+  dsh_source:
+    - upstream/dsh/vendor/cordis/src/{context,registry,service,reflect,fiber,events}.ts
+    - upstream/dsh/vendor/cordis/src/index.ts  # 导出面全表，子集取舍逐项登记
+  rust_side:
+    - AGENTS.md
+    - docs/harnessx-plan-v3.md  # §3 对照表 vendor/cordis 行、§6 M0 验收、§8 止损
+    - docs/blood-design.md
+    - crates/harness-caps/src/lib.rs  # M0-003 已合并的 caps/Grant 衔接面
+  blood_source:
+    - upstream/blood-guide/{overview,effects,ownership,packages,testing,traps,style}.txt
+provenance_acceptance:
+  - "每个模块 lib.rs 顶部注释标注对照的 DSH 原文件路径 + Blood 出处"
+  - "Cordis 子集取舍清单：上游导出面逐项标 已移植/子集简化/暂不移植+理由，不许无声丢弃"
+  - "无出处或现编 API = 打回；自有设计显式标注 own-design 并说明理由"
