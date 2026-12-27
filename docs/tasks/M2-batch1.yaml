@@ -1,0 +1,82 @@
+# M2 首批 (主人 2026-12-28 00:02 授权 M2 推进, 新一天 agy 批次授权)
+# 顺序按 plan v3 §6 M2「能干活」: shell/terminal/subprocess 先行; 本批 subprocess+shell,
+# terminal/PTY 与 pwsh/Windows 登记 known_differences 排后续批, 不硬凑。
+# 装配决策 (二选一写清): harness-cli 现有 shell 工具保持 HostCaps 兼容装配不迁
+#   (保 SimHost 确定性回放与既有 211 测试语义); harness-exec 新供 subprocess seam +
+#   shell seam + bash 工具, 后续批在 boot 装配层切换并做对照测试后再退役旧 shell。
+batch: M2-batch1
+upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+remaining_after_batch:
+  - terminal/持久 PTY (packages/terminal + subprocess spawnTerminal) 后续批
+  - pwsh/Windows (packages/shell/{pwsh-local,tool-pwsh*} + win32-process) 后续批
+  - sandbox (bash-sandbox/harness-sandbox) 下一批; 本批 executor 不做沙盒声称
+  - fs/mcp/compaction/context/skill/web 按 M2 顺序后续批
+  - 版本号不发 0.1.1 (攒批/阶段门再 patch+1)
+
+hard_constraints:
+  - 密钥不入代码/日志/错误; 子进程 env scrub (KEY|PASSWORD|SECRET|TOKEN + DSH_* 全剥, 显式 env 后合并)
+  - 超时 kill (SIGTERM->grace->SIGKILL, 进程组), 输出有界 (tail 保留 + spill 上限)
+  - core 零直接 IO 不变式不破: harness-core 不改; IO 只在 harness-exec provider 层
+  - 纯 std 零新第三方依赖 (同步 API 为 own-design 适配, 登记 known_differences)
+  - 测试只用本地临时目录/回环, 不烧付费额度, 不联网
+  - lib.rs 标注 DSH 出处路径 + Blood guide; 无出处/现编 API 打回
+
+cards:
+  - card_id: M2-001
+    title: subprocess seam + 本地 provider (新 crate harness-exec)
+    upstream_group: packages/subprocess/{subprocess,subprocess-local}
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-exec
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "types 对照 subprocess/src/types.ts: DSH_ENV_PREFIX/CollectedOutput/SubprocessStdinMode/SubprocessCollect/SubprocessOutputMode/SubprocessStdio/SubprocessSpawnSpec/SubprocessOutcome/SubprocessOutputRead(offset reader)"
+      - "error 对照 subprocess/src/error.ts: SUBPROCESS_ERROR_CODES 七码 + subprocessSpawnFailure 分类 (ENOENT->SPAWN_NOT_FOUND)"
+      - "scrubbed_parent_env 对照 subprocess/src/index.ts: SENSITIVE_ENV_PATTERN=KEY|PASSWORD|SECRET|TOKEN (大小写不敏感) + DSH_* 剥离; 显式 env 后合并可覆盖/tombstone 删除"
+      - "resolve_executable 对照 index.ts SubprocessRuntime.resolveExecutable: 绝对路径验可执行; 裸名走 scrubbed PATH+显式 env; 含分隔符相对路径拒绝 (fail loud)"
+      - "LocalSubprocess::spawn 对照 subprocess-local/src/{index,spawn,output}.ts: argv 非空校验/grace 校验/cwd 存在校验; collect 有界 tail+spill 文件 (超 spill cap 丢弃 spill); stdin ignore/pipe/data; stdout/stderr pipe/inherit/collect"
+      - "handle: terminate() 幂等 (进程组 SIGTERM->grace->SIGKILL); wait_for_exit 有界等待; collected offset reader 非消费/lossy 标记/spillPath; done outcome exitCode/signal 分离"
+      - "control 通道对照 control.ts: SUBPROCESS_CONTROL_FD=7/SUBPROCESS_CONTROL_ENV 常量登记 (fd 继承实现排后续, known_differences)"
+      - "单测: echo 捕获/尾部截断+spill/offset 增量读+lossy/env scrub 不泄漏假密钥/显式 env 覆盖/executable 查找三路/terminate 长睡进程组 (含孙进程)/stdin data/非零退出与信号退出分类"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps]
+    known_differences:
+      - "同步 std API 替代上游 Promise/Readable/Writable (own-design: 现有 workspace 全同步, 无 async runtime 依赖); pipe 模式以 std::process ChildStdout/Stderr/Stdin 暴露"
+      - "managed range = POSIX 进程组 (setsid+killpg, libc 经 std::os::unix + 外部 kill 命令或 FFI 自声明); 上游 Linux scope/runner 进程树观察 (linux-scope/managed-owner) 未移植, setsid 逃逸的孙进程不在观察范围"
+      - "control fd7 继承通道只登记常量, 未实现 (Node 子进程协议, Rust 侧无消费者)"
+      - "terminal spawnTerminal/PTY 未移植 (后续批); proxyEnvironmentForChild 代理 overlay 未移植 (http-proxy 包未到批次)"
+      - "Windows/win32-process 未移植"
+
+  - card_id: M2-002
+    title: shell seam + bash-local 执行器 + bash 工具 + shell-env
+    upstream_group: packages/shell/{shell,bash-local,tool-bash,shell-env}
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-exec
+    priority: P1
+    invariants: [1, 2, 3, 4]
+    acceptance:
+      - "shell types 对照 shell/src/types.ts: ShellDialect/ShellProgram/ShellExecRequest/ShellExecSpec/ShellRunResult(timedOut/aborted 互斥)/ShellProcessStatus/ShellProcessRead/ShellExpiryPolicy"
+      - "LocalBashExecutor 对照 bash-local/src/index.ts: 默认 timeoutMs=120000/maxTimeoutMs cap/maxOutputBytes=64000/maxSpillBytes/graceMs=3000; resolve() 填充+封顶; bash -c 执行; env 合并序 scrub<env<dshEnv"
+      - "前台 execute: 超时 kill 分类 timedOut; abort 标志分类 aborted (首因互斥); 非零退出 resolve 不 reject; spawn 失败 reject 结构化错误"
+      - "后台 start: handle status/exitCode/signal/read_output 消费式增量 (stderr 标记段)/observed offset reader/kill() 幂等返回 bool"
+      - "shell-env 对照 shell-env/src/index.ts: ShellEnvRegistry contributor 注册 (重名/重键/保留键/键格式校验) + collect 内置 DSH_HOME/DSH_SHELL=1/DSH_SESSION_ID(可选) + 未声明键报错 SHELL_ENV_CONTRIBUTION_INVALID"
+      - "bash 工具对照 tool-bash/src/index.ts: 参数 command(必填非空)/description/timeoutMs/workdir/run_in_background; declared_caps=[Cap::Process]; 前台渲染 exit/stdout/stderr+截断 spill 提示; 后台返回 handle id 供轮询 (进程内 registry: bash_output/bash_kill 轮询工具 own-design 适配, 上游走 jobs 注册表)"
+      - "单测: echo 前台/超时分类/后台轮询增量读+kill/dshEnv 注入且 ambient DSH_* 不泄漏/env 不可覆盖 dshEnv/工具参数校验/registry 冲突校验"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps]
+    known_differences:
+      - "pwsh dialect 只登记枚举, 无 pwsh-local/tool-pwsh 执行器 (Windows 后续批)"
+      - "tool-bash-persistent 持久 shell 未移植 (依赖 terminal/PTY)"
+      - "后台 job 注册表 (dsh-jobs) 未到批次: bash 工具后台 handle 为进程内 registry + bash_output/bash_kill 轮询 (own-design), 跨会话 job 语义后续批对齐"
+      - "sandboxPolicy/ShellSandboxInfo 只登记类型占位, bash-sandbox 下一批; 本批不声称沙盒"
+      - "shell-env 内置 DSH_PROFILE/PROFILE_DIR/INSTALL_DIR/NODE_EXECUTABLE 依赖 app-boot profileContext, 本批只 DSH_HOME/DSH_SHELL/DSH_SESSION_ID"
+      - "harness-cli 旧 shell 工具保持兼容装配 (见批头决策), boot 切换后续批"
+
+review_record:
+  agy: "2026-12-28 首批授权; 新增 harness-exec 4962 行 (含测试), 自测 230 全绿 0 警告"
+  claude_review: "独立重跑 cargo test --workspace 230 passed (211+19); env_clear+scrub/进程组终止/spill 0o600/出处标注核过, 通过"
+  gemini_rereview: "最高档 gemini-3.1-pro-preview 429, 降 gemini-3-flash-preview (标注档位; exec 非 P0 安全清单, 阻塞项仍逐条处理)"
+  gemini_blockers_disposition:
+    - "pgid 校验: 代码已拒 pgid<=1 (local.rs kill_process_group/process_group_alive), 已满足"
+    - "scrub 大小写: is_sensitive_env_name 先 to_ascii_uppercase 再匹配 + env_clear, 已满足"
+    - "spill 句柄: Option<File> + take() 关闭, spill 文件按上游语义保留供恢复不随 Drop 删除, 已满足"
+    - "错误码: 复核引用 SUBPROCESS_COMMAND_NOT_FOUND/PERMISSION_DENIED 上游七码中不存在 (error.ts), 现编驳回; 相对路径上游为普通 Error, 映射 InvalidArgv 维持 known_differences"
+  gemini_suggestions: "lossy 字节层切分/FD7 标注/工具超时上限断言/outcome 互斥枚举 登记后续批, 不阻塞"

@@ -1,0 +1,11 @@
+[package]
+name = "harness-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Subprocess seam, local POSIX process-group provider, bounded tail/spill collection, bash-local shell executor, shell-env registry, and bash coding tools for HarnessX."
+
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-caps = { path = "../harness-caps" }
+harness-core = { path = "../harness-core" }
