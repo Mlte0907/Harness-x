@@ -123,7 +123,7 @@ impl FsToolContext {
         self
     }
 
-    fn current_owner(&self) -> Option<FsObservationOwner> {
+    pub(crate) fn current_owner(&self) -> Option<FsObservationOwner> {
         self.owner.as_ref().and_then(|f| f())
     }
 
@@ -136,7 +136,7 @@ impl FsToolContext {
         }
     }
 
-    fn emit_observed(&self, target: &FsTarget, observation: FsObservation) {
+    pub(crate) fn emit_observed(&self, target: &FsTarget, observation: FsObservation) {
         if let Some(ref policy) = self.policy {
             let owner = self.current_owner();
             policy.observe(owner.as_ref(), target, observation);
@@ -471,13 +471,14 @@ pub fn execute_edit(ctx: &FsToolContext, input: &EditInput) -> Result<EditToolOu
     })
 }
 
-/// Construct the full core filesystem toolset (`read`, `write`, `edit`), all declaring
-/// `[Cap::Fs]`.
+/// Construct the full core filesystem toolset (`read`, `write`, `edit`, `apply_patch`),
+/// all declaring `[Cap::Fs]` (`upstream/dsh/packages/fs/tool-fs/src/index.ts:81-114`).
 pub fn fs_tools(ctx: FsToolContext) -> Vec<ToolDefinition> {
     vec![
         read_tool(ctx.clone()),
         write_tool(ctx.clone()),
-        edit_tool(ctx),
+        edit_tool(ctx.clone()),
+        crate::patch::apply_patch_tool(ctx),
     ]
 }
 
@@ -560,7 +561,10 @@ fn fs_error_to_tool_failure(err: FsError) -> ToolFailure {
     ToolFailure::with_info(err.message, info)
 }
 
-fn required_str<'a>(map: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str, ToolFailure> {
+pub(crate) fn required_str<'a>(
+    map: &'a BTreeMap<String, String>,
+    key: &str,
+) -> Result<&'a str, ToolFailure> {
     map.get(key)
         .map(String::as_str)
         .ok_or_else(|| args_error(&format!("missing required argument `{key}`")))
@@ -587,7 +591,7 @@ fn optional_bool(map: &BTreeMap<String, String>, key: &str) -> Result<Option<boo
     }
 }
 
-fn parse_args(req: &ToolExecutionRequest) -> Result<BTreeMap<String, String>, ToolFailure> {
+pub(crate) fn parse_args(req: &ToolExecutionRequest) -> Result<BTreeMap<String, String>, ToolFailure> {
     match &req.arguments {
         ToolInput::Map(m) => Ok(m.clone()),
         ToolInput::Text(raw) => parse_json_args_object(raw),
@@ -773,7 +777,7 @@ fn parse_json_args_object(input: &str) -> Result<BTreeMap<String, String>, ToolF
     }
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {

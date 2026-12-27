@@ -41,6 +41,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
+use crate::fs_patch::{apply_hunks, ApplyHunksResult, PatchHunk};
 use crate::seam::{FileSystem, TextChunkStream};
 use crate::types::{
     check_aborted, fs_error_from_io, is_absent_io_error, is_already_exists_io_error,
@@ -600,6 +601,35 @@ impl FileSystem for LocalFileSystem {
         })
     }
 
+    fn patch_text(
+        &self,
+        target: &FsTarget,
+        hunks: &[PatchHunk],
+        expected: Option<&FsVersion>,
+        abort: Option<&AtomicBool>,
+    ) -> Result<FsEditOutcome, FsError> {
+        self.with_locks(&[target.target_key.as_str()], || {
+            let path = Path::new(target.target_key.as_str());
+            let display = &target.display_path;
+            check_aborted(abort, "patch")?;
+
+            // Guard precedes matching so stale reads report FS_STALE_VERSION rather than FS_PATCH_MISMATCH
+            // (`upstream/dsh/packages/util/file-operations/src/index.ts:800,966-972`).
+            let existing = require_regular_file(path, display, "patch", expected)?;
+            let (before, crlf) = read_for_edit(path, display, abort)?;
+            let after = apply_patch_hunks_checked(display, &before, hunks)?;
+            let restored = restore_line_endings(&after, crlf);
+            let mode = file_mode_bits(&existing);
+            publish_atomic(path, display, restored.as_bytes(), mode, false, abort)?;
+            let version = version_after(path)?;
+            Ok(FsEditOutcome {
+                version,
+                before,
+                after,
+            })
+        })
+    }
+
     fn delete_file(
         &self,
         target: &FsTarget,
@@ -664,7 +694,13 @@ impl FileSystem for LocalFileSystem {
                 )?;
 
                 let (content, crlf) = read_for_edit(src_path, &source.display_path, abort)?;
-                let stored = restore_line_endings(&content, crlf);
+                let after = match options.hunks.as_deref() {
+                    Some(hunks) => {
+                        apply_patch_hunks_checked(&source.display_path, &content, hunks)?
+                    }
+                    None => content.clone(),
+                };
+                let stored = restore_line_endings(&after, crlf);
                 let dst_before = if dst_existing.is_some()
                     && stored.len() < self.config.diff_basis_max_bytes
                 {
@@ -673,7 +709,7 @@ impl FileSystem for LocalFileSystem {
                     None
                 };
                 let source_before = if content.len() < self.config.diff_basis_max_bytes {
-                    Some(content.clone())
+                    Some(content)
                 } else {
                     None
                 };
@@ -705,7 +741,7 @@ impl FileSystem for LocalFileSystem {
                     operation,
                     version: dst_version,
                     before: dst_before,
-                    after: content,
+                    after,
                 };
 
                 let source_removal = match remove_regular_file(src_path, &source.display_path) {
@@ -1379,6 +1415,35 @@ fn apply_literal_edit(
     }
     let new_string = normalize_lf(&edit.new_string);
     Ok(content.replace(&old_string, &new_string))
+}
+
+/// Apply parsed patch hunks to LF-normalized content, mapping match failures to
+/// `FS_PATCH_MISMATCH` (`upstream/dsh/packages/util/file-operations/src/index.ts:910-920`).
+fn apply_patch_hunks_checked(
+    display: &str,
+    content: &str,
+    hunks: &[PatchHunk],
+) -> Result<String, FsError> {
+    match apply_hunks(content, hunks) {
+        ApplyHunksResult::Ok { after } => Ok(after),
+        ApplyHunksResult::Err { failure } => Err(FsError::new(
+            FsErrorCode::PatchMismatch,
+            format!(
+                "cannot patch \"{display}\": hunk at patch line {} ({}) does not match",
+                failure.hunk_line_number, failure.stage
+            ),
+            format!(
+                "matching {} lines at or after line index {}",
+                failure.stage, failure.search_start
+            ),
+            format!(
+                "hunk at patch line {} failed to match pattern {:?}",
+                failure.hunk_line_number, failure.pattern
+            ),
+            "harness-fs::local::apply_patch_hunks_checked (dsh util/file-operations/src/index.ts:914)",
+            "re-read the file and update the hunk context/old lines to match current content",
+        )),
+    }
 }
 
 /// Linear-style private sibling staging directory for atomic file publication

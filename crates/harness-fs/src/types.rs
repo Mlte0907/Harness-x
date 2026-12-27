@@ -29,6 +29,8 @@ use std::sync::Arc;
 
 use harness_types::{ErrorCode, HarnessError};
 
+use crate::fs_patch::PatchHunk;
+
 /// Opaque key for stale guards and target lookup
 /// (`upstream/dsh/packages/fs/fs/src/types.ts:16`).
 ///
@@ -346,9 +348,11 @@ pub struct FsByteRange {
 }
 
 /// Options for [`crate::FileSystem::move_file`]
-/// (`upstream/dsh/packages/fs/fs/src/index.ts:403-413`; `hunks` deferred to `fs-patch` batch).
+/// (`upstream/dsh/packages/fs/fs/src/index.ts:403-413`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FsMoveOptions {
+    /// Optional ordered hunks applied to source text before publishing at destination.
+    pub hunks: Option<Vec<PatchHunk>>,
     /// Optional version guard on the source file.
     pub expected_source: Option<FsVersion>,
     /// Optional write intent guard on the destination file.

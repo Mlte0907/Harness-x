@@ -667,6 +667,7 @@ fn delete_and_move_file_guards_and_same_target() {
             &src,
             &dst,
             &FsMoveOptions {
+                hunks: None,
                 expected_source: Some(w_src.version.clone()),
                 expected_destination: Some(FsWriteIntent::CreateIfAbsent),
             },
@@ -714,6 +715,7 @@ fn delete_and_move_file_guards_and_same_target() {
             &s2,
             &d2,
             &FsMoveOptions {
+                hunks: None,
                 expected_source: Some(ws2.version.clone()),
                 expected_destination: Some(FsWriteIntent::CreateIfAbsent),
             },
@@ -727,6 +729,7 @@ fn delete_and_move_file_guards_and_same_target() {
             &s2,
             &d2,
             &FsMoveOptions {
+                hunks: None,
                 expected_source: Some(ws2.version),
                 expected_destination: Some(FsWriteIntent::ReplaceIfVersion {
                     version: wd2.version,
@@ -762,17 +765,13 @@ fn write_through_symlink_updates_target_and_keeps_symlink_intact() {
 }
 
 #[test]
-fn deferred_watch_and_patch_return_explicit_unsupported_and_respect_abort() {
+fn deferred_watch_returns_explicit_unsupported_and_respects_abort() {
     let tmp = TempDir::new("deferred");
     let fs_local = local_fs(tmp.path());
     let target = fs_local.resolve("a.txt", &FsResolveOptions::default()).unwrap();
 
     assert_eq!(
         fs_local.watch(&target, None).unwrap_err().code,
-        FsErrorCode::IoError
-    );
-    assert_eq!(
-        fs_local.patch_text(&target, None, None).unwrap_err().code,
         FsErrorCode::IoError
     );
 
@@ -783,7 +782,7 @@ fn deferred_watch_and_patch_return_explicit_unsupported_and_respect_abort() {
     );
     assert_eq!(
         fs_local
-            .patch_text(&target, None, Some(&abort))
+            .patch_text(&target, &[], None, Some(&abort))
             .unwrap_err()
             .code,
         FsErrorCode::Aborted
@@ -1134,7 +1133,7 @@ fn tool_definitions_enforce_cap_fs_validate_args_and_dispatch_end_to_end() {
         .with_owner(owner);
 
     let tools = fs_tools(ctx.clone());
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 4);
     for t in &tools {
         assert_eq!(t.declared_caps(), &[Cap::Fs]);
     }

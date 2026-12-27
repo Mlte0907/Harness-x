@@ -12,12 +12,12 @@
 //! - **Own design (`own-design`)**:
 //!   - Synchronous pure-`std` trait (`Send + Sync`) replacing Node `Promise`/`AsyncIterable`/
 //!     `AbortSignal`. `stream_text` yields a boxed synchronous `Iterator<Item = Result<String, FsError>>`.
-//!   - `watch` and `patch_text` default to explicit unsupported `FsError` (`FS_IO_ERROR`)
-//!     until their dedicated batches (`watch` / `fs-patch`), matching DSH's default `watch`
-//!     rejection (`index.ts:126-131`).
+//!   - `watch` defaults to explicit unsupported `FsError` (`FS_IO_ERROR`) until its
+//!     dedicated batch, matching DSH's default `watch` rejection (`index.ts:126-131`).
 
 use std::sync::atomic::AtomicBool;
 
+use crate::fs_patch::PatchHunk;
 use crate::types::{
     check_aborted, FsByteRange, FsDeleteOutcome, FsDirEntry, FsEditOutcome, FsEditRequest,
     FsError, FsErrorCode, FsInfo, FsMoveOptions, FsMoveOutcome, FsPathInfo, FsResolveOptions,
@@ -154,6 +154,19 @@ pub trait FileSystem: Send + Sync {
         abort: Option<&AtomicBool>,
     ) -> Result<FsMoveOutcome, FsError>;
 
+    /// Atomically apply parsed hunks to LF-normalized text and restore the stored
+    /// line-ending style (`upstream/dsh/packages/fs/fs/src/index.ts:365-372`).
+    ///
+    /// A missing or stale target reports `FS_STALE_VERSION`; an unmatched hunk reports
+    /// `FS_PATCH_MISMATCH`.
+    fn patch_text(
+        &self,
+        target: &FsTarget,
+        hunks: &[PatchHunk],
+        expected: Option<&FsVersion>,
+        abort: Option<&AtomicBool>,
+    ) -> Result<FsEditOutcome, FsError>;
+
     /// Deferred watch seam (`index.ts:126-131`): checks abort, then reports unsupported.
     fn watch(&self, _target: &FsTarget, abort: Option<&AtomicBool>) -> Result<(), FsError> {
         check_aborted(abort, "watch")?;
@@ -164,25 +177,6 @@ pub trait FileSystem: Send + Sync {
             "watch deferred to a later M2 batch",
             "harness-fs::seam::FileSystem::watch (dsh fs/src/index.ts:126-131)",
             "poll stat/list_dir or wait for the watch batch",
-        ))
-    }
-
-    /// Deferred patch seam (`index.ts:365-372`): checks abort, then reports unsupported until
-    /// `fs-patch` batch lands.
-    fn patch_text(
-        &self,
-        _target: &FsTarget,
-        _expected: Option<&FsVersion>,
-        abort: Option<&AtomicBool>,
-    ) -> Result<FsEditOutcome, FsError> {
-        check_aborted(abort, "patch")?;
-        Err(FsError::new(
-            FsErrorCode::IoError,
-            "Patch application is not supported in this batch (deferred to fs-patch).",
-            "fs-patch provider support",
-            "patch_text deferred to fs-patch batch",
-            "harness-fs::seam::FileSystem::patch_text (dsh fs/src/index.ts:365-372)",
-            "use edit_text or write_text until the fs-patch batch lands",
         ))
     }
 }

@@ -1,0 +1,77 @@
+# M2 第三批 fs-patch + apply_patch 工具 (主人 2026-12-28 00:44 说继续, 今日 agy 批次授权延续)
+# 顺序按 plan v3 §6 M2「能干活」: fs 文件层 (batch2) 后 fs-patch/apply-patch。
+# 本批: fs-patch 纯解析/应用 + seam patch_text 真实现 (local provider) +
+#   tool-fs apply_patch 执行器 (plan/preflight/execute/output) 落 harness-fs。
+# 延后登记: tool-fs-search (glob/grep), fs-sandbox (P0 安全, Gemini 最高档门禁),
+#   sandbox escalation 字段, exec-host 路由, read-image, watch, tool-str-replace-editor。
+# 装配决策: 同 batch1/2, harness-cli 旧工具保持兼容装配不迁; apply_patch 工具
+#   在 harness-fs 内以 declared_caps=[Cap::Fs] 供后续 boot 切换。
+batch: M2-batch3
+upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+remaining_after_batch:
+  - tool-fs-search glob/grep (ripgrep) 后续批
+  - fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁)
+  - tool-str-replace-editor / fs-exec-host / read-image / watch 后续批
+  - terminal/PTY, pwsh/Windows, mcp/compaction/context/skill/web 按 M2 顺序
+  - 版本号不发 0.1.1 (攒批/阶段门再 patch+1)
+
+hard_constraints:
+  - 密钥不入代码/日志/错误; 错误结构化 code+expected+found+location+fix_hint (AGENTS §6)
+  - core 零直接 IO 不变式不破: harness-core 不改; IO 只在 harness-fs provider 层
+  - 纯 std 零新第三方依赖 (同步 API own-design 适配, 登记 known_differences)
+  - patch 语义照上游: 全量预检 (语法/hunk 匹配/文件存在) 拒绝时零改动;
+    开始应用后按序执行、首失败即停、不回滚 (apply-patch.ts guidance 原文)
+  - 路径安全沿用 batch2 resolve/confined_root; patch 内路径相对 session cwd 解析
+  - 测试只用本地临时目录, 不联网不烧额度
+  - lib.rs 标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回
+  - 动手前必读: upstream/dsh/packages/fs/fs-patch/src/{types,parse,apply,index}.ts,
+    tool-fs/src/{apply-patch,apply-patch-output,apply-patch-presentation}.ts,
+    tool-fs/src/patch/{types,plan,preflight,execute,index}.ts,
+    fs/src/index.ts patchText/moveFile 段, fs-local 对应实现; upstream/blood-guide/
+
+cards:
+  - card_id: M2-005
+    title: fs-patch 纯解析/应用 + seam patch_text 真实现 (harness-fs)
+    upstream_group: packages/fs/fs-patch
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-fs
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "types 对照 fs-patch/src/types.ts: PatchHunk (lineNumber/context/oldLines/newLines/isEndOfFile), PatchOperation add/delete/update(moveTo/hunks), HunkApplyFailure (hunkLineNumber/stage context|oldLines/searchStart/pattern), ApplyHunksResult ok-after/err-failure 无部分文本"
+      - "parse_patch 对照 fs-patch/src/parse.ts: *** Begin Patch/*** End Patch 包裹, Add File (+ 行, content 每行含 LF), Delete File, Update File + 可选 Move to, @@ / @@ context hunk 头, 空格上下文/+/-/*** End of File; PatchParseError 带行号结构化; 畸形输入 (缺 Begin/End, 未知指令, hunk 外裸行, Add 非 + 行) 照上游逐类报错不 panic"
+      - "apply_hunks 对照 fs-patch/src/apply.ts: context 锚搜索 + oldLines 顺序游标匹配, End of File 尾部候选, 尾随空行 sentinel 重试, 失败返回首个 HunkApplyFailure (stage/searchStart/pattern 照上游), 成功返回完整 after"
+      - "seam patch_text 补 hunks 参数 (现签名缺, 对照 fs/src/index.ts:366-372 patchText(target,hunks,expected,signal,sandboxPolicy); sandboxPolicy 未到批次省略登记); LocalFileSystem 实现: LF 归一化应用后恢复原行尾风格, 缺失/版本过期 FS_STALE_VERSION, hunk 不匹配 FS_PATCH_MISMATCH, 原子发布照 batch2 write 路径, outcome 同 FsEditOutcome"
+      - "move_file hunks 选项若 batch2 已留位则接通 (对照 fs/src/index.ts moveFile options.hunks); 未留位则本批补齐并登记"
+      - "单测: parse 四类操作+move+EOF/畸形五类报错/apply context 锚/顺序游标/EOF 锚/尾空行重试/失败 stage 两类/patch_text 成功+CRLF 恢复+stale+mismatch/零改动保证"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps]
+    known_differences:
+      - "同步 std API 替代 Promise/AbortSignal (own-design, 同 batch1/2); patch_text 与 move_file 接受 Option<&AtomicBool> 取消标记"
+      - "seam patch_text 补齐 hunks: &[PatchHunk] 参数并升为 FileSystem trait 必选方法; sandboxPolicy 参数未到 P0 sandbox 批省略; maxTextUnits (exec-host 线长限制) 未到 exec-host 批省略"
+      - "FsMoveOptions 在 batch2 未留 hunks 位, 本批补齐 pub hunks: Option<Vec<PatchHunk>> (Default 为 None) 并在 LocalFileSystem::move_file 接通"
+      - "纯 std Rust 零新依赖实现 parse_patch / apply_hunks; char::is_whitespace 对应 Unicode White_Space 且不视 BOM (U+FEFF) 为空白, 与上游 parse.ts/apply.ts 语义一致; 重叠 EOF hunk splice 做边界钳制防 panic 且保上游覆盖序"
+      - "PatchParseError 与 FsError 按 AGENTS §6 携带结构化五字段 (code/expected/found/location/fix_hint), 同时保留上游精确 message/line_number/reason 字段"
+    title: tool-fs apply_patch 执行器 (plan/preflight/execute/output)
+    upstream_group: packages/fs/tool-fs
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-fs
+    priority: P1
+    invariants: [1, 2, 3, 4]
+    acceptance:
+      - "plan 对照 tool-fs/src/patch/{types,plan}.ts: PatchOperation -> 执行计划 (目标解析/观察守卫意图/操作分类), 路径相对 session cwd (session-cwd.ts), 同目标冲突等校验照上游"
+      - "preflight 对照 tool-fs/src/patch/preflight.ts: 全量预检语法+hunk 匹配+文件存在/观察状态, 任一失败整 patch 拒绝零改动, 错误结构化带 hunk 行号"
+      - "execute 对照 tool-fs/src/patch/{execute,index}.ts: 按序 add/update/delete/move, 首失败即停不回滚, observation policy 守卫 (未观察拒绝照 batch2 语义), 成功后更新观察记录"
+      - "output 对照 tool-fs/src/{apply-patch-output,apply-patch-presentation}.ts: 工具结果渲染核心 (每文件操作摘要/diff 基线照 mutation-result), name=apply_patch, input 必填, declared_caps=[Cap::Fs], guidance 文本照 apply-patch.ts"
+      - "sandbox escalation 字段/exec-host 路由未移植登记 known_differences (sandbox 批 P0 最高档门禁)"
+      - "单测: 多文件 patch 全成功/预检失败零改动/中途失败停且不回滚/add 已存在拒绝/delete 未观察拒绝/move 成功/渲染摘要/参数校验"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps]
+    known_differences:
+      - "sandbox escalation 字段 (ESCALATION_SCHEMA_FIELDS / sandbox_permissions / FsSandboxController) 与 exec-host 路由 (CallFileSelection) 未移植, 延后至 P0 fs-sandbox (Gemini 最高档门禁) 与 fs-exec-host 批; 路径遏制沿用 batch2 LocalFileSystemConfig::confined_root"
+      - "同步 std API 替代 Promise/AbortSignal 与 Cordis waterfall/emit 事件总线: plan/preflight/execute 通过 FsToolContext 直接注入 FileSystem + 可选 ObservedStateGate + session_cwd 闭包与 Option<Arc<AtomicBool>> 取消标记"
+      - "ToolDefinition 返回 JSON 字符串 (含 phase/cancelled/stopped/affectedPaths/operations/diffs) 与 render_patch 文本; present_patch_call / present_patch_result 与 APPLY_PATCH_GUIDANCE / APPLY_PATCH_DESCRIPTION 均作为纯函数/常量导出供后续 Host/Web 与 systemPrompt 装配层接入"
+      - "fs_tools(ctx) 增含 apply_patch_tool (共 4 工具: read/write/edit/apply_patch, 均声明 declared_caps=[Cap::Fs]); harness-cli 旧工具保持兼容装配不迁, boot 切换后续批"
+
+review_record:
+  agy: "2026-12-28 M2-batch3 授权; 新增 8 文件 4090 行 (src/fs_patch.rs 717 + src/patch/{mod,types,plan,preflight,execute,output}.rs 1862 + tests/patch_tests.rs 1511), 修改 6 文件 (src/{lib,types,seam,local,tools}.rs + tests/fs_tests.rs, +157/-55 行), 纯 std 零新第三方依赖, harness-core/harness-cli 未改, 版本号未动; cargo test --workspace 268 passed (254 原有 + 14 新增 patch_tests, harness-fs 共 38 项全绿) 0 failed; RUSTFLAGS='-D warnings' cargo check --workspace --all-targets 0 警告"
+  claude_review: "独立重跑 cargo test --workspace 268 passed (254+14) 0 failed; -D warnings 零警告; 新代码无 unsafe/网络; 出处标注/declared_caps=[Cap::Fs]/版本号 0.1.0 未动/core-cli 未改核过, 通过"
+  gemini_rereview: "最高档 gemini-3.1-pro-preview 与 gemini-pro-latest 均 429, 降 gemini-3-flash-preview Approve 无阻塞 (标注档位; fs 非 P0 安全清单, sandbox 批须最高档); 建议: Unicode 匹配性能 profile、execute 失败 output 记首失败 hunk 索引、CRLF 恢复覆盖 close 阶段"
