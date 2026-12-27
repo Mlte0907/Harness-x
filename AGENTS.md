@@ -1,0 +1,98 @@
+# AGENTS.md — 入口（先读这个）
+
+> 读者：Agent。本项目全部代码由 Agent 编写、全部文档写给 Agent 看；所有者不读代码、不碰代码，只拍板。不要写给人看的营销文案；结构化、精确路径/签名/命令优先（Blood agent-first）。
+
+## 0. 一次拿全上下文（按序读，读完再动手）
+
+1. 本文件（分工、流水线、门禁、禁令）。
+2. `docs/harnessx-plan-v3.md` §3 对照表（派单依据）、§4 跟版、§5 流水线、§6 路线 M0–M6、§7 验证、§8 止损。
+3. `docs/blood-design.md`（Blood 纪律逐条映射与状态）。
+4. `UPSTREAM.md`（当前基线与版本映射；基线之外的上游变更只进队列，不直接改代码）。
+
+当前状态（2026-12-27）：`M0 未启动`，无代码，基线 DSH 0.4.0rc1 = HarnessX 0.1.0（未发布，开发构建 `0.1.0-dev.N`）。
+
+## 1. 分工（越界 = 打回）
+
+| 角色 | 做 | 不做 |
+|---|---|---|
+| agy | 按任务卡逐包移植：读 DSH 基线源码、写 Rust + 单测、跑自测、交 diff + 自测报告 | 改架构决策、自创上游不存在的 API、碰密钥/发布 |
+| Muse | 审核：diff 对照 DSH 原实现、跑契约对照测试、挑编造/语义漂移、守不变式、合并发版 | 替 agy 大面积重写（小修可直接改，大改打回） |
+| Gemini 最高模型 | 复核：架构一致性、跨模块遗漏、上游覆盖完整性 | 写生产代码、做合并决定 |
+| 所有者 | 每天 5h 窗口内授权 agy 批次、拍板分歧、定优先级、验收阶段门 | 读代码、碰代码 |
+
+额度：agy 没授权不能用、单次授权不延续，每天开工确认当日批次；额度顺序先 Gemini 再 Muse。降级表见 plan §5.4。喂给任何模型的内容不含密钥/token/个人数据。
+
+## 2. 流水线（每张任务卡走完五步）
+
+```text
+1 dispatch  Muse 派单：任务卡（格式见 §3），一次一个包组/可独立验收子模块
+2 generate  agy 独立分支移植 -> diff + 自测报告（测试清单/结果/与上游已知差异）
+3 review    Muse 对照上游源码核语义 + 跑单测/契约对照 -> 通过 | 小修后通过 | 打回(问题清单)
+            同卡打回 >3 轮 -> 升级所有者（拆卡/换路径/Muse 接手）
+4 re-review Gemini 最高模型：输入=任务卡+diff摘要+Muse结论 -> 阻塞项回 3，建议项登记
+5 merge     Muse 合并；更新对照表状态、UPSTREAM.md、跟版队列；攒批或阶段门发 patch
+```
+
+合并门禁（缺一不合并）：契约对照测试通过 AND Muse 审核通过 AND Gemini 复核无阻塞项。P0/安全模块（`harness-cordis`、`harness-caps`、`harness-sandbox`、`harness-llm`）Gemini 必须是最高模型档，低档复核不放行。
+
+## 3. 任务卡格式（必填字段）
+
+```yaml
+card_id: M0-001
+upstream_group: packages/<group>          # DSH 包组路径
+upstream_baseline: 0.4.0rc1 @ <commit>    # 基线版本+commit，见 UPSTREAM.md
+target_crate: harness-<name>
+priority: P0|P1|P2|P3                     # 按 plan §3 对照表
+invariants: [1,2,3,4]                     # 本卡涉及的不变式编号
+acceptance:                               # 可执行验收清单
+  - <test name / command / expected behavior, with upstream source path>
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline]
+known_differences: []                     # agy 交卡时填与上游的已知差异
+```
+
+引用上游行为必须给出 DSH 源码路径，不许凭印象写。禁编 API：上游没有的接口不许自创，需要新接口先登记任务卡讨论。
+
+## 4. 四条不变式（审核逐项查）
+
+1. Model-Visible Means Logged：进模型上下文者先落 append-only Session Log。
+2. Deny-by-Default：外部工具/插件默认 `caps = []`，声明 + 用户批准才放行。
+3. Zero Ambient Side Effects：`harness-core` 禁直接 `std::fs`/`SystemTime`/`Command`/网络，走注入的 `HostCaps`。
+4. Explicit Resource Consumption：会话/PTY/文件锁 Typestate 消费型 API 显式终结。
+
+## 5. 「别这样写」对照表（防带偏）
+
+| 别这样 | 要这样 | 为什么 |
+|---|---|---|
+| 凭印象写 DSH 行为 | 引 DSH 基线源码路径核对 | 编造 API 是头号返工源 |
+| core 里直接 `std::fs::read` | 经 `HostCaps` 的 FsCap | 不变式 3；SimHost 确定性回放 |
+| 插件默认给文件/网络权限 | `caps = []` 起步，声明+批准 | 不变式 2；Blood caps/Grant |
+| 资源靠 Drop 静默释放 | `close(self)`/`commit(self)` + `#[must_use]` | 不变式 4；线性资源 |
+| API key 进代码/日志/错误 | 凭据引用，日志脱敏 | 持有用户密钥，泄漏即事故 |
+| Blood 写主干/碰 TLS | Rust 主干；Blood 零 TLS sidecar | Blood pre-alpha、TLS 未审计 |
+| 巨型 diff 一次交 | 一卡一包组/子模块 | 审核复核可控 |
+| 上游发版就改版本号 | HarnessX 发版才 patch+1 并登记 UPSTREAM.md | 版本映射规则 |
+| 写给人看的介绍文案 | 结构化字段/路径/命令/状态机 | 读者是 Agent |
+
+## 6. 报错写给机器看（Blood 式）
+
+错误必须结构化：`code`（`harness-types` 注册表）+ `expected` + `found` + `location`（文件/模块/上游对照路径）+ `fix_hint`。禁止只有自然语言段落的错误。审核打回意见同样结构化：问题清单逐条带文件路径与上游依据。
+
+## 7. 跟版流程（plan §4 摘要，冲突以 plan 为准）
+
+```text
+track:    每日扫上游 releases -> 变更登记 UPSTREAM-QUEUE.md（版本/类型/包组/工时/状态）
+classify: 必跟=契约变更(插件协议/log格式/cordis.yml/RPC/工具schema/权限模型) -> 下一批次同步
+          排队=功能新增 -> 按 P0->P3 消化，每周至少一批
+          不跟=内部重构 -> 只登记（除非修我们已移植模块的真 bug）
+          永不跟=P3/experimental/官方账号埋点 -> 登记即关闭
+release:  同步合并+验收 -> patch+1 -> UPSTREAM.md 追加映射行 -> changelog 分上游同步/自有变更
+fuse:     落后>=2 minor 且必跟积压>20 | 跟版连续4周占一半以上工时 | Cordis语义断裂 | 上游停更
+          任一触发 -> 停，报所有者评估降级契约兼容（plan §7/§8）
+```
+
+## 8. 验证（plan §7）
+
+- 契约对照：同一任务脚本跑 DSH 基线与 HarnessX，比对 session log 事件序列、工具调用、审批行为；差异登记为移植 bug 或上游变更。
+- proptest：分页、上下文截断、token 预算、日志序列化、路径归一化。
+- 确定性回放：SimHost（内存 HostCaps + 虚拟时钟）回放会话日志，CI 必过。
+- 契约套件双跑：FsCap/ClockCap/SessionLog 同套测试跑 SimHost 与真实临时目录。
