@@ -1,7 +1,7 @@
 # M1 / HarnessX 0.1.0 阶段门验收清单（如实复核 — M1.5 batch4 收口后）
 
 > 核对日期：2026-12-27（M1.5 batch1/batch2/batch3/batch4 收口复核）
-> 当前构建：`0.1.0-dev.1`（**未打 tag、未改版本号**；正式 `0.1.0` 发版仍待 Muse 审核、Gemini 最高模型复核与所有者拍板）
+> 当前构建：`0.1.0`（2026-12-27 所有者批准发版；M1.5 五批复审放行）
 > 对齐基线：DSH `0.4.0rc1`（tag `dsh-v0.4.0-rc.1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`）
 > 工作区现状：11 crates，**211 测试全绿**（`cargo test --workspace`），跨进程 DSH `0.4.0rc1` Cordis 契约 diff **45/45 行一致**（`./tools/contract-diff/run-diff.sh` exit 0），本地回环冒烟（磁盘 `cordis.yml` + `MessagesProvider` + `LiveHost` 编码工具 + 线级不变式 #1 校验）已实跑通过（`cargo test -p harness-cli --test loopback_smoke` exit 0）；2026-12-27 Gemini 免费层公网冒烟已实跑通过（`tools/smoke/run-gemini-smoke.sh` 回环翻译代理 -> 公网 Gemini 原生端点，`gemini-flash-lite-latest`，HTTP 200，1 turn，`final_text_bytes: 27`，代理单测 13/13）。
 > 核对依据：`docs/harnessx-plan-v3.md` §3 P0 对照表、§6 M1 验收标准、§7 验证闭环；`AGENTS.md` §4 四条不变式；`docs/tasks/M1.5-batch{1,2,3,4}.yaml`。
@@ -50,4 +50,4 @@
   1. Gemini 免费层公网冒烟已实跑通过（回环翻译代理拓扑，见 `docs/smoke-runbook.md` §2.3）；直连公网 Messages 端点（如 DeepSeek）实 key 联网冒烟尚未执行（待所有者提供 key 后经 `--smoke-live` 或 `./tools/smoke/run-live-smoke.sh` 一键实跑）；
   2. 跨进程 Node 自动 diff 目前覆盖 `vendor/cordis` 子集，未覆盖完整 `AgentLoop` + v4 66 事件全量会话回放与 `proptest`；
   3. YAML `!!js` 标签表达式显式拒绝（无内嵌 JS 求值器），运行期动态插件实例化/HMR 与 OS 沙盒/持久 PTY 排在后续里程碑。
-- **发版状态**：**本批不打 tag、不改 `0.1.0-dev.1` 版本号**。待 Muse 审核 + Gemini 最高模型复核无阻塞项，且所有者拍板确认后（Gemini 免费层公网冒烟已完成，直连 Messages 实 key 冒烟为已知未覆盖面），再打 `v0.1.0` 正式 tag（锚定 DSH `0.4.0rc1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`）并进入 M2。
+- **发版状态**：**0.1.0 已于 2026-12-27 经所有者批准发版**（版本号 `0.1.0`，锚定 DSH `0.4.0rc1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`，详见 `CHANGELOG.md`；直连 Messages 实 key 冒烟为已知未覆盖面）。

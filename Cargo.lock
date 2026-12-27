@@ -81,14 +81,14 @@ dependencies = [
 
 [[package]]
 name = "harness-caps"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 dependencies = [
  "harness-types",
 ]
 
 [[package]]
 name = "harness-cli"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 dependencies = [
  "harness-caps",
  "harness-config",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "harness-config"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 dependencies = [
  "harness-caps",
  "harness-cordis",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "harness-cordis"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 dependencies = [
  "harness-caps",
  "harness-types",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "harness-core"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 dependencies = [
  "harness-caps",
  "harness-cordis",
@@ -132,14 +132,14 @@ dependencies = [
 
 [[package]]
 name = "harness-llm"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 dependencies = [
  "harness-types",
 ]
 
 [[package]]
 name = "harness-log"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 dependencies = [
  "harness-caps",
  "harness-types",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "harness-settings"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 dependencies = [
  "harness-caps",
  "harness-types",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "harness-storage"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 dependencies = [
  "harness-caps",
  "harness-types",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "harness-transport"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 dependencies = [
  "harness-llm",
  "harness-settings",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "harness-types"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 
 [[package]]
 name = "hashbrown"

@@ -592,7 +592,7 @@ mod tests {
         let ran_c = Arc::clone(&action_ran);
         let res = dispatch_cmdline_action(
             &ctx,
-            CmdlineOutcome::<()>::Terminal(TerminalOutcome::Version("0.1.0-dev.1".into())),
+            CmdlineOutcome::<()>::Terminal(TerminalOutcome::Version("0.1.0".into())),
             move |_| {
                 ran_c.store(true, Ordering::SeqCst);
                 Ok(())

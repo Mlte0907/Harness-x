@@ -16,7 +16,8 @@
 
 | HarnessX | DSH 基线 | DSH commit | 日期 | 类型 | 同步范围 / 说明 |
 |---|---|---|---|---|---|
-| 0.1.0 | 0.4.0rc1 | a27af8b2726eccfcbdbffc1c79b5100248bb81bc (tag dsh-v0.4.0-rc.1) | 2026-12-27 钉入 | 锚点 | P0 脊柱对齐验收；尚未发布，开发构建为 0.1.0-dev.N |
+| 0.1.0 | 0.4.0rc1 | a27af8b2726eccfcbdbffc1c79b5100248bb81bc (tag dsh-v0.4.0-rc.1) | 2026-12-27 钉入 | 锚点 | P0 脊柱对齐验收；开发构建为 0.1.0-dev.N |
+| 0.1.0 | 0.4.0rc1 | a27af8b2726eccfcbdbffc1c79b5100248bb81bc (tag dsh-v0.4.0-rc.1) | 2026-12-27 发布 | 锚点发版 | M0+M1+M1.5 五批合并，211 测试全绿，跨进程 Cordis diff 45/45，Gemini 免费层公网冒烟通过；详见 CHANGELOG.md |
 
 ## 跟版队列
 
