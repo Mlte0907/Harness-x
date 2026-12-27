@@ -1,0 +1,21 @@
+[package]
+name = "harness-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "harness_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "harnessx"
+path = "src/main.rs"
+
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-caps = { path = "../harness-caps" }
+harness-log = { path = "../harness-log" }
+harness-cordis = { path = "../harness-cordis" }
+harness-llm = { path = "../harness-llm" }
+harness-core = { path = "../harness-core" }

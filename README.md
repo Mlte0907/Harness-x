@@ -8,7 +8,7 @@
 - 上游：https://github.com/deepseek-ai/deepseek-harness （TypeScript + Cordis，MIT，developer preview，破坏性变更会有）
 - 规则：功能与上游对齐；上游更新什么，本项目同步什么（分级见 plan §4.3）。
 - 主干：Rust。Blood 只提供设计纪律（见 docs/blood-design.md）与可选零 TLS sidecar（M6）；禁止用 Blood 写主干、禁止 Blood 碰 TLS/API key。
-- 当前状态（2026-12-27）：`M1 进行中`，M0 阶段门闭环，M1-001~008 已实现（workspace + `harness-types` / `harness-caps` / `harness-log` / `harness-cordis` / `harness-core` / `harness-llm`，含 loader、工具注册表、agent loop、preset/bundle 注册表、审批 seam + permission-presets 与 M1-008 复审建议修复，121 测试全绿，开发构建 `0.1.0-dev.1`，零外部依赖）；与 [AGENTS.md](AGENTS.md) 口径一致。
+- 当前状态（2026-12-27）：`M1 全部 11 卡已实现（待审/待 0.1.0 阶段门拍板）`，M0 阶段门闭环，M1-001~008 已合并 + M1-009~011 已实现待审（workspace 7 crates：`harness-types` / `harness-caps` / `harness-log` / `harness-cordis` / `harness-core` / `harness-llm` / `harness-cli` + `harnessx` 二进制，含端到端契约对照集成测试、`docs/m1-acceptance.md` 与 A1/A2 Advisory 修复，139 测试全绿，开发构建 `0.1.0-dev.1`，零外部依赖）；与 [AGENTS.md](AGENTS.md) 口径一致。
 
 ## 版本映射（精确规则见 UPSTREAM.md）
 

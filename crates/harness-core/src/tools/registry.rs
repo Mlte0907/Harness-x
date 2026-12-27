@@ -216,29 +216,33 @@ impl ToolsService {
         })
     }
 
-    /// Dispatch a single tool invocation by name through capability gating (with optional
-    /// [`ApprovalService`] one-shot approval seam), pre-execute decisions, monotonic guards, tool
-    /// execution, post-execute decisions, and audit logging.
+    /// Dispatch a single tool invocation by name through deterministic capability/policy/guard
+    /// rejections, optional [`ApprovalService`] one-shot approval seam, tool execution,
+    /// post-execute decisions, and audit logging.
     ///
     /// Ordering & invariants:
     /// 1. Lookup tool -> missing tool records `Intercepted(UNKNOWN_TOOL)` to sink and returns
     ///    `Err(HarnessError { code: ErrorCode::NotFound, .. })`.
-    /// 2. Capability gate check (Invariant #2) -> any `declared_caps` not granted by `gate`:
-    ///    - If an [`ApprovalService`] is attached (`M1-007`), requests approval once; `AllowedOnce`
-    ///      permits ONLY this call without writing any permanent `Grant`; `Rejected`, `Cancelled`,
-    ///      `Unavailable`, or answerer failure skips execution, records `Intercepted`, and returns
-    ///      `Ok(ToolExecutionResult::Failure)` with the matching `APPROVAL_*` code.
-    ///    - Otherwise records `Intercepted(CAPABILITY_DENIED)` and returns
-    ///      `Err(HarnessError { code: ErrorCode::CapabilityDenied, .. })`.
-    /// 3. Pre-execute policy (`PreToolDecision`) -> `Deny`/`Cancel` or `Ask` (via attached
-    ///    `ApprovalService`, or fail-closed `APPROVAL_UNAVAILABLE` if none) skips execution on
-    ///    denial, records `Intercepted` to sink, and returns `Ok(ToolExecutionResult::Failure)`.
-    /// 4. Monotonic `ToolGuard` chain -> first `Some(denial)` skips execution, records `Intercepted`
-    ///    to sink, and returns `Ok(ToolExecutionResult::Failure)` with the denial reason.
-    /// 5. Tool handler runs outside any internal lock -> `Success` or `Failure`.
-    /// 6. Post-execute policy (`PostToolDecision`) -> `Accept` (optional content replacement) or
+    /// 2. Missing `declared_caps` without an attached [`ApprovalService`] (Invariant #2) ->
+    ///    records `Intercepted(CAPABILITY_DENIED)` and returns
+    ///    `Err(HarnessError { code: ErrorCode::CapabilityDenied, .. })` immediately.
+    /// 3. Deterministic static rejections BEFORE any interactive approval prompt (`M1-011` A2):
+    ///    - Pre-execute policy (`PreToolDecision::Deny` / `Cancel`) skips approval & execution,
+    ///      records `Intercepted`, and returns `Ok(ToolExecutionResult::Failure)`.
+    ///      `PreToolDecision::Ask` decisions are deferred until deterministic checks pass.
+    ///    - Monotonic `ToolGuard` chain -> first `Some(denial)` skips approval & execution,
+    ///      records `Intercepted`, and returns `Ok(ToolExecutionResult::Failure)`.
+    /// 4. Interactive approval seam (`M1-007`, Invariant #2) -> when `missing_caps` is non-empty
+    ///    and an [`ApprovalService`] is attached, requests approval once; `AllowedOnce` permits
+    ///    ONLY this call without writing any permanent `Grant`; `Rejected`/`Cancelled`/
+    ///    `Unavailable`/answerer failure skips execution, records `Intercepted`, and returns
+    ///    `Ok(ToolExecutionResult::Failure)` with the matching `APPROVAL_*` code.
+    /// 5. Deferred `PreToolDecision::Ask` prompts -> consult attached [`ApprovalService`] (or
+    ///    fail closed with `APPROVAL_UNAVAILABLE` if none).
+    /// 6. Tool handler runs outside any internal lock -> `Success` or `Failure`.
+    /// 7. Post-execute policy (`PostToolDecision`) -> `Accept` (optional content replacement) or
     ///    `Block` (converts outcome to `Failure` with corrective feedback).
-    /// 7. Final outcome recorded to injected `ToolLogSink` (Invariant #1).
+    /// 8. Final outcome recorded to injected `ToolLogSink` (Invariant #1).
     pub fn dispatch(
         &self,
         request: &ToolExecutionRequest,
@@ -286,55 +290,47 @@ impl ToolsService {
             return Err(ToolDispatchError::ToolNotFound(err));
         };
 
-        // 2. Deny-by-default capability gate check (Invariant #2) + M1-007 approval seam.
+        // 2. Deny-by-default capability gate check (Invariant #2): compute missing capabilities.
+        // When no `ApprovalService` is attached, fail immediately with `CapabilityDenied`
+        // (deterministic, no approval prompt).
         let missing_caps: Vec<Cap> = tool
             .declared_caps()
             .iter()
             .copied()
             .filter(|&cap| gate.check(cap).is_err())
             .collect();
-        if !missing_caps.is_empty() {
-            if let Some(ref approval) = self.approval {
-                let cap_names: Vec<&str> = missing_caps.iter().map(|c| c.as_str()).collect();
-                let reason = format!(
-                    "tool `{}` requires ungranted capabilities {:?} for subject `{}`",
+        if !missing_caps.is_empty() && self.approval.is_none() {
+            let cap = missing_caps[0];
+            let err = HarnessError::new(
+                ErrorCode::CapabilityDenied,
+                format!(
+                    "approved Grant covering declared Cap::{cap} to dispatch tool `{}`",
+                    tool.name()
+                ),
+                format!(
+                    "tool `{}` requires Cap::{cap} which is denied for subject `{}` (granted caps: {:?})",
                     tool.name(),
-                    cap_names,
-                    gate.subject()
-                );
-                if let Some(failure) = self.request_approval_or_fail(approval, request, reason)? {
-                    return Ok(ToolExecutionResult::Failure(failure));
-                }
-                // `AllowedOnce` grants ONLY this invocation; `gate` is borrowed immutably so no
-                // permanent `Grant` is ever written.
-            } else {
-                let cap = missing_caps[0];
-                let err = HarnessError::new(
-                    ErrorCode::CapabilityDenied,
-                    format!(
-                        "approved Grant covering declared Cap::{cap} to dispatch tool `{}`",
-                        tool.name()
-                    ),
-                    format!(
-                        "tool `{}` requires Cap::{cap} which is denied for subject `{}` (granted caps: {:?})",
-                        tool.name(),
-                        gate.subject(),
-                        gate.granted_caps()
-                    ),
-                    "harness-core::tools::ToolsService::dispatch (Invariant #2 / harness-caps)",
-                    format!(
-                        "approve an explicit Grant containing Cap::{cap} for `{}` before dispatching `{}`",
-                        gate.subject(),
-                        tool.name()
-                    ),
-                );
-                self.record_intercepted(request, ErrorCode::CapabilityDenied.as_str(), err.to_string())
-                    .map_err(ToolDispatchError::AuditSinkFailed)?;
-                return Err(ToolDispatchError::CapabilityDenied(err));
-            }
+                    gate.subject(),
+                    gate.granted_caps()
+                ),
+                "harness-core::tools::ToolsService::dispatch (Invariant #2 / harness-caps)",
+                format!(
+                    "approve an explicit Grant containing Cap::{cap} for `{}` before dispatching `{}`",
+                    gate.subject(),
+                    tool.name()
+                ),
+            );
+            self.record_intercepted(request, ErrorCode::CapabilityDenied.as_str(), err.to_string())
+                .map_err(ToolDispatchError::AuditSinkFailed)?;
+            return Err(ToolDispatchError::CapabilityDenied(err));
         }
 
-        // 3. Pre-execute policy chain (`PreToolDecision`, contracts.ts:491).
+        // 3. Deterministic static rejections BEFORE any approval prompt (`M1-011` A2):
+        // Pre-execute `Deny` / `Cancel` and monotonic `ToolGuard` denials cannot grant permission
+        // and short-circuit before consulting `ApprovalService`, avoiding prompting the user for
+        // calls that are deterministically rejected. `PreToolDecision::Ask` decisions are deferred
+        // until all deterministic checks pass.
+        let mut deferred_asks: Vec<Option<String>> = Vec::new();
         for hook in &pre_hooks {
             match hook(request) {
                 PreToolDecision::Allow => {}
@@ -365,36 +361,13 @@ impl ToolsService {
                     return Ok(ToolExecutionResult::Failure(failure));
                 }
                 PreToolDecision::Ask { reason } => {
-                    if let Some(ref approval) = self.approval {
-                        let ask_reason = reason.unwrap_or_else(|| {
-                            format!("tool \"{}\" requires explicit approval", request.tool_name)
-                        });
-                        if let Some(failure) =
-                            self.request_approval_or_fail(approval, request, ask_reason)?
-                        {
-                            return Ok(ToolExecutionResult::Failure(failure));
-                        }
-                    } else {
-                        // Fail closed when no approval service is attached (pipeline.ts:552).
-                        let msg = reason.unwrap_or_else(|| {
-                            format!(
-                                "tool \"{}\" requires approval, but no approval channel is available",
-                                request.tool_name
-                            )
-                        });
-                        self.record_intercepted(request, APPROVAL_UNAVAILABLE, msg.clone())
-                            .map_err(ToolDispatchError::AuditSinkFailed)?;
-                        let failure = ToolExecutionFailure::from_failure(ToolFailure::with_info(
-                            msg,
-                            ToolErrorInfo::new(APPROVAL_ERROR_NAME, APPROVAL_UNAVAILABLE),
-                        ));
-                        return Ok(ToolExecutionResult::Failure(failure));
-                    }
+                    deferred_asks.push(reason);
                 }
             }
         }
 
-        // 4. Monotonic `ToolGuard` chain (contracts.ts:527, index.ts:588).
+        // Monotonic `ToolGuard` chain (contracts.ts:527, index.ts:588), evaluated before any
+        // interactive approval prompt (`M1-011` A2).
         for guard in &guards {
             if let Some(denial) = guard(request) {
                 let code = denial
@@ -412,7 +385,54 @@ impl ToolsService {
             }
         }
 
-        // 5. Execute tool body outside all locks.
+        // 4. Interactive approval seam for missing `declared_caps` (`M1-007`, Invariant #2).
+        if !missing_caps.is_empty() {
+            if let Some(ref approval) = self.approval {
+                let cap_names: Vec<&str> = missing_caps.iter().map(|c| c.as_str()).collect();
+                let reason = format!(
+                    "tool `{}` requires ungranted capabilities {:?} for subject `{}`",
+                    tool.name(),
+                    cap_names,
+                    gate.subject()
+                );
+                if let Some(failure) = self.request_approval_or_fail(approval, request, reason)? {
+                    return Ok(ToolExecutionResult::Failure(failure));
+                }
+                // `AllowedOnce` grants ONLY this invocation; `gate` is borrowed immutably so no
+                // permanent `Grant` is ever written.
+            }
+        }
+
+        // 5. Deferred `PreToolDecision::Ask` prompts (fail closed if no approval service).
+        for reason in deferred_asks {
+            if let Some(ref approval) = self.approval {
+                let ask_reason = reason.unwrap_or_else(|| {
+                    format!("tool \"{}\" requires explicit approval", request.tool_name)
+                });
+                if let Some(failure) =
+                    self.request_approval_or_fail(approval, request, ask_reason)?
+                {
+                    return Ok(ToolExecutionResult::Failure(failure));
+                }
+            } else {
+                // Fail closed when no approval service is attached (pipeline.ts:552).
+                let msg = reason.unwrap_or_else(|| {
+                    format!(
+                        "tool \"{}\" requires approval, but no approval channel is available",
+                        request.tool_name
+                    )
+                });
+                self.record_intercepted(request, APPROVAL_UNAVAILABLE, msg.clone())
+                    .map_err(ToolDispatchError::AuditSinkFailed)?;
+                let failure = ToolExecutionFailure::from_failure(ToolFailure::with_info(
+                    msg,
+                    ToolErrorInfo::new(APPROVAL_ERROR_NAME, APPROVAL_UNAVAILABLE),
+                ));
+                return Ok(ToolExecutionResult::Failure(failure));
+            }
+        }
+
+        // 6. Execute tool body outside all locks.
         let mut result = match tool.invoke(request) {
             Ok(success) => ToolExecutionResult::Success(success),
             Err(failure) => ToolExecutionResult::Failure(ToolExecutionFailure::from_failure(failure)),
@@ -1209,5 +1229,126 @@ mod tests {
         ));
         // Tool sink recorded 1 succeeded + 3 intercepted records.
         assert_eq!(tool_sink.len(), 4);
+    }
+
+    #[test]
+    fn m1_011_a2_static_deny_and_tool_guard_reject_before_approval_answerer_runs() {
+        use harness_caps::{
+            AnswererReply, ApprovalLogSink, FnApprovalAnswerer, MemoryApprovalSink,
+        };
+
+        let tool_sink = Arc::new(MemoryToolSink::new());
+        let approval_sink = Arc::new(MemoryApprovalSink::new());
+        let answerer_calls = Arc::new(AtomicUsize::new(0));
+        let answerer_calls_c = Arc::clone(&answerer_calls);
+
+        let approval = Arc::new(
+            ApprovalService::new(Arc::clone(&approval_sink) as Arc<dyn ApprovalLogSink>)
+                .with_answerer(Arc::new(FnApprovalAnswerer::new(move |_| {
+                    answerer_calls_c.fetch_add(1, Ordering::SeqCst);
+                    Ok(AnswererReply::Outcome(ApprovalOutcome::AllowedOnce))
+                }))),
+        );
+
+        let svc = ToolsService::new(Arc::clone(&tool_sink) as Arc<dyn ToolLogSink>)
+            .with_approval(approval);
+        let body_calls = Arc::new(AtomicUsize::new(0));
+        let body_calls_c = Arc::clone(&body_calls);
+
+        svc.register(
+            ToolDefinition::new("write_disk", "Needs Fs", move |r| {
+                body_calls_c.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolExecutionSuccess::text(format!(
+                    "wrote:{}",
+                    r.arguments.to_log_string()
+                )))
+            })
+            .with_declared_caps([Cap::Fs]),
+        )
+        .unwrap();
+
+        let _ask_hook = svc.add_pre_hook(|r| {
+            if r.arguments.as_text() == Some("ask-then-guard") {
+                PreToolDecision::ask("ask before guard")
+            } else {
+                PreToolDecision::Allow
+            }
+        });
+        let _deny_hook = svc.add_pre_hook(|r| {
+            if r.arguments.as_text() == Some("forbidden-pre") {
+                PreToolDecision::deny_with_info(
+                    "statically denied by pre-hook",
+                    ToolErrorInfo::new("PolicyError", "STATIC_PRE_DENY"),
+                )
+            } else {
+                PreToolDecision::Allow
+            }
+        });
+        let _guard = svc.guard(|r| {
+            if matches!(
+                r.arguments.as_text(),
+                Some("forbidden-guard") | Some("ask-then-guard")
+            ) {
+                Some(ToolGuardDenial::with_info(
+                    "statically denied by monotonic guard",
+                    ToolErrorInfo::new("GuardError", "STATIC_GUARD_DENY"),
+                ))
+            } else {
+                None
+            }
+        });
+
+        let deny_gate = CapabilityGate::deny_all("agent");
+
+        // 1. PreToolDecision::Deny on unauthorized tool rejects BEFORE calling approval answerer.
+        let r1 = svc
+            .dispatch(&req("c1", "write_disk", "forbidden-pre"), &deny_gate)
+            .unwrap();
+        assert!(r1.is_error());
+        assert_eq!(
+            r1.as_failure().unwrap().error.info.as_ref().unwrap().code,
+            "STATIC_PRE_DENY"
+        );
+        assert_eq!(answerer_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(approval_sink.len(), 0);
+        assert_eq!(body_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Monotonic ToolGuard on unauthorized tool rejects BEFORE calling approval answerer.
+        let r2 = svc
+            .dispatch(&req("c2", "write_disk", "forbidden-guard"), &deny_gate)
+            .unwrap();
+        assert!(r2.is_error());
+        assert_eq!(
+            r2.as_failure().unwrap().error.info.as_ref().unwrap().code,
+            "STATIC_GUARD_DENY"
+        );
+        assert_eq!(answerer_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(approval_sink.len(), 0);
+        assert_eq!(body_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Earlier PreToolDecision::Ask + ToolGuard denial on authorized tool STILL skips answerer!
+        let fs_gate = CapabilityGate::from_grants("agent", [Grant::direct([Cap::Fs])]);
+        let r3 = svc
+            .dispatch(&req("c3", "write_disk", "ask-then-guard"), &fs_gate)
+            .unwrap();
+        assert!(r3.is_error());
+        assert_eq!(
+            r3.as_failure().unwrap().error.info.as_ref().unwrap().code,
+            "STATIC_GUARD_DENY"
+        );
+        assert_eq!(answerer_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(approval_sink.len(), 0);
+        assert_eq!(body_calls.load(Ordering::SeqCst), 0);
+
+        // 4. Non-denied unauthorized call reaches approval seam, allows once, and leaves gate empty.
+        let r4 = svc
+            .dispatch(&req("c4", "write_disk", "ok-path"), &deny_gate)
+            .unwrap();
+        assert!(r4.is_success());
+        assert_eq!(r4.as_success().unwrap().value, "wrote:ok-path");
+        assert_eq!(answerer_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(approval_sink.len(), 2);
+        assert_eq!(body_calls.load(Ordering::SeqCst), 1);
+        assert!(deny_gate.granted_caps().is_empty());
     }
 }

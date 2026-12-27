@@ -9,7 +9,7 @@
 3. `docs/blood-design.md`（Blood 纪律逐条映射与状态）。
 4. `UPSTREAM.md`（当前基线与版本映射；基线之外的上游变更只进队列，不直接改代码）。
 
-当前状态（2026-12-27）：`M1 进行中`，M0 阶段门闭环，M1-001~008 已实现（M1-001~005 已合并 + M1-006~008 待审：harness-core 工具注册表+agent loop、cordis loader+preset 注册表、harness-llm 抽象+SSE/脱敏加固、harness-caps 审批 seam+permission-presets，121 测试全绿，零外部依赖）；基线 DSH 0.4.0rc1 @ a27af8b2 = HarnessX 0.1.0（未发布，开发构建 `0.1.0-dev.1`）。上游源码只读参考在本地 `upstream/`（gitignore，不提交）；派单前 agy 必须读 DSH 原文件 + Blood guide 并在 lib.rs 标注出处，无出处/现编 API 打回。
+当前状态（2026-12-27）：`M1 全部 11 卡已实现（待审/待 0.1.0 阶段门拍板）`，M0 阶段门闭环，M1-001~008 已合并 + M1-009~011 已实现待审（`harness-cli`/`harnessx` 二进制、端到端契约对照集成测试、`docs/m1-acceptance.md` 0.1.0 验收核对、A1/A2 Advisory 修复；workspace 7 crates，139 测试全绿，零外部依赖）；基线 DSH 0.4.0rc1 @ a27af8b2 = HarnessX 0.1.0（未发布，开发构建 `0.1.0-dev.1`）。上游源码只读参考在本地 `upstream/`（gitignore，不提交）；派单前 agy 必须读 DSH 原文件 + Blood guide 并在 lib.rs 标注出处，无出处/现编 API 打回。
 
 ## 1. 分工（越界 = 打回）
 

@@ -748,13 +748,13 @@ impl AgentPresetRegistry {
             guard.config.default.as_deref(),
         ];
         for candidate in candidates.into_iter().flatten() {
-            // Broken presets do NOT participate in default selection (M1-006 acceptance).
+            // M1-011 A1: candidate MUST be registered AND healthy (`broken.is_none()`);
+            // unregistered or disposed `selected_default` falls back to healthy `default`.
             if let Some(rec) = guard.definitions.get(candidate) {
-                if rec.broken.is_some() {
-                    continue;
+                if rec.broken.is_none() {
+                    return Some(candidate);
                 }
             }
-            return Some(candidate);
         }
         None
     }
@@ -1096,5 +1096,48 @@ mod tests {
         let _disp = root.provide_service(reg).unwrap();
         let located = root.locate::<AgentPresetRegistry>("agentPresets").unwrap();
         assert_eq!(located.default_id().as_deref(), Some("standard"));
+    }
+
+    #[test]
+    fn m1_011_a1_unregistered_or_disposed_selected_default_falls_back_to_healthy_default() {
+        let reg = AgentPresetRegistry::new(
+            AgentPresetRegistryConfig::new()
+                .with_default("standard")
+                .with_selected_default("missing-preset"),
+        );
+        let d_std = reg
+            .register(PresetDefinition::new("standard", [PresetEntryRow::new("dsh-agent")]))
+            .unwrap();
+
+        // 1. `selected_default` points to an unregistered id -> falls back to healthy `default`.
+        assert_eq!(reg.default_id().as_deref(), Some("standard"));
+        assert_eq!(reg.select_definition(None).unwrap().id, "standard");
+        let roster = reg.roster();
+        assert_eq!(roster.presets.len(), 1);
+        assert!(roster.presets[0].is_default);
+
+        // 2. Registering `custom` and pointing `selected_default` at it makes `custom` effective.
+        let d_custom = reg
+            .register(PresetDefinition::new("custom", [PresetEntryRow::new("dsh-custom")]))
+            .unwrap();
+        reg.set_selected_default(Some("custom".to_owned()));
+        assert_eq!(reg.default_id().as_deref(), Some("custom"));
+        assert_eq!(reg.select_definition(None).unwrap().id, "custom");
+
+        // 3. Disposing `custom` removes it from the registry -> immediately falls back to `standard`.
+        d_custom.dispose().unwrap();
+        assert_eq!(reg.default_id().as_deref(), Some("standard"));
+        assert_eq!(reg.select_definition(None).unwrap().id, "standard");
+        let roster_after = reg.roster();
+        assert_eq!(roster_after.presets.len(), 1);
+        assert_eq!(roster_after.presets[0].id, "standard");
+        assert!(roster_after.presets[0].is_default);
+
+        // 4. Disposing `standard` too leaves no registered healthy candidate -> `None` / `no-default`.
+        d_std.dispose().unwrap();
+        assert_eq!(reg.default_id(), None);
+        let err = reg.select_definition(None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidState);
+        assert!(err.found.contains(ERR_PRESET_NO_DEFAULT));
     }
 }

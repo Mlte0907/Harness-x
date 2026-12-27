@@ -1,0 +1,55 @@
+//! `harness-cli` — CLI launcher command-line snapshot, pure launcher argument splitting,
+//! startup readiness/exit signals, and deterministic headless boot composition subset.
+//!
+//! # Provenance
+//! - **DSH baseline** (`dsh-v0.4.0-rc.1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`):
+//!   - `upstream/dsh/packages/boot/cmdline/src/index.ts:15-75,132-168` (`CmdlineArgs`, `AppExit`,
+//!     `AppReady`, `CmdlineHost`, `provideCmdline`, `parseCmdline` terminal help/version/error
+//!     semantics where rejected/terminal parses never run the command action)
+//!   - `upstream/dsh/packages/boot/cmdline/README.md:34,62,132` (positional split & single `--`
+//!     consumption semantics)
+//!   - `upstream/dsh/packages/boot/app-boot/src/profile.ts:176-184,810` (`--profile <name>`,
+//!     profile name validation rejecting `""`, `/`, `\`, `.`, `..`, `node_modules`;
+//!     `--dump-default-config`)
+//!   - `upstream/dsh/packages/boot/app-boot/src/index.ts:548` & `README.md:52,56,67`
+//!     (`--patch <path>`, `--from-default-profile <template>`, `--dump-config`,
+//!     `--dump-config-schema`)
+//!   - `upstream/dsh/packages/boot/app-boot/src/profile-context.ts:27` (`overlayPaths` in argv order)
+//! - **Blood discipline** (`blood 0.0.23`):
+//!   - `upstream/blood-guide/effects.txt:5-23` (zero ambient I/O in library code; all host
+//!     capabilities, clocks, logs, providers, and approval answerers are explicitly injected)
+//!   - `upstream/blood-guide/ownership.txt:39-48` (linear / explicit resource consumption via
+//!     `#[must_use]` `Disposable`, `AgentLoop::close(self)`, and `ActiveSession::finish(self)` /
+//!     `abort(self)`, Invariant #4)
+//!   - `upstream/blood-guide/packages.txt:15-30` (deny-by-default `CapabilityGate` with explicit
+//!     one-shot approval, Invariant #2)
+//!   - `upstream/blood-guide/style.txt:36-46` (closed enums making illegal states unrepresentable)
+//!   - `upstream/blood-guide/testing.txt:23-29` (in-memory deterministic replay via `SimHost`)
+//!   - `docs/blood-design.md` §1–§4, §6, §7 & `AGENTS.md` §4 Invariants #1–#4, §6
+//! - **Own design (`own-design`)**:
+//!   - Pure-std `split_launcher_args()` replaces Node/Commander CLI parsing without external
+//!     dependencies. Unknown `-...` flags in launcher position return structured `HarnessError`
+//!     (`ErrorCode::InvalidInput`) instead of being silently swallowed; inner app flags are passed
+//!     verbatim after `--` or after the first positional subcommand token.
+//!   - `boot.rs` is an explicit `own-design` headless composition layer wiring M1 crates
+//!     (`AgentPresetRegistry` + `Loader::plan` + `ToolsService` + `ApprovalService` + `AgentLoop` +
+//!     `ActiveSession` + `SimHost` / `MockProvider`) with zero direct filesystem/network/clock I/O
+//!     in library code (only `src/main.rs` touches `std::env::args`, `println!`/`eprintln!`, and
+//!     `std::process::exit`).
+
+pub mod boot;
+pub mod cmdline;
+pub mod launcher;
+
+pub use boot::{
+    run_demo, run_headless, DemoRunOutput, HeadlessBootOutcome, HeadlessRunConfig,
+    HeadlessRunReport,
+};
+pub use cmdline::{
+    dispatch_cmdline_action, provide_cmdline, AppExit, AppReady, CmdlineArgs, CmdlineHost,
+    CmdlineOutcome, TerminalOutcome,
+};
+pub use launcher::{
+    render_help_text, render_version_text, split_launcher_args, validate_profile_name,
+    LauncherInvocation, LauncherOptions, LauncherParseResult,
+};
