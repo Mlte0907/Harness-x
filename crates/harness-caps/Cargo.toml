@@ -1,0 +1,9 @@
+[package]
+name = "harness-caps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deny-by-default capability gate, fine-grained HostCaps traits, and deterministic SimHost for HarnessX."
+
+[dependencies]
+harness-types = { path = "../harness-types" }

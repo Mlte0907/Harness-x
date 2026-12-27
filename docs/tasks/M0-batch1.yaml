@@ -1,0 +1,82 @@
+# M0 首批任务卡（2026-12-27，主人授权当日 agy 批次）
+# 基线: DSH 0.4.0rc1 (tag dsh-v0.4.0-rc.1) @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+# 分工: agy 写 / Muse 审 / Gemini 最高模型复核；合并门禁三缺一不可
+cards:
+  - card_id: M0-001
+    upstream_group: workspace-skeleton
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: workspace
+    priority: P0
+    invariants: [3]
+    acceptance:
+      - "根 Cargo.toml workspace，members: crates/harness-types, crates/harness-caps, crates/harness-log"
+      - "workspace.package version = 0.1.0-dev.1（开发构建，不消耗 patch 号）, edition 2021, license MIT"
+      - "cargo check --workspace 通过"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline]
+    known_differences:
+      - "Cargo workspace 仅包含 M0 首批 3 个 crate（harness-types/harness-caps/harness-log），零外部依赖（纯 std），不引入 pnpm/TS monorepo 结构。"
+    upstream_group: packages/util+packages/typert
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-types
+    priority: P0
+    invariants: [1, 4]
+    acceptance:
+      - "品牌化 ID newtype: SessionId, MessageId, ToolCallId（构造/Display/解析，空字符串拒绝）"
+      - "结构化错误 HarnessError { code, expected, found, location, fix_hint } + ErrorCode 注册表枚举"
+      - "SafePath: 拒绝绝对路径与 .. 逃逸的相对路径类型（构造期校验）"
+      - "单元测试覆盖上述拒绝路径，cargo test -p harness-types 通过"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline]
+    known_differences:
+      - "DSH brandString (upstream/dsh/packages/util/brand/src/index.ts) 为纯编译期类型转换、不校验空串；Rust newtype (SessionId/MessageId/ToolCallId) 按 M0-002 要求在构造期拒绝空串。"
+      - "DSH HarnessError (upstream/dsh/packages/util/error/src/index.ts) 仅含 code: string + message + cause；Rust 侧按 AGENTS.md §6 与 Blood 报错纪律扩展为 ErrorCode 注册表枚举 + 五字段结构化 HarnessError { code, expected, found, location, fix_hint }。"
+      - "SafePath 将 DSH workspace-path (upstream/dsh/packages/util/workspace-path/src/index.ts) 的路径检查提升为构造期校验的相对路径 newtype（拒绝绝对路径、Windows 盘符/UNC、NUL 与 .. 逃逸，规范化分隔符）。"
+  - card_id: M0-003
+    upstream_group: packages/interaction
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-caps
+    priority: P0
+    invariants: [2, 3]
+    acceptance:
+      - "HostCaps 聚合 trait = FsCap + ClockCap + ProcessCap（细粒度 trait，Send+Sync）"
+      - "Cap 枚举对齐 Blood caps 原表（Fs/Net/Process/Env/Stdio/Tty/Clock/Random/Db/Scheduler，见 upstream/blood-guide/packages.txt:28），Fs 读写细分如需另加子权限并标注为自有设计+ Grant 结构，默认 caps=[] 全拒绝"
+      - "CapabilityGate::check(cap) 未授权返回结构化 HarnessError"
+      - "SimHost 内存实现（内存 FS + 虚拟时钟）供确定性测试，单元测试通过"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline]
+    known_differences:
+      - "DSH interaction (user-approval / permission-presets) 运行在 Cordis 上下文树与 waterfall 事件上；M0 先落地与 Blood 原表对齐的 10 项 Cap/Grant/CapabilityGate（默认 caps=[] 全拒绝）、ApprovalPolicy/ApprovalOutcome 值域、HostCaps 细粒度 trait 及确定性 SimHost，Cordis 插件挂载留待 M0 后续卡与 M1。"
+      - "Blood caps (upstream/blood-guide/packages.txt:28) 为编译期清单检查，无 caps 字段时默认全放行；HarnessX 按不变式 #2 将 CapabilityGate::default() 设为 caps=[] 全拒绝，须显式 Grant 才放行。"
+  - card_id: M0-004
+    upstream_group: packages/session
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-log
+    priority: P0
+    invariants: [1, 4]
+    acceptance:
+      - "SessionEvent 枚举（SessionStarted/MessageAppended/ToolCallRecorded/ApprovalRecorded/SessionClosed/SessionAborted）带单调 seq"
+      - "AppendOnlyLog trait: append(event) 只追加；replay() 按 seq 顺序返回全部事件；无 update/delete API"
+      - "内存实现 MemoryLog + JSONL 文件实现（经 FsCap 写入，不直接 std::fs 于 core 语义层；文件实现可直连但须标注）"
+      - "ActiveSession Typestate: finish(self)/abort(self) 显式终结 + #[must_use] + Drop debug_assert"
+      - "单元测试: append 顺序、replay 重建、seq 单调、JSONL 往返，cargo test -p harness-log 通过"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline]
+    known_differences:
+      - "DSH SessionEventMap (upstream/dsh/packages/core/session/src/types.ts 与 known-event-types.ts) 包含 66 种可扩展事件类型、独立 SessionHeader (version=4)、surfaceOp 投影及成对的 approval/asked + approval/decided；M0 按任务卡先实现 6 变体闭合 SessionEvent 枚举 + 单调连续 seq，完整 v4 Header/Surface/66 事件对齐留待 M1/M2。"
+      - "JSONL 持久化 (JsonlLog<F: FsCap>) 采用纯 std RFC-8259 编解码且完全经由 FsCap 写入（核心生产代码零 std::fs），未引入 serde 与 DSH 的 zstd 压缩/generation 文件命名。"
+      - "ActiveSession<L, C> 引入 Blood linear 纪律的 Rust Typestate（finish(self)/abort(self) 消费自身返回无写接口的 ClosedSession + #[must_use] + Drop debug_assert），DSH 原 Session 无消费型终结 API。"   # 主人硬要求：读完三份源码再动手，现编 API 直接打回
+  dsh_source:              # 只读参考，不进仓库提交（upstream/ 已 gitignore）
+    - upstream/dsh/packages/util/brand/src/index.ts
+    - upstream/dsh/packages/util/error/src/index.ts
+    - upstream/dsh/packages/interaction/permission-presets/src/{index,types}.ts
+    - upstream/dsh/packages/interaction/user-approval/src/{index,types}.ts
+    - upstream/dsh/packages/core/session/src/{types,session,store,known-event-types}.ts
+    - upstream/dsh/packages/session/README.md
+  rust_side:
+    - AGENTS.md
+    - docs/harnessx-plan-v3.md  # §1.2 不变式 §2 分层 §3 对照表 §6 M0
+    - docs/blood-design.md
+  blood_source:
+    - upstream/blood-guide/{overview,effects,ownership,packages,testing,traps,style}.txt  # blood 0.0.23 guide 导出
+    - ~/.blood/toolchains/v0.0.23/share/skill/SKILL.md
+provenance_acceptance:
+  - "每个 crate 的 lib.rs 顶部注释标注: 对照的 DSH 原文件路径 + Blood 出处（guide 文件/行或 SKILL.md）"
+  - "无出处或现编 API = 打回；自有设计须显式标注 own-design 并说明理由"
+  - "自测报告含出处清单，审核逐条核引用真实存在"
