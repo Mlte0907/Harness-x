@@ -42,6 +42,9 @@ members = [
     "crates/harness-commands",
     "crates/harness-action-cards",
     "crates/harness-user-questions",
+    "crates/harness-permission-presets",
+    "crates/harness-user-approval",
+    "crates/harness-tool-ask-user",
     "crates/harness-cli",
 ]
 

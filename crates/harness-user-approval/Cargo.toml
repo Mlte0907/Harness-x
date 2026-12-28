@@ -1,0 +1,10 @@
+[package]
+name = "harness-user-approval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek user-approval types, projection fold, policy notices, and fail-closed pending/settled/timeout/cancelled state machine for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }

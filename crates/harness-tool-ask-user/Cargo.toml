@@ -1,0 +1,11 @@
+[package]
+name = "harness-tool-ask-user"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek ask_user_question tool parameter validation, schema building, timed-wait execution planning (reusing harness-user-questions), and JSON result rendering for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }
+harness-user-questions = { path = "../harness-user-questions" }

@@ -1,0 +1,10 @@
+[package]
+name = "harness-permission-presets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek permission-presets vocabulary, preset table, session knob projection fold, switch/initialization planning, and /permission command evaluation for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }

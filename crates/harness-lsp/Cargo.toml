@@ -7,3 +7,4 @@ description = "Pure-std DeepSeek LSP seam, Content-Length framing, protocol tran
 
 [dependencies]
 harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }

@@ -267,6 +267,7 @@ name = "harness-lsp"
 version = "0.1.0"
 dependencies = [
  "harness-caps",
+ "harness-types",
 ]
 
 [[package]]
@@ -276,6 +277,14 @@ dependencies = [
  "harness-caps",
  "harness-exec",
  "harness-settings",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-permission-presets"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
  "harness-types",
 ]
 
@@ -401,6 +410,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-tool-ask-user"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+ "harness-user-questions",
+]
+
+[[package]]
 name = "harness-transport"
 version = "0.1.0"
 dependencies = [
@@ -416,6 +434,14 @@ dependencies = [
 [[package]]
 name = "harness-types"
 version = "0.1.0"
+
+[[package]]
+name = "harness-user-approval"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
 
 [[package]]
 name = "harness-user-questions"

@@ -17,12 +17,18 @@
 //!   - `ErrorCode` enum registry and `HarnessError { code, expected, found, location, fix_hint }` struct (extends DSH's `code: string` + `message` with Blood-style machine-readable diagnostic fields per `AGENTS.md` §6).
 //!   - `SafePath` validated relative-path newtype (lifts DSH `workspace-path` checks into a construction-validated Rust type for `FsCap` safety).
 
+#![forbid(unsafe_code)]
+
 pub mod error;
-pub mod json;
 pub mod id;
+pub mod json;
 pub mod path;
 
 pub use error::{ErrorCode, HarnessError};
-pub use json::json_escape;
 pub use id::{MessageId, SessionId, ToolCallId};
+pub use json::{
+    encode_json_with_options, json_escape, parse_json_with_limits, push_checked_json,
+    push_escaped_json, write_json_value, JsonEncodeOptions, JsonError, JsonErrorKind, JsonLimits,
+    JsonValue, DEFAULT_MAX_JSON_BYTES, DEFAULT_MAX_JSON_DEPTH, DEFAULT_MAX_JSON_NODES,
+};
 pub use path::SafePath;
