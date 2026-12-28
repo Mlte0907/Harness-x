@@ -1,0 +1,48 @@
+# M2 第二十六批 llm/token-meter + core/system-prompt 纯逻辑 + batch25 Advisory 处置
+batch: M2-batch26
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch25 A1 session-title DCS/APC/PM 与 C1 序列: host 批接真实终端渲染时复核, 本批登记延后不改"
+  - "batch25 A2 turn-outline MAX_OUTLINE_ENTRIES=100000 内存上限/分页: host 批接持久化/projection-cache 时评估, 本批登记延后"
+  - "本批采纳: AGENTS.md 状态行 batch25 标已复审放行 (APPROVE 0 Blocking/2 Advisory) + batch26"
+remaining_after_batch:
+  - "token-meter/system-prompt Cordis 注册/事件/会话日志/provider 活接线延后 host 批"
+  - "extensions guard/sandbox/evaluator + fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁, 最高档 429 期间不开)"
+  - "未检出包组扩 sparse 后盘点 (api/host/sdk/acp/connector/ssh/feedback/telemetry/identity/account/ptc-runtime)"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖; 新 crate forbid(unsafe_code); caps=[] 默认; 零直接 FS/Net/Process/Env/Clock IO (事件/时间注入)"
+  - "prompt/消息文本不进 Debug (脱敏或仅长度); 错误结构化五字段; fail-closed"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/llm/token-meter/src/*.ts 与 tests, upstream/dsh/packages/core/system-prompt/src/*.ts 与 tests, upstream/blood-guide/, crates/harness-session-title/src/lib.rs (风格/既有对照), crates/harness-llm/src/message.rs (既有类型对照, 禁重复造轮子/禁改其 API)"
+cards:
+  - card_id: M2-066
+    title: "harness-token-meter 纯逻辑 (types/estimate/route-pricing/turn-usage/projections fold)"
+    upstream_group: "packages/llm/token-meter (纯逻辑子集, Cordis 注册/事件订阅活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-token-meter
+    priority: P1
+    invariants: [1, 2]
+    acceptance:
+      - "对照 types/estimate/route-pricing/turn-usage 与 *-projection/surface-fold 移植纯逻辑: token 估算、路由定价选择、turn usage 聚合、projection fold; 计数 checked/上限, 非有限数 fail-closed"
+      - "边界: 空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+  - card_id: M2-067
+    title: "harness-system-prompt 纯逻辑 (admission/projection/section+context 组装排序)"
+    upstream_group: "packages/core/system-prompt (纯逻辑子集, Cordis 注册/assemble hook 活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-system-prompt
+    priority: P1
+    invariants: [1, 2]
+    acceptance:
+      - "对照 admission/projection/index 纯逻辑移植: section/context 订单常量与解析、准入校验、组装/插值/排序纯逻辑; 与既有 crate 已复制的订单常量数值一致 (核对不冲突)"
+      - "边界: 空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏 (prompt 仅长度); declared_caps=[]"
+      - "cargo test --workspace 全绿 (基线 753 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-wiring, sandbox-implementation]
+known_differences:
+  - "Cordis 服务/事件/会话日志/provider 活接线延后 host 批"
+review_record:
+  author: "agy 额度耗尽 (429, 约37m重置) 未开工, 按降级表 Muse 补写两 crate 并在 crate 头标注 (主人 19:36 授权延续)"
+  claude_review: "独立重跑 RUSTFLAGS=-D warnings cargo test --workspace 792 全绿 (基线 753, +39: token-meter 25/system-prompt 14), 53 crates, 零警告; 生产代码无 unwrap/expect/panic/unsafe, 零直接 IO, caps=[], Debug 脱敏"
+  gemini_review: "gemini-3.1-pro-preview 429, 降 gemini-3-flash-preview (非 P0/sandbox 可降档, 已标注): APPROVE, 0 Blocking, 2 Advisory (projection fold 深度监控/UTF-16 折算文档, 已登记)"
+  status: "已复审放行, 待推送 main (snapshot 批准卡)"

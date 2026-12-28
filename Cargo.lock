@@ -408,6 +408,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-system-prompt"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-team"
 version = "0.1.0"
 dependencies = [
@@ -438,6 +446,14 @@ version = "0.1.0"
 dependencies = [
  "harness-caps",
  "harness-core",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-token-meter"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
  "harness-types",
 ]
 
