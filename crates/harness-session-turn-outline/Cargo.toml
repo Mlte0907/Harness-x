@@ -1,0 +1,10 @@
+[package]
+name = "harness-session-turn-outline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek harness-session-turn-outline pure logic for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }

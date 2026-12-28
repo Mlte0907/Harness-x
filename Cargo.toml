@@ -48,6 +48,9 @@ members = [
     "crates/harness-tool-present",
     "crates/harness-workspace-changes",
     "crates/harness-deliverable-file-references",
+    "crates/harness-session-stats",
+    "crates/harness-session-title",
+    "crates/harness-session-turn-outline",
     "crates/harness-cli",
 ]
 

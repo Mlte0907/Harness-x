@@ -338,6 +338,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-session-stats"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-session-title"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-session-turn-outline"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-settings"
 version = "0.1.0"
 dependencies = [
