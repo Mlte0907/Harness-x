@@ -1,8 +1,9 @@
 //! `harness-fs` — Filesystem capability seam, local host provider (`LocalFileSystem`),
 //! per-session observation policy (`ObservedStateGate`), pure patch parsing/application
-//! (`fs_patch`), ripgrep-backed search (`search`: `glob` / `grep`), bounded read
+//! (`fs_patch`), ripgrep-backed search (`search`: `glob` / `grep`), `str_replace_editor`
+//! (`editor`: `view` / `create` / `str_replace` / `insert`), bounded read
 //! windowing/rendering, contextual hunk diffing, and model-facing `read` / `write` /
-//! `edit` / `apply_patch` / `glob` / `grep` tools.
+//! `edit` / `apply_patch` / `glob` / `grep` / `str_replace_editor` tools.
 //!
 //! # Provenance
 //! - **DSH baseline** (`dsh-v0.4.0-rc.1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`):
@@ -83,15 +84,21 @@
 //!     `groupMatchesByFile`, `grepSearchMeta`, `globSearchMeta`, `searchViewFromMeta`)
 //!   - `upstream/dsh/packages/util/ripgrep/src/index.ts:15-40` (`resolveRgPath`, `spawnRipgrep`
 //!     prepending `--no-config`)
-//!   - `upstream/dsh/packages/util/output-retention/src/index.ts:14-160,180-340` (`Omitted`,
-//!     `RetainedItems`, UTF-8 boundary-safe head preview)
+//!   - `upstream/dsh/packages/util/output-retention/src/index.ts:14-160,180-340,425-429`
+//!     (`Omitted`, `RetainedItems`, UTF-8 boundary-safe head preview, surrogate-pair-safe
+//!     truncation Rust equivalent)
+//!   - `upstream/dsh/packages/fs/tool-str-replace-editor/src/index.ts:18-538`
+//!     (`TRUNCATED_MESSAGE`, `DEFAULT_DESCRIPTION`, `maybeTruncate`, `matchOffsets`,
+//!     `lineNumbersAt`, `resolveTarget`, `statExisting`, `requiredForCommand`,
+//!     `formatFileView`, `listDirectory`, `viewPath`, `createFile`, `replaceInFile`,
+//!     `insertInFile`, `presentEditorCall`, `registerStrReplaceEditor`, `Config`, `apply`)
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/effects.txt:5-23` (all host `std::fs` and `rg` subprocess I/O
 //!     isolated inside `harness-fs` / `harness-exec`; `harness-core` keeps zero ambient side
 //!     effects, Invariant #3)
 //!   - `upstream/blood-guide/packages.txt:15-30` (`declared_caps = [Cap::Fs]` on `read`,
-//!     `write`, `edit`, `apply_patch`, `glob`, and `grep`, deny-by-default under
-//!     `CapabilityGate`, Invariant #2)
+//!     `write`, `edit`, `apply_patch`, `glob`, `grep`, and `str_replace_editor`,
+//!     deny-by-default under `CapabilityGate`, Invariant #2)
 //!   - `upstream/blood-guide/ownership.txt:39-48` (`#[must_use]` `StagingDir` and consuming
 //!     `LocalSubprocessHandle::close(self)`, Invariant #4)
 //!   - `upstream/blood-guide/style.txt:36-52` & `upstream/blood-guide/traps.txt` (closed
@@ -117,7 +124,8 @@
 //!   - Packaged `@vscode/ripgrep` is not bundled; `resolve_rg_path` checks explicit config
 //!     `rg_path`, then `HARNESS_RG_PATH`, then system `PATH` for `rg`, returning structured
 //!     `SearchError` when absent. `fs_tools` keeps its 4-tool signature; `glob`/`grep` are
-//!     exposed via `search_tools`, `glob_tool`, and `grep_tool`.
+//!     exposed via `search_tools`, `glob_tool`, and `grep_tool`, and `str_replace_editor`
+//!     is exposed independently via `str_replace_editor_tool` (`harness-fs::editor`).
 //!   - Contextual hunk diffs use a pure-`std` LCS line diff with prefix/suffix trimming and
 //!     bounded DP cell budget instead of npm `diff`'s `structuredPatch` (falls back to a
 //!     single hunk over the trimmed changed span when huge).
@@ -125,6 +133,7 @@
 //!     the boot-wiring cutover batch.
 
 pub mod diff;
+pub mod editor;
 pub mod fs_patch;
 pub mod local;
 pub mod patch;
@@ -136,6 +145,15 @@ pub mod tools;
 pub mod types;
 
 pub use diff::{compute_hunk_diffs, remediate_fs_error, FileDiff, DIFF_CONTEXT};
+pub use editor::{
+    create_file, dir_entry_type_marker, execute_editor, extract_editor_args,
+    format_directory_listing, format_file_view, insert_in_file, is_visible_dir_entry,
+    line_numbers_at, match_offsets, maybe_truncate, parse_editor_args_json, present_editor_call,
+    replace_in_file, required_for_command, resolve_editor_target, str_replace_editor_tool,
+    view_path, DirectoryListingRow, EditorArgs, EditorCallDiff, EditorCallView, EditorCommand,
+    EditorConfig, EditorDiagnostic, EditorError, EditorLocation, NullableArg, DEFAULT_DESCRIPTION,
+    DEFAULT_MAX_OUTPUT_CHARS, EDITOR_PARAMETERS_SCHEMA, MAX_SAFE_INTEGER, TRUNCATED_MESSAGE,
+};
 pub use fs_patch::{
     apply_hunks, parse_patch, ApplyHunksResult, HunkApplyFailure, HunkFailureStage, PatchHunk,
     PatchOperation, PatchParseError,

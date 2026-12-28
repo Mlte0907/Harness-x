@@ -33,7 +33,7 @@
 pub mod core;
 pub mod glob;
 pub mod grep;
-mod json;
+pub(crate) mod json;
 pub mod presentation;
 
 use std::path::{Component, Path, PathBuf};

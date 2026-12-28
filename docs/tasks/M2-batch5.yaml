@@ -1,0 +1,109 @@
+# M2 第五批 tool-str-replace-editor (主人 2026-12-28 01:44 说继续, 今日 agy 批次授权延续)
+# 顺序按 plan v3 §6 M2「能干活」: tool-fs-search (batch4) 后 tool-str-replace-editor。
+# 本批: str_replace_editor 单工具四命令 view/create/str_replace/insert 落
+#   harness-fs 新增 editor 模块, 复用既有 FileSystem seam + ObservedStateGate。
+# 延后登记: sandbox MutationPolicy/fs-sandbox (P0 安全, Gemini 最高档门禁,
+#   等最高档恢复), fs/write-intent 与 fs/edit-intent waterfall 钩子 (运行时批),
+#   read-image/watch/fs-exec-host。
+# 装配决策: 同 batch1-4, harness-cli 旧工具保持兼容装配不迁; editor 工具在
+#   harness-fs 内以 declared_caps=[Cap::Fs] 独立暴露, fs_tools 签名不破。
+batch: M2-batch5
+upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+remaining_after_batch:
+  - fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁, 等最高档恢复)
+  - fs-exec-host / read-image / watch 后续批
+  - terminal/PTY, pwsh/Windows, mcp/compaction/context/skill/web 按 M2 顺序
+  - 版本号不发 0.1.1 (攒批/阶段门再 patch+1)
+
+hard_constraints:
+  - 密钥不入代码/日志/错误; 错误结构化 code+expected+found+location+fix_hint (AGENTS §6)
+  - core 零直接 IO 不变式不破: harness-core 不改; 文件操作只经 harness-fs seam
+  - 纯 std 零新第三方依赖; 同步 API own-design 适配登记
+  - 路径必须绝对路径照上游 resolveTarget (相对路径 ToolArgsError 文案照上游);
+    confined_root 若 FsToolContext 已有则沿用, 无则登记延后 sandbox 批
+  - 写命令走观察策略与版本令牌 (replaceIfVersion/createIfAbsent 语义照上游
+    intent 缺省路径), 未观察/版本冲突 fail-closed 不静默覆盖
+  - 输出截断照上游 maybeTruncate + TRUNCATED_MESSAGE, UTF-8 边界安全
+  - 测试只用本地临时目录, 不联网不烧额度
+  - editor 模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回
+  - 动手前必读: upstream/dsh/packages/fs/tool-str-replace-editor/src/index.ts 全文,
+    tests/tools.spec.ts, upstream/blood-guide/, crates/harness-fs/src/{tools,seam,policy,types}.rs,
+    crates/harness-fs/src/search/ 工具定义与 JSON 参数校验先例
+
+cards:
+  - card_id: M2-009
+    title: editor 纯逻辑 (view 格式化/目录列表/匹配定位/截断/参数校验) 落 harness-fs::editor
+    upstream_group: packages/fs/tool-str-replace-editor
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-fs
+    priority: P1
+    invariants: [2, 3]
+    acceptance:
+      - "DEFAULT_DESCRIPTION/TRUNCATED_MESSAGE 文案逐字对照 index.ts:18-32; Config maxOutputChars 默认 16000, 正整数+description 非空校验照 apply (index.ts:526-538)"
+      - "maybe_truncate 对照 index.ts:34-38: 超限截断+TRUNCATED_MESSAGE, UTF-8 字符边界不劈字 (上游 surrogate pair 语义的 Rust 等价)"
+      - "match_offsets/line_numbers_at 对照 index.ts:44-67: 非重叠匹配偏移与行号"
+      - "format_file_view 对照 index.ts:139-186: cat -n 6 位行号、view_range 两整数校验与三类越界报错文案、[start,-1] 到尾、prompt 文案"
+      - "目录列表纯渲染对照 index.ts:188-217: 隐藏项/node_modules/__pycache__ 过滤、2 层深、d/f/? 类型列、路径排序、表头文案"
+      - "required_for_command 对照 index.ts:126-137: 缺参/空参 (old_str 不许空) 报错文案"
+      - "单测: 截断边界/view_range 全部分支/行号格式/匹配多处行号/目录过滤排序/参数校验"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps]
+    known_differences:
+      - "maybe_truncate 按 Rust Unicode 标量值 (char, 经 char_indices() 落在 UTF-8 字符边界) 计数, 而非 JS UTF-16 code unit; ASCII 与 BMP 字符完全一致, 代理对/emoji 按 1 char 计数且永不劈字 (与 harness-fs::read_render::truncate_line 口径一致)"
+      - "match_offsets 对空 search 直接返回空 Vec 防止非终止循环; line_numbers_at 遇无序或越界偏移安全重置/钳位不 panic"
+      - "参数与配置错误使用闭合枚举 EditorError (Config/Args/Fs) 与结构化五字段 EditorDiagnostic (code+expected+found+location+fix_hint, AGENTS §6), 同步映射到 ToolFailure(ToolArgsError/INVALID_ARGS 或 FsError/FS_*)"
+      - "纯 std 零新第三方依赖, 复用 crates/harness-fs/src/search/json.rs 最小 RFC 8259 JSON 解析器 (改为 pub(crate) 跨模块共享)"
+  - card_id: M2-010
+    title: str_replace_editor 工具 (view/create/str_replace/insert 执行 + ToolDefinition + present)
+    upstream_group: packages/fs/tool-str-replace-editor
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-fs
+    priority: P1
+    invariants: [1, 2, 3, 4]
+    acceptance:
+      - "view 对照 index.ts:219-240: 不存在 FS_NOT_FOUND+absent 观察、目录+view_range 报错、非常规文件 FS_NOT_REGULAR_FILE、文件 present 观察"
+      - "create 对照 index.ts:242-280: 已存在 FS_ALREADY_EXISTS、createIfAbsent 竞态 FS_NOT_OBSERVED 映射 alreadyExists、成功文案"
+      - "str_replace 对照 index.ts:282-334: new_str null 报错、目录拒绝、old_str 未找到 FS_EDIT_NOT_FOUND、多处 FS_AMBIGUOUS_EDIT 带行号、唯一替换 replaceIfVersion、成功文案"
+      - "insert 对照 index.ts:336-381: insert_line 必填/整数/[0,lines] 范围校验、行后插入语义、成功文案"
+      - "present_editor_call 对照 index.ts:383-430 四命令卡片 (generic/diff, insert 行号 max(1,line+1))"
+      - "str_replace_editor_tool ToolDefinition: name=str_replace_editor, 参数 schema 照 index.ts:438-484 (command enum/path/file_text/insert_line/new_str/old_str/view_range, null 占位语义照上游), declared_caps=[Cap::Fs], 严格 JSON 类型校验照 search 先例"
+      - "单测 (临时目录): 四命令成功路径/全部错误分支/null 占位/未授权 Cap 拒绝 dispatch/工具定义 caps"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps]
+    known_differences:
+      - "同步纯 std API (own-design) 替换 Node Promise/AbortSignal, 使用 Option<Arc<AtomicBool>> 协作取消; Cordis fs/write-intent 与 fs/edit-intent waterfall 钩子延后至运行时批, 本批直接调用 FsToolContext 内注入的 ObservedStateGate (无 policy 时回落上游缺省 CreateIfAbsent / ReplaceIfVersion { version: info.version })"
+      - "MutationPolicy / sandboxPolicy (fs-sandbox, P0 安全) 延后至 sandbox 批; FsToolContext 无 confined_root 字段, 若底层 LocalFileSystem 配置了 LocalFileSystemConfig::confined_root 则经 ctx.fs.resolve 自动生效并返回 FS_SANDBOX_DENIED"
+      - "fs_tools(FsToolContext) 保持 4 工具签名 (read/write/edit/apply_patch) 不破; str_replace_editor 通过独立 str_replace_editor_tool(FsToolContext, EditorConfig) 暴露且 declared_caps=[Cap::Fs]"
+      - "harness-core::ToolDefinition 尚未扩展 parameters/presentCall 字段且本批不改 harness-core, 参数 schema 常量 EDITOR_PARAMETERS_SCHEMA 与 present_editor_call 在 harness-fs::editor 导出供后续 boot 装配接入"
+      - "仅支持 POSIX 绝对路径 (std::path::Path::is_absolute); Windows 路径语义延后至后续批"
+
+review_record:
+  agy: |
+    自测通过 (2026-12-28):
+    - RUSTFLAGS="-D warnings" cargo check --workspace --all-targets: 0 warnings, 0 errors
+    - cargo test --workspace: 299 passed, 0 failed, 0 ignored (原 284 + 新增 15 tests in crates/harness-fs/tests/editor_tests.rs)
+    - 新增/变更文件清单:
+      - crates/harness-fs/src/editor/mod.rs (新增, 52 lines)
+      - crates/harness-fs/src/editor/core.rs (新增, 602 lines)
+      - crates/harness-fs/src/editor/present.rs (新增, 134 lines)
+      - crates/harness-fs/src/editor/tool.rs (新增, 811 lines)
+      - crates/harness-fs/tests/editor_tests.rs (新增, 1391 lines)
+      - crates/harness-fs/src/lib.rs (修改, 213 lines: 新增 pub mod editor 与导出及 Provenance 标注)
+      - crates/harness-fs/src/search/mod.rs (修改, 582 lines: mod json -> pub(crate) mod json 复用纯 std JSON 解析器)
+      - docs/tasks/M2-batch5.yaml (修改: 填写两卡 known_differences 与 review_record.agy)
+    - 新增 15 测试覆盖:
+      1. m2_009_constants_and_config_validation (默认常量/描述/Config 校验与五字段结构化错误)
+      2. m2_009_maybe_truncate_boundaries_and_utf8_safety (截断边界、CJK/4字节 emoji UTF-8 字符边界不劈字)
+      3. m2_009_match_offsets_and_line_numbers (非重叠偏移、同行/跨行/多行/UTF-8 行号定位)
+      4. m2_009_required_for_command_variants (缺参/空参及 old_str 禁空报错文案)
+      5. m2_009_format_file_view_all_branches (cat -n 6 位行号、空文件/单换行、[start,-1]、闭区间、长度与三类越界报错、截断)
+      6. m2_009_directory_filtering_markers_and_sorting (隐藏项/node_modules/__pycache__ 过滤、d/f/? 标记、路径排序、表头与截断)
+      7. m2_010_present_editor_call_all_four_commands (view/create/str_replace/insert 卡片与 insert 行号 max(1, line+1))
+      8. m2_010_tool_schema_caps_and_fs_tools_signature_unchanged (fs_tools 4 工具签名不破、Config 急切校验、declared_caps=[Cap::Fs]、schema 字段核对)
+      9. m2_010_four_commands_happy_path_null_placeholders_and_literal_replacement (四命令成功路径、null 占位、省略 new_str 删除、$&/$$ 字面替换、tab 保留、混合 EOL、行尾与 0 行插入)
+      10. m2_010_view_directory_depth_two_filtering_and_other_entries (目录 2 层遍历、过滤、Other/? 项与排序)
+      11. m2_010_all_error_branches_and_strict_json_validation (FS_EDIT_NOT_FOUND/FS_AMBIGUOUS_EDIT 带行号、相对路径提示、35+ 非法 JSON/类型/范围/文件状态错误矩阵且不改原文件)
+      12. m2_010_observation_policy_read_before_edit_absence_recovery_and_stale_version (ObservedStateGate 盲改 FS_NOT_OBSERVED、view 后编辑、外部修改 FS_STALE_VERSION、失败 view 记 Absent 后 create 恢复)
+      13. m2_010_create_race_special_file_and_backend_write_failure (createIfAbsent 竞态 FS_NOT_OBSERVED -> FS_ALREADY_EXISTS 含 cause、FsEntryType::Other 拒绝、后端写失败传播)
+      14. m2_010_cap_fs_denial_and_map_input_dispatch (ToolsService 未授权 Cap 拒绝 CapabilityDenied、授权 Cap::Fs 放行、ToolInput::Map 分发与审计日志落盘)
+      15. m2_010_confined_local_fs_blocks_escape_via_seam (LocalFileSystemConfig::confined 越界路径经 seam 拒绝 FS_SANDBOX_DENIED)
+  claude_review: "独立重跑 cargo test --workspace 299 passed (284+15) 0 failed; editor 无 unsafe, declared_caps=[Cap::Fs] 核过; core/cli/版本号未动, 通过"
+  gemini_rereview: "最高档 gemini-3.1-pro-preview 429, 降 gemini-3-flash-preview Approve 无阻塞 (标注档位; sandbox 批须最高档); 关注 sandbox P0 补齐与 waterfall 钩子影响"
