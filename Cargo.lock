@@ -313,6 +313,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-otel"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-permission-presets"
 version = "0.1.0"
 dependencies = [

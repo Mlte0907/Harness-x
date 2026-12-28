@@ -1,0 +1,46 @@
+# M2 第二十九批 telemetry otel 纯逻辑 + batch28 Advisory 处置
+batch: M2-batch29
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch28 A1 workspace collect_deletion_set 跳数/深度上限: 上游 deletion.ts 无深度上限, 本批不加截断语义 (会改变删除集契约); 已有 MAX_DELETION_HEADERS=100_000 + 去重环路保护, 深度/截断标记登记 host/跨库查询批再评估"
+  - "batch28 A2 host-environment 实机契约样本: 登记 host 活接线批 (真实命令执行接入后以各平台实机输出补回归), 本批纯逻辑不接线"
+  - "本批采纳: AGENTS.md 状态行 batch28 标已复审放行 (APPROVE 0 Blocking/2 Advisory) + batch29"
+remaining_after_batch:
+  - "otel 活接线 (OTLP HTTP transport/event+session reporter 队列/Cordis service/probe subprocess/sandbox describe) 延后 host 批; sandbox 本体仍等 Gemini 最高档"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖 (可依赖 workspace 内 harness-caps/harness-types); 新 crate forbid(unsafe_code); caps=[] 默认; 零直接 FS/Net/Process/Env/Clock IO (输出文本/时间/字节数注入)"
+  - "cwd/路径/body/attributes 值不进 Debug 全文 (仅长度/计数); 错误结构化五字段; fail-closed; 遥测内容不含密钥 (上游 event-log.ts:20 body 禁 prompt/credential)"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/telemetry/otel/src/*.ts, upstream/dsh/packages/sandbox/sandbox/src/index.ts:42-94 (sandbox 词表), upstream/blood-guide/, crates/harness-workspace/src/lib.rs (风格)"
+cards:
+  - card_id: M2-072
+    title: "harness-otel 纯逻辑 (types/probe 解析/config 校验/session-log limits+batch 校验+属性投影/event record 校验/队列决策)"
+    upstream_group: "packages/telemetry/otel (纯逻辑子集, OTLP transport/reporter/Cordis/probe 执行活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-otel
+    priority: P2
+    invariants: [2, 3]
+    acceptance:
+      - "ShellImplementation 十值与 as_str 往返 (types.ts:5-15); ExecutionEnvironmentSnapshot 五字段全可选, sandbox 词表 mode=read-only|workspace-write|danger-full-access, runner=bwrap|landlock|seatbelt|windows-acl, enforcement=full|partial (sandbox/src/index.ts:42,48-51,86)"
+      - "implementationFromExecutable: 取最后 / 或 \\\\ 段, 去大小写不敏感 .exe, 小写后 bash->gnu-bash/zsh/dash/ash|busybox->busybox-ash/fish/mksh, 其余 None (probe.ts:25-45)"
+      - "parseShellProbeOutput 优先级 gnu-bash>busybox>zsh>fish>mksh>pwsh, 版本 \\d+(\\.\\d+){1,2} (pwsh {1,3}, mksh R\\d+), pwsh major 5/6/7->pwsh-N 否则 other, 无匹配空结果 (probe.ts:52-72); 输入字节上限 fail-closed"
+      - "isAbsoluteExecutable: / 开头或盘符 [a-zA-Z]:[\\\\/] 或 UNC \\\\\\\\ (probe.ts:75-77); probe argv 决策: pwsh dialect 用 -NoLogo -NoProfile -NonInteractive -Command $PSVersionTable..., 其余 --version (probe.ts:102-104); probe 结果合并: exit!=0 不解析, impl=parsed ?? fromExecutable, version 仅 parsed (probe.ts:127-133)"
+      - "Config 校验: probeTimeoutMs 默认 5000, probeMaxOutputBytes 默认 4096, probeRetryIntervalMs 默认 30000; timeout/retry 正安全整数 <=2147483647, maxOutputBytes 正安全整数 (index.ts:19-34, execution-environment.ts:157-204)"
+      - "SESSION_LOG_MAX_REQUEST_BYTES=4_000_000; resolveSessionLogLimits: maxRequestBytes 1..=上限, processor 四字段正整数 <=2147483647, 默认 queue 2048/batch 512, batch<=queue (session-log.ts:12,43-58); processor 默认 delay 1000/timeout 30000 (session-log.ts:181-186)"
+      - "SessionLogBatch 校验: events 非空, afterSeq+1..=throughSeq 连续无洞 (事件 seq 注入校验), formatVersion/seq 非负安全整数 checked, batchId UUID 形态, purpose 非空有界, environment 键值有界 (session-log-batch.ts:30-58)"
+      - "batch 属性投影顺序与键名照 session-log.ts:216-234 (session.id/format_version/cwd/parent_id/seed_length/created_at/origin/delegation_depth/agent_preset/model_name/thinking_effort/environment 展开/delivery.*), 可选缺省不出现; body={events:[...]} 拼接决策与 timestamp=末事件 time, severity 缺省 INFO (session-log.ts:202-215)"
+      - "OTelEventRecord 校验: eventName/body 非空有界, timestamp 安全整数, attributes 值仅 scalar 或一层 scalar map, 键数/键长有界 (event-log.ts:13-28); severity 缺省 INFO 与 severityText 映射 (event-log.ts:73-76)"
+      - "队列决策纯函数: queue 满拒绝, 单 record bytes>limit 拒绝不截断, 入队后 count>=batch 或 bytes>=limit 触发 flush 否则定时 (session-log.ts:76-104); drain 切批: count<=batch 且累计 bytes<=limit 前缀 (session-log.ts:115-132); event transport 常量: retry limit 5/status 429,502,503,504/backoffLimit 5000/响应上限 4MiB/>=300 失败 (event-transport.ts:34-41)"
+      - "边界: 空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+      - "cargo test --workspace 全绿 (基线 823 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-wiring, sandbox-implementation]
+known_differences:
+  - "OTLP HTTP transport (transport.ts/event-transport.ts 执行体)、EventLogReporter/SessionLogReporter SDK 队列、Cordis OTel service、probeShell subprocess 执行、ExecutionEnvironmentCollector 缓存/定时活接线延后 host 批; 本批只移植其纯决策/校验/解析/投影"
+  - "SeverityNumber 上游仅引用 @opentelemetry/api-logs 未定义数值 (本包只用 INFO 缺省, session-telemetry-otel 用 INFO/WARN/ERROR); 本 crate 用枚举 Info/Warn/Error + severityText, 不声称数值"
+review_record:
+  author: "agy"
+  claude_review: "独立重跑 RUSTFLAGS=-D warnings cargo test --workspace 842 全绿 (823+19), 58 crates, 零警告; 生产零 panic/IO, caps=[], Debug 脱敏; 小修 execution-environment 出处行号偏移"
+  gemini_review: "gemini-3.1-pro-preview 429, 降 gemini-3-flash-preview (非 P0/sandbox 可降档, 已标注): APPROVE 0 Blocking / 4 Advisory (probe 优先级动态覆盖不采纳=上游固定顺序, Severity 数值映射/丢弃计数/实机样本登记 host 批)"
+  status: "已复审放行, 待推送 main (snapshot 批准卡)"
