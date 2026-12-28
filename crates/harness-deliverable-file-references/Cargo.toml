@@ -1,0 +1,10 @@
+[package]
+name = "harness-deliverable-file-references"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek deliverable file-reference prompt section projection and Markdown file-reference formatting for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }

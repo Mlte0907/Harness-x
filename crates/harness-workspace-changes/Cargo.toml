@@ -1,0 +1,10 @@
+[package]
+name = "harness-workspace-changes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek per-turn workspace change path rules, bounded numstat parsing, line diffing, capture classification, git command/output logic, and turn recorder state machine for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }

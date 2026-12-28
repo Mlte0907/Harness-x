@@ -172,6 +172,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-deliverable-file-references"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-dev-context"
 version = "0.1.0"
 dependencies = [
@@ -419,6 +427,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-tool-present"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-transport"
 version = "0.1.0"
 dependencies = [
@@ -466,6 +482,14 @@ name = "harness-working-directory-context"
 version = "0.1.0"
 dependencies = [
  "harness-caps",
+]
+
+[[package]]
+name = "harness-workspace-changes"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
 ]
 
 [[package]]

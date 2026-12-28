@@ -45,6 +45,9 @@ members = [
     "crates/harness-permission-presets",
     "crates/harness-user-approval",
     "crates/harness-tool-ask-user",
+    "crates/harness-tool-present",
+    "crates/harness-workspace-changes",
+    "crates/harness-deliverable-file-references",
     "crates/harness-cli",
 ]
 

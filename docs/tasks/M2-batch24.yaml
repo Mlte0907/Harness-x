@@ -1,0 +1,63 @@
+# M2 第二十四批 deliverables 纯逻辑 + batch23 Advisory 处置
+batch: M2-batch24
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "A1: 三份 JSON 薄包装 (action-cards/user-questions/lsp) 废弃时间表登记 — 本批在 AGENTS.md 状态行/任务卡登记: host 活接线批迁移调用方至 harness-types 后删除薄包装, 本批不删 (公开 API 兼容)"
+  - "A2: permission-presets 复杂度监控登记 — 本批登记行数/测试数基线, 后续批次新增逻辑须拆模块"
+  - "A3: JSON 限额默认值保守性已核实 (限额必填参数化 32/16384/262144, 无宽松默认) — 维持登记"
+  - "本批采纳: AGENTS.md 状态行 batch23 标已复审放行 (APPROVE 0 Blocking/2 Advisory) + batch24"
+remaining_after_batch:
+  - "deliverables 活接线 (Cordis 服务/事件/会话日志/git 子进程/文件投递/工具注册) 延后 host 批"
+  - "extensions guard/sandbox/evaluator + fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁, 最高档 429 期间不开)"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖; 新 crate forbid(unsafe_code); caps=[] 默认; 零直接 FS/Net/Process/Env/Clock IO (git/文件/时间注入)"
+  - "路径/文件名/内容全文不进 Debug (脱敏或仅长度); 错误结构化五字段; fail-closed (路径逃逸/超限拒绝)"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/deliverables/{tool-present,workspace-changes,deliverable-file-references}/src/*.ts 与 tests, upstream/blood-guide/, crates/harness-attachment/src/lib.rs 与 crates/harness-spill/src/lib.rs (既有对照, 不重复造轮子)"
+cards:
+  - card_id: M2-060
+    title: "harness-tool-present 纯逻辑 (types/参数校验/render)"
+    upstream_group: "packages/deliverables/tool-present (纯逻辑子集, 工具注册/投递活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-tool-present
+    priority: P2
+    invariants: [1, 2]
+    acceptance:
+      - "对照 types/index 移植: present 工具参数形状/校验、交付条目投影、结果 render 纯逻辑"
+      - "边界: 空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+  - card_id: M2-061
+    title: "harness-workspace-changes 纯逻辑 (types/paths/numstat/compare/capture/recorder 决策)"
+    upstream_group: "packages/deliverables/workspace-changes (纯逻辑子集, git 子进程/FS 活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-workspace-changes
+    priority: P2
+    invariants: [1, 2, 4]
+    acceptance:
+      - "对照 types/paths/numstat/compare/capture/recorder/index 移植: 变更条目形状、路径归一化与逃逸拒绝、numstat 解析 (有界)、快照比较、记录器状态机纯逻辑; git.ts 仅移植命令构造/输出解析纯逻辑, 不跑子进程"
+      - "边界: 空/超长/非 ASCII/checked/数量上限/畸形 numstat; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+  - card_id: M2-062
+    title: "harness-deliverable-file-references 纯逻辑 (prompt 组装/引用格式化)"
+    upstream_group: "packages/deliverables/deliverable-file-references (纯逻辑子集, Cordis 活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-deliverable-file-references
+    priority: P2
+    invariants: [1, 2]
+    acceptance:
+      - "对照 index 移植: 交付文件引用 prompt 组装/格式化纯逻辑, 与 harness-file-reference 对照登记差异不重复"
+      - "边界: 空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+      - "cargo test --workspace 全绿 (基线 717 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-wiring, sandbox-implementation]
+known_differences:
+  - "Cordis 服务/事件/会话日志/git 子进程/文件投递/工具注册活接线延后 host 批"
+review_record:
+  author: "agy (2026-12-28 非交互派发, 主人 18:43 授权延续)"
+  claude_review: "通过 (小修后): agy 额度 429 耗尽于编译前, Muse 修现编 JsonValue::U64->checked i64 转换 + 测试 as_i64 + FilterQueryOutcome Debug 脱敏; 独立重跑 cargo test --workspace -D warnings 738 全绿 (基线 717, +21: tool-present 5/workspace-changes 8/deliverable-file-references 8), 48 crates; 无 unwrap/expect/panic (测试外), 零直接 IO, caps=[], Debug 脱敏, 上游默认值逐项核对一致"
+  author_note: "M2-060/061 agy 写; M2-062 agy 额度耗尽未开工, 按降级表 Muse 补写并在 crate 头标注"
+  gemini_review: "gemini-3.1-pro-preview 429, 降 gemini-3-flash-preview (非 P0/sandbox 可降档, 已标注): APPROVE, 0 Blocking, 3 Advisory"
+  advisory_disposition_batch24:
+    - "A1 Myers 大文件内存: 已有界 (max_lines 50000/max_work_steps 2000000, total_lines 预检, 超限 coarse 降级), 单行 minified 为 1 行不触发 O(ND); 登记监控, 不改"
+    - "A2 数值 cast: 现有 as cast 均为 len->u64 与已校验 f64->u64, turn 已改 try_from fail-closed; 登记后续批次优先 try_from"
+    - "A3 路径含 '>': 现 fail-closed 拒绝 (InvalidPath), 上游未定义转义; 登记, host 批如需再议"
+  status: "已复审放行, 待推送 main (snapshot 批准卡)"
