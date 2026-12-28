@@ -1,0 +1,11 @@
+[package]
+name = "harness-context"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std compaction seam, tool-pairing balance, output-cap formulas, region selection, recent-messages quoting, tool-result pruning, and config validation for HarnessX."
+
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-llm = { path = "../harness-llm" }
+harness-settings = { path = "../harness-settings" }

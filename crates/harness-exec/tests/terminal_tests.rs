@@ -1360,3 +1360,352 @@ fn unix_pty_bash_scrollback_truncation_and_exit_status() {
         },
     );
 }
+
+// ---------------------------------------------------------------------------
+// M2-020 tests: batch8 Advisory A3 & A5 regression coverage
+// ---------------------------------------------------------------------------
+
+#[test]
+fn advisory_a3_spawn_merges_caller_and_pending_abort_for_dispose_and_caller_cancel() {
+    run_with_timeout(
+        "advisory_a3_spawn_merges_caller_and_pending_abort_for_dispose_and_caller_cancel",
+        Duration::from_secs(10),
+        || {
+            // Helper registering a backend whose `spawn` blocks polling `spec.abort`.
+            let make_polling_backend = |entered_tx: mpsc::Sender<()>,
+                                        observed_abort: Arc<AtomicBool>| {
+                Arc::new(StubBackend::with_hook("poll-abort", move |spec| {
+                    let _ = entered_tx.send(());
+                    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+                    while std::time::Instant::now() < deadline {
+                        if spec
+                            .abort
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                        {
+                            observed_abort.store(true, Ordering::SeqCst);
+                            return Err(TerminalError::aborted(
+                                "backend observed merged abort",
+                                "test::poll-abort",
+                            ));
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(Arc::new(StubSession::new()))
+                }))
+            };
+
+            // 1. dispose_owner interrupts spawn EVEN WHEN caller passed an un-aborted flag,
+            //    and does not mutate the caller's flag.
+            {
+                let svc = Arc::new(TerminalSessionService::new());
+                let owner = TerminalOwnerId::new("owner-a3-dispose").unwrap();
+                svc.register_owner(owner.clone()).unwrap();
+
+                let (entered_tx, entered_rx) = mpsc::channel();
+                let observed_abort = Arc::new(AtomicBool::new(false));
+                svc.register_backend(make_polling_backend(
+                    entered_tx,
+                    Arc::clone(&observed_abort),
+                ))
+                .unwrap();
+
+                let caller_flag = Arc::new(AtomicBool::new(false));
+                let svc_spawn = Arc::clone(&svc);
+                let owner_spawn = owner.clone();
+                let caller_for_spawn = Arc::clone(&caller_flag);
+                let spawn_handle = thread::spawn(move || {
+                    svc_spawn.spawn(
+                        &owner_spawn,
+                        TerminalSpawnRequest::new("poll-abort"),
+                        Some(caller_for_spawn),
+                    )
+                });
+
+                entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("backend entered spawn");
+
+                svc.dispose_owner(&owner).unwrap();
+                let err = spawn_handle.join().unwrap().unwrap_err();
+                assert!(
+                    observed_abort.load(Ordering::SeqCst),
+                    "backend must observe spec.abort flip on dispose_owner even when caller passed a separate flag"
+                );
+                assert!(
+                    !caller_flag.load(Ordering::SeqCst),
+                    "dispose_owner must not mutate the caller's abort flag"
+                );
+                assert_eq!(err.terminal_code(), Some(TerminalErrorCode::OwnerNotLive));
+
+                Arc::try_unwrap(svc).ok().unwrap().close().unwrap();
+            }
+
+            // 2. dispose_owner interrupts spawn when caller passed `None` (pure pending.abort path).
+            {
+                let svc = Arc::new(TerminalSessionService::new());
+                let owner = TerminalOwnerId::new("owner-a3-dispose-none").unwrap();
+                svc.register_owner(owner.clone()).unwrap();
+
+                let (entered_tx, entered_rx) = mpsc::channel();
+                let observed_abort = Arc::new(AtomicBool::new(false));
+                svc.register_backend(make_polling_backend(
+                    entered_tx,
+                    Arc::clone(&observed_abort),
+                ))
+                .unwrap();
+
+                let svc_spawn = Arc::clone(&svc);
+                let owner_spawn = owner.clone();
+                let spawn_handle = thread::spawn(move || {
+                    svc_spawn.spawn(&owner_spawn, TerminalSpawnRequest::new("poll-abort"), None)
+                });
+
+                entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("backend entered spawn");
+
+                svc.dispose_owner(&owner).unwrap();
+                let err = spawn_handle.join().unwrap().unwrap_err();
+                assert!(
+                    observed_abort.load(Ordering::SeqCst),
+                    "backend must observe spec.abort flip on dispose_owner when caller passed None"
+                );
+                assert_eq!(err.terminal_code(), Some(TerminalErrorCode::OwnerNotLive));
+
+                Arc::try_unwrap(svc).ok().unwrap().close().unwrap();
+            }
+
+            // 3. External caller abort interrupts an in-flight spawn via the merged spec.abort.
+            {
+                let svc = Arc::new(TerminalSessionService::new());
+                let owner = TerminalOwnerId::new("owner-a3-caller").unwrap();
+                svc.register_owner(owner.clone()).unwrap();
+
+                let (entered_tx, entered_rx) = mpsc::channel();
+                let observed_abort = Arc::new(AtomicBool::new(false));
+                svc.register_backend(make_polling_backend(
+                    entered_tx,
+                    Arc::clone(&observed_abort),
+                ))
+                .unwrap();
+
+                let caller_flag = Arc::new(AtomicBool::new(false));
+                let svc_spawn = Arc::clone(&svc);
+                let owner_spawn = owner.clone();
+                let caller_for_spawn = Arc::clone(&caller_flag);
+                let spawn_handle = thread::spawn(move || {
+                    svc_spawn.spawn(
+                        &owner_spawn,
+                        TerminalSpawnRequest::new("poll-abort"),
+                        Some(caller_for_spawn),
+                    )
+                });
+
+                entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("backend entered spawn");
+
+                caller_flag.store(true, Ordering::SeqCst);
+                let err = spawn_handle.join().unwrap().unwrap_err();
+                assert!(
+                    observed_abort.load(Ordering::SeqCst),
+                    "backend must observe spec.abort flip when caller aborts mid-spawn"
+                );
+                assert_eq!(err.code, TerminalErrorKind::Aborted);
+
+                Arc::try_unwrap(svc).ok().unwrap().close().unwrap();
+            }
+        },
+    );
+}
+
+struct BlockingSendSession {
+    entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+    release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    fail_next: AtomicBool,
+}
+
+impl BlockingSendSession {
+    fn new(entered_tx: mpsc::Sender<()>, release_rx: mpsc::Receiver<()>) -> Self {
+        Self {
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            fail_next: AtomicBool::new(false),
+        }
+    }
+}
+
+impl TerminalBackendSession for BlockingSendSession {
+    fn motd(&self) -> &str {
+        "blocking-send ready"
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(456)
+    }
+
+    fn start_send(
+        &self,
+        _request: TerminalSendRequest,
+    ) -> Result<Arc<dyn TerminalSendOperation>, TerminalError> {
+        if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self.release_rx.lock().unwrap().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(TerminalError::io_error(
+                "simulated start_send failure",
+                "successful backend start_send",
+                "injected backend error",
+                "test::BlockingSendSession::start_send",
+                "retry send",
+            ));
+        }
+        let op = Arc::new(StubSendOp::pending());
+        op.settle_ok("blocking-send done");
+        Ok(op)
+    }
+
+    fn read(&self, _request: TerminalReadRequest) -> Result<TerminalReadResult, TerminalError> {
+        Ok(TerminalReadResult {
+            text: "ok".to_owned(),
+            total_lines: 1,
+            line_begin: 0,
+            line_end: 1,
+            truncated: false,
+        })
+    }
+
+    fn signal(&self, _signal: TerminalSignal) -> Result<TerminalSignalResult, TerminalError> {
+        Ok(TerminalSignalResult {
+            delivered: true,
+            target_pgid: 456,
+        })
+    }
+
+    fn status(&self) -> TerminalSessionStatus {
+        TerminalSessionStatus::Running
+    }
+
+    fn close_session(&self, _reason: &str) -> Result<(), TerminalError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn advisory_a5_start_send_releases_registry_lock_for_other_sessions() {
+    run_with_timeout(
+        "advisory_a5_start_send_releases_registry_lock_for_other_sessions",
+        Duration::from_secs(10),
+        || {
+            let svc = Arc::new(TerminalSessionService::new());
+            let owner = TerminalOwnerId::new("owner-a5").unwrap();
+            svc.register_owner(owner.clone()).unwrap();
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let slow_sess = Arc::new(BlockingSendSession::new(entered_tx, release_rx));
+            let slow_sess_for_hook = Arc::clone(&slow_sess);
+            svc.register_backend(Arc::new(StubBackend::with_hook("slow-send", move |_| {
+                Ok(slow_sess_for_hook.clone())
+            })))
+            .unwrap();
+            svc.register_backend(Arc::new(StubBackend::new("fast-send")))
+                .unwrap();
+
+            let slow_spawned = svc
+                .spawn(&owner, TerminalSpawnRequest::new("slow-send"), None)
+                .unwrap();
+            let fast_spawned = svc
+                .spawn(&owner, TerminalSpawnRequest::new("fast-send"), None)
+                .unwrap();
+
+            let svc_t = Arc::clone(&svc);
+            let owner_t = owner.clone();
+            let slow_id_t = slow_spawned.session_id.clone();
+            let slow_thread = thread::spawn(move || {
+                svc_t.start_send(
+                    &owner_t,
+                    &slow_id_t,
+                    TerminalSendRequest::new("echo slow", true),
+                )
+            });
+
+            // Wait until `slow_sess.start_send` is actively blocking inside the backend.
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("slow backend entered start_send");
+
+            // Unrelated registry operations MUST proceed immediately while `slow_sess.start_send`
+            // is blocked (proving `self.state` lock was released before invoking backend).
+            assert_eq!(svc.list(&owner).len(), 2);
+            assert_eq!(
+                svc.read(
+                    &owner,
+                    &fast_spawned.session_id,
+                    TerminalReadRequest::default(),
+                )
+                .unwrap()
+                .text,
+                "0:0"
+            );
+            assert!(
+                svc.signal(&owner, &fast_spawned.session_id, TerminalSignal::SigInt)
+                    .unwrap()
+                    .delivered
+            );
+            let fast_op = svc
+                .start_send(
+                    &owner,
+                    &fast_spawned.session_id,
+                    TerminalSendRequest::new("echo fast", true),
+                )
+                .unwrap();
+            assert!(fast_op.cancel());
+            let _ = fast_op.wait().unwrap();
+
+            // A concurrent `start_send` on the SAME slow session MUST immediately fail with
+            // SEND_ACTIVE (proving atomic per-session ActiveSendSlot::Starting reservation).
+            let dup_err = svc
+                .start_send(
+                    &owner,
+                    &slow_spawned.session_id,
+                    TerminalSendRequest::new("echo concurrent", true),
+                )
+                .err()
+                .expect("duplicate start_send on same session must fail with SEND_ACTIVE");
+            assert_eq!(dup_err.terminal_code(), Some(TerminalErrorCode::SendActive));
+
+            // Release the blocked backend and verify the original send settles cleanly.
+            release_tx.send(()).unwrap();
+            let slow_op = slow_thread.join().unwrap().unwrap();
+            assert_eq!(slow_op.wait().unwrap().viewport, "blocking-send done");
+
+            // Verify error rollback clears `ActiveSendSlot::Starting` so a retry succeeds.
+            slow_sess.fail_next.store(true, Ordering::SeqCst);
+            let injected_err = svc
+                .start_send(
+                    &owner,
+                    &slow_spawned.session_id,
+                    TerminalSendRequest::new("echo fail", true),
+                )
+                .err()
+                .expect("injected backend failure");
+            assert_eq!(injected_err.code, TerminalErrorKind::IoError);
+
+            let retry_op = svc
+                .start_send(
+                    &owner,
+                    &slow_spawned.session_id,
+                    TerminalSendRequest::new("echo retry", true),
+                )
+                .unwrap();
+            assert_eq!(retry_op.wait().unwrap().viewport, "blocking-send done");
+
+            Arc::try_unwrap(svc).ok().unwrap().close().unwrap();
+        },
+    );
+}

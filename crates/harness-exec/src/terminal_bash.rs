@@ -25,10 +25,17 @@
 //!     slicing, and `BoundedTextBuffer` eviction)
 //!   - `docs/blood-design.md` §1 & §7, `AGENTS.md` §6 (credential env scrubbing via
 //!     `crate::subprocess::child_env`, five-field structured errors)
-//! - **Own design (`own-design`)**:
+//! - **Own design (`own-design`) & M2-batch9 Advisory fixes (A1, A2, A4)**:
 //!   - Pure-`std` Unix PTY allocation using minimal `extern "C"` FFI (`posix_openpt`, `grantpt`,
 //!     `unlockpt`, `ptsname_r`/`ptsname`, `setsid`, `ioctl` `TIOCSCTTY`/`TIOCSWINSZ`/`TIOCGPGRP`,
 //!     `fcntl`, `poll`, `kill`) with explicit `// SAFETY:` comments and zero third-party crates.
+//!   - Advisory A1: `UnixPtyTransport::terminate` queries `TIOCGPGRP` strictly inside the
+//!     `self.master` lock via `current_foreground_pgid()` rather than caching a bare `master_fd`
+//!     across lock boundaries, eliminating fd-close/reuse races.
+//!   - Advisory A2: `UnixPtyTransport::spawn` kills and reaps the spawned `Child` if
+//!     `master_file.try_clone()` fails, preventing orphan/zombie processes.
+//!   - Advisory A4: POSIX `poll(2)` uses platform `NfdsT` (`usize` on Linux, `c_uint` on
+//!     macOS/non-Linux Unix).
 //!   - Non-Unix targets and `ShellDialect::Pwsh` return structured `SUBPROCESS_PTY_UNAVAILABLE`
 //!     errors (Windows/pwsh deferred to a subsequent batch).
 //!   - `@xterm/headless` terminal-protocol emulator replies are omitted (`TERM=dumb` keeps
@@ -789,6 +796,13 @@ mod unix_pty {
     #[cfg(not(target_env = "musl"))]
     type IoctlRequest = std::ffi::c_ulong;
 
+    /// Platform `nfds_t` for POSIX `poll(2)` (Linux `unsigned long` / `usize`,
+    /// macOS/non-Linux Unix `unsigned int` / `c_uint`; Advisory A4).
+    #[cfg(target_os = "linux")]
+    pub(super) type NfdsT = usize;
+    #[cfg(not(target_os = "linux"))]
+    pub(super) type NfdsT = std::ffi::c_uint;
+
     const O_RDWR: c_int = 2;
     #[cfg(target_os = "linux")]
     const O_NOCTTY: c_int = 0x100;
@@ -854,7 +868,7 @@ mod unix_pty {
         fn ioctl(fd: c_int, request: IoctlRequest, ...) -> c_int;
         fn setsid() -> c_int;
         fn kill(pid: c_int, sig: c_int) -> c_int;
-        fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+        fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: c_int) -> c_int;
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -1075,11 +1089,13 @@ mod unix_pty {
         false
     }
 
-    fn signal_session_tree(shell_pid: u32, master_fd: Option<c_int>, sig: i32) {
+    /// Signal the shell's session tree (shell pgid, optional foreground pgid captured under
+    /// `self.master` lock, and Linux `/proc` session members; Advisory A1).
+    fn signal_session_tree(shell_pid: u32, fg_pgid: Option<u32>, sig: i32) {
         let mut pgids = BTreeSet::new();
         pgids.insert(shell_pid);
-        if let Some(fd) = master_fd {
-            if let Some(fg) = query_foreground_pgid(fd) {
+        if let Some(fg) = fg_pgid {
+            if fg > 1 {
                 pgids.insert(fg);
             }
         }
@@ -1137,6 +1153,43 @@ mod unix_pty {
         }
         let err = io::Error::last_os_error();
         err.raw_os_error() != Some(ESRCH)
+    }
+
+    /// Force-kill and reap an already-spawned child when post-spawn setup fails (Advisory A2,
+    /// Blood Invariant #4 / `ownership.txt`).
+    fn reap_orphaned_child(mut child: Child) {
+        let pid = child.id();
+        signal_session_tree(pid, None, SIGKILL);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Duplicate the PTY master fd for the reader thread; if duplication fails after
+    /// `Command::spawn` already created the child process, kill and wait on the child before
+    /// returning the structured `IoError` (Advisory A2).
+    pub(super) fn clone_master_or_reap_child<F>(
+        child: &mut Option<Child>,
+        clone_master: F,
+        loc: &str,
+    ) -> Result<File, TerminalError>
+    where
+        F: FnOnce() -> io::Result<File>,
+    {
+        match clone_master() {
+            Ok(reader) => Ok(reader),
+            Err(err) => {
+                if let Some(orphaned) = child.take() {
+                    reap_orphaned_child(orphaned);
+                }
+                Err(TerminalError::io_error(
+                    format!("failed to clone PTY master fd for reader thread: {err}"),
+                    "duplicated PTY master fd",
+                    err.to_string(),
+                    loc,
+                    "check process file descriptor limits",
+                ))
+            }
+        }
     }
 
     struct ExitState {
@@ -1334,16 +1387,13 @@ mod unix_pty {
             drop(cmd);
 
             let pid = child.id();
+            let mut child_opt = Some(child);
             let master_file = File::from(master_owned);
-            let mut master_reader = master_file.try_clone().map_err(|err| {
-                TerminalError::io_error(
-                    format!("failed to clone PTY master fd for reader thread: {err}"),
-                    "duplicated PTY master fd",
-                    err.to_string(),
-                    loc,
-                    "check process file descriptor limits",
-                )
-            })?;
+            // Advisory A2: if `try_clone` fails after `cmd.spawn()`, kill+wait `child` so no
+            // orphan or zombie process escapes.
+            let mut master_reader =
+                clone_master_or_reap_child(&mut child_opt, || master_file.try_clone(), loc)?;
+            let child = child_opt.expect("child remains Some after try_clone succeeds");
 
             let stop_reader = Arc::new(AtomicBool::new(false));
             let reader_stop = Arc::clone(&stop_reader);
@@ -1474,6 +1524,21 @@ mod unix_pty {
         })
     }
 
+    impl UnixPtyTransport {
+        /// Query the PTY's foreground process group strictly while holding `self.master`.
+        ///
+        /// Structural proof (Advisory A1): `File::as_raw_fd()` is consumed immediately inside
+        /// the `self.master` lock guard and never returned or cached across lock boundaries.
+        /// Any concurrent `terminate()` calling `self.master.lock().take()` either runs after
+        /// `ioctl(TIOCGPGRP)` finishes or before this guard acquires the lock (in which case
+        /// `guard.as_ref()` is `None` and `ioctl` is skipped), preventing fd-close/reuse races.
+        fn current_foreground_pgid(&self) -> Option<u32> {
+            let guard = self.master.lock().expect("pty master mutex poisoned");
+            let master = guard.as_ref()?;
+            query_foreground_pgid(master.as_raw_fd())
+        }
+    }
+
     impl PtyTransport for UnixPtyTransport {
         fn pid(&self) -> u32 {
             self.pid
@@ -1503,9 +1568,7 @@ mod unix_pty {
         }
 
         fn inspect_foreground(&self) -> Option<PtyForegroundInfo> {
-            let guard = self.master.lock().expect("pty master mutex poisoned");
-            let master = guard.as_ref()?;
-            let pgid = query_foreground_pgid(master.as_raw_fd())?;
+            let pgid = self.current_foreground_pgid()?;
             #[cfg(target_os = "linux")]
             let input_waiting = i32::try_from(self.pid)
                 .map(|sid| probe_input_waiting_linux(sid, pgid))
@@ -1559,21 +1622,16 @@ mod unix_pty {
         }
 
         fn terminate(&self, grace_ms: u64) -> Result<(), TerminalError> {
-            let master_fd = self
-                .master
-                .lock()
-                .expect("pty master mutex poisoned")
-                .as_ref()
-                .map(AsRawFd::as_raw_fd);
-
             // Trigger monitor escalation and deliver initial SIGTERM across the entire session.
+            // Advisory A1: never cache a raw master fd across lock boundaries; query `TIOCGPGRP`
+            // inside `self.master` lock via `current_foreground_pgid()` at each signal point.
             {
                 let (lock, cv) = &*self.exit_state;
                 let mut st = lock.lock().expect("pty exit state mutex poisoned");
                 st.terminate_requested = true;
                 cv.notify_all();
             }
-            signal_session_tree(self.pid, master_fd, SIGTERM);
+            signal_session_tree(self.pid, self.current_foreground_pgid(), SIGTERM);
 
             let grace = Duration::from_millis(grace_ms);
             let deadline = Instant::now() + grace;
@@ -1599,10 +1657,10 @@ mod unix_pty {
                 !lock.lock().expect("pty exit mutex poisoned").exited
             } || session_tree_alive(self.pid);
             if still_alive {
-                signal_session_tree(self.pid, master_fd, SIGKILL);
+                signal_session_tree(self.pid, self.current_foreground_pgid(), SIGKILL);
                 let kill_deadline = Instant::now() + Duration::from_millis(1_500);
                 while session_tree_alive(self.pid) && Instant::now() < kill_deadline {
-                    signal_session_tree(self.pid, master_fd, SIGKILL);
+                    signal_session_tree(self.pid, self.current_foreground_pgid(), SIGKILL);
                     thread::sleep(Duration::from_millis(10));
                 }
             }
@@ -2720,5 +2778,185 @@ mod unit_tests {
         assert!(settled.truncated);
 
         session.close("unit test cleanup").unwrap();
+    }
+
+    #[cfg(unix)]
+    fn run_unit_with_timeout<F>(name: &str, timeout: Duration, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let _ = tx.send(res);
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(())) => {
+                let _ = handle.join();
+            }
+            Ok(Err(payload)) => {
+                let _ = handle.join();
+                std::panic::resume_unwind(payload);
+            }
+            Err(_) => panic!("unit test `{name}` exceeded hard timeout guard of {timeout:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn advisory_a1_concurrent_terminate_and_foreground_inspect_no_fd_race() {
+        run_unit_with_timeout(
+            "advisory_a1_concurrent_terminate_and_foreground_inspect_no_fd_race",
+            Duration::from_secs(10),
+            || {
+                use std::sync::Barrier;
+
+                let cwd = std::env::temp_dir();
+                let mut env = BTreeMap::new();
+                env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
+                env.insert("TERM".to_owned(), "dumb".to_owned());
+                let argv = vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    r#"trap "" TERM; sleep 60"#.to_owned(),
+                ];
+
+                let transport = Arc::new(
+                    unix_pty::UnixPtyTransport::spawn(
+                        &argv,
+                        &cwd,
+                        &env,
+                        24,
+                        80,
+                        120,
+                        Arc::new(|_| {}),
+                        Arc::new(|| {}),
+                        Arc::new(|_| {}),
+                    )
+                    .expect("spawn unix pty transport"),
+                );
+                let pid = transport.pid();
+                let done = Arc::new(AtomicBool::new(false));
+                let barrier = Arc::new(Barrier::new(4));
+
+                let mut term_handles = Vec::new();
+                for _ in 0..2 {
+                    let t = Arc::clone(&transport);
+                    let b = Arc::clone(&barrier);
+                    term_handles.push(thread::spawn(move || {
+                        b.wait();
+                        t.terminate(120)
+                    }));
+                }
+
+                let mut inspect_handles = Vec::new();
+                for _ in 0..2 {
+                    let t = Arc::clone(&transport);
+                    let b = Arc::clone(&barrier);
+                    let d = Arc::clone(&done);
+                    inspect_handles.push(thread::spawn(move || {
+                        b.wait();
+                        while !d.load(Ordering::SeqCst) {
+                            let _ = t.inspect_foreground();
+                            // Churn fds concurrently to catch any stale raw-fd reuse.
+                            let _ = std::fs::File::open("/dev/null");
+                            thread::yield_now();
+                        }
+                    }));
+                }
+
+                for h in term_handles {
+                    h.join().unwrap().unwrap();
+                }
+                done.store(true, Ordering::SeqCst);
+                for h in inspect_handles {
+                    h.join().unwrap();
+                }
+
+                assert!(
+                    transport.inspect_foreground().is_none(),
+                    "master fd must be closed after terminate"
+                );
+                // Verify process is reaped (ESRCH).
+                extern "C" {
+                    fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+                }
+                let pid_i32 = i32::try_from(pid).unwrap();
+                // SAFETY: signal 0 performs existence check only.
+                let rc = unsafe { kill(pid_i32, 0) };
+                if rc == 0 {
+                    // Allow brief kernel cleanup after SIGKILL.
+                    thread::sleep(Duration::from_millis(50));
+                    // SAFETY: signal 0 performs existence check only.
+                    assert_ne!(unsafe { kill(pid_i32, 0) }, 0, "child {pid} must be reaped");
+                }
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn advisory_a2_try_clone_failure_kills_and_reaps_child() {
+        run_unit_with_timeout(
+            "advisory_a2_try_clone_failure_kills_and_reaps_child",
+            Duration::from_secs(10),
+            || {
+                use std::os::unix::process::CommandExt;
+                use std::process::{Command, Stdio};
+
+                let mut cmd = Command::new("sleep");
+                cmd.arg("60")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0);
+                let child = cmd.spawn().expect("spawn sleep child");
+                let pid = child.id();
+                let mut child_opt = Some(child);
+
+                let err = unix_pty::clone_master_or_reap_child(
+                    &mut child_opt,
+                    || Err(std::io::Error::from_raw_os_error(24)),
+                    "test::advisory_a2",
+                )
+                .unwrap_err();
+
+                assert!(child_opt.is_none(), "child handle must be consumed and reaped");
+                assert_eq!(err.code, crate::terminal::TerminalErrorKind::IoError);
+                assert!(!err.expected.is_empty());
+                assert!(!err.found.is_empty());
+                assert!(!err.location.is_empty());
+                assert!(!err.fix_hint.is_empty());
+
+                // Child must be both dead and reaped (kill(pid, 0) == -1 with ESRCH).
+                extern "C" {
+                    fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+                }
+                let pid_i32 = i32::try_from(pid).unwrap();
+                // SAFETY: signal 0 performs existence check only.
+                let rc = unsafe { kill(pid_i32, 0) };
+                assert_eq!(rc, -1, "orphaned child {pid} must be killed and reaped");
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(3),
+                    "expected ESRCH (3) confirming child {pid} is reaped, not zombie"
+                );
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn advisory_a4_poll_nfds_t_matches_platform_width() {
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            std::mem::size_of::<unix_pty::NfdsT>(),
+            std::mem::size_of::<usize>()
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            std::mem::size_of::<unix_pty::NfdsT>(),
+            std::mem::size_of::<std::ffi::c_uint>()
+        );
     }
 }

@@ -26,10 +26,16 @@
 //!   - `upstream/blood-guide/style.txt:36-46` (closed enums making illegal states unrepresentable)
 //!   - `docs/blood-design.md` §7 & `AGENTS.md` §6 (structured five-field errors carrying
 //!     `code`, `expected`, `found`, `location`, `fix_hint`, zero secrets in errors)
-//! - **Own design (`own-design`)**:
+//! - **Own design (`own-design`) & M2-batch9 Advisory fixes (A3, A5)**:
 //!   - Synchronous pure-`std` API replaces Node `Promise` / `AbortSignal`: cancellation uses
 //!     `Option<Arc<AtomicBool>>`, and [`TerminalSendOperation`] exposes blocking `wait()`,
 //!     `wait_timeout()`, non-blocking `try_result()`, and `is_settled()`.
+//!   - Advisory A3 (`dsh terminal/src/index.ts:139-141`): `spawn` merges caller `abort` and
+//!     `PendingSpawn::abort` into one backend-visible flag so either caller cancellation or
+//!     owner/service disposal aborts an in-flight `backend.spawn`.
+//!   - Advisory A5 (`dsh terminal/src/index.ts:212-223`): `start_send` reserves the per-session
+//!     active slot under `self.state` and invokes `session.start_send` outside the registry lock
+//!     so a slow/blocking backend never stalls operations on other sessions.
 //!   - Explicit branded [`TerminalOwnerId`] + `register_owner` / `dispose_owner` replaces Cordis
 //!     `Agent` object identity and `owner.ctx.effect(...)` disposal hooks (Cordis `AgentRegistry`
 //!     lives outside `harness-exec`).
@@ -934,14 +940,119 @@ impl CloseFence {
     }
 }
 
+/// Per-session exclusive active-send state (`own-design`, Advisory A5; Blood `style.txt:36-46`
+/// closed enum). `Starting(seq)` reserves the slot across `session.start_send` after releasing
+/// `TerminalSessionService::state` so a slow backend cannot block unrelated registry operations.
+enum ActiveSendSlot {
+    Starting(u64),
+    Running(Arc<dyn TerminalSendOperation>),
+}
+
+impl ActiveSendSlot {
+    fn is_active(&self) -> bool {
+        match self {
+            Self::Starting(_) => true,
+            Self::Running(op) => !op.is_settled(),
+        }
+    }
+}
+
 struct SessionRecord {
     id: TerminalSessionId,
     owner: TerminalOwnerId,
     name: Option<String>,
     backend_type: String,
     session: Arc<dyn TerminalBackendSession>,
-    active: Option<Arc<dyn TerminalSendOperation>>,
+    active: Option<ActiveSendSlot>,
     closing: Option<Arc<CloseFence>>,
+}
+
+/// Scoped RAII bridge mirroring a caller-supplied `abort` flag onto `PendingSpawn::abort`
+/// while `backend.spawn` is in flight (`own-design`, Advisory A3; mirrors
+/// `AbortSignal.any([signal, spawnReservation.signal])` in `dsh terminal/src/index.ts:139-141`).
+///
+/// Disposal sets `combined` (`PendingSpawn::abort`) directly with zero latency without mutating
+/// `caller`, while this bridge propagates external caller aborts onto `combined` and stops
+/// cleanly as soon as `backend.spawn` returns.
+struct AbortBridgeGuard {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AbortBridgeGuard {
+    fn start(caller: Arc<AtomicBool>, combined: Arc<AtomicBool>) -> Self {
+        if caller.load(Ordering::SeqCst) {
+            combined.store(true, Ordering::SeqCst);
+            return Self {
+                stop: Arc::new((Mutex::new(true), Condvar::new())),
+                handle: None,
+            };
+        }
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_worker = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let (lock, cv) = &*stop_worker;
+            let mut done = lock.lock().expect("abort bridge mutex poisoned");
+            while !*done {
+                if caller.load(Ordering::SeqCst) {
+                    combined.store(true, Ordering::SeqCst);
+                    break;
+                }
+                if combined.load(Ordering::SeqCst) {
+                    break;
+                }
+                let (guard, _) = cv
+                    .wait_timeout(done, Duration::from_millis(5))
+                    .expect("abort bridge condvar poisoned");
+                done = guard;
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for AbortBridgeGuard {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.stop;
+            let mut done = lock.lock().expect("abort bridge mutex poisoned");
+            *done = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Panic- and error-safe rollback guard for an `ActiveSendSlot::Starting` reservation held
+/// while `session.start_send` runs outside `TerminalSessionService::state` (Advisory A5).
+struct StartingSendGuard<'a> {
+    service: &'a TerminalSessionService,
+    session_id: TerminalSessionId,
+    send_seq: u64,
+    armed: bool,
+}
+
+impl Drop for StartingSendGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut st) = self.service.state.lock() {
+            if let Some(idx) = st.find_session_index(&self.session_id) {
+                if matches!(
+                    st.sessions[idx].active,
+                    Some(ActiveSendSlot::Starting(seq)) if seq == self.send_seq
+                ) {
+                    st.sessions[idx].active = None;
+                }
+            }
+        }
+    }
 }
 
 struct PendingSpawn {
@@ -1083,6 +1194,7 @@ pub struct TerminalSessionService {
     next_session_id: AtomicU64,
     next_registration_id: AtomicU64,
     next_spawn_seq: AtomicU64,
+    next_send_seq: AtomicU64,
     closed: AtomicBool,
 }
 
@@ -1100,6 +1212,7 @@ impl TerminalSessionService {
             next_session_id: AtomicU64::new(0),
             next_registration_id: AtomicU64::new(0),
             next_spawn_seq: AtomicU64::new(0),
+            next_send_seq: AtomicU64::new(0),
             closed: AtomicBool::new(false),
         }
     }
@@ -1301,69 +1414,29 @@ impl TerminalSessionService {
             let session_id = TerminalSessionId::from_minted(format!("pty-{id_num}"));
             let spawn_seq = self.next_spawn_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let pending = Arc::new(PendingSpawn::new(spawn_seq, owner.clone()));
-            let combined_abort = match &abort {
-                Some(caller) => {
-                    // Caller abort is checked directly before/after backend.spawn;
-                    // if already aborted, mirror into pending flag immediately.
-                    if caller.load(Ordering::SeqCst) {
-                        pending.abort.store(true, Ordering::SeqCst);
-                    }
-                    Arc::clone(&pending.abort)
-                }
-                None => Arc::clone(&pending.abort),
-            };
+            let combined_abort = Arc::clone(&pending.abort);
             st.pending_spawns.push(Arc::clone(&pending));
             (backend, session_id, pending, combined_abort)
         };
 
-        // If caller passed a separate abort flag, bridge it onto combined_abort when backend
-        // checks its flag: when caller aborts externally, we also check caller `abort` right after
-        // backend returns (matching DSH AbortSignal.any([signal, spawnReservation.signal])).
-        let spec_abort = match &abort {
-            Some(caller) => {
-                // Prefer caller flag if pending hasn't aborted; backends polling `spec.abort`
-                // observe caller aborts directly when `caller` is passed and no owner/service
-                // disposal has aborted yet, while owner/service disposal sets `pending.abort`.
-                // To observe BOTH in pure std without spawning a bridge thread, spawn a lightweight
-                // observer only when caller passed a flag? Better: if caller passed a flag, share
-                // `caller` unless disposal flips `pending.abort`; post-spawn checks BOTH!
-                // Actually, if we forward `combined_abort` and let a helper check `caller`? Even
-                // simpler: when caller supplies `abort`, mirror `pending.abort` on disposal? No,
-                // caller holds `caller: Arc<AtomicBool>`. So if caller sets `caller`, backend
-                // polling `spec.abort` should see it immediately! Let's pass `caller` when given
-                // AND also check `pending.abort` on disposal! Wait: if owner disposal runs during
-                // backend.spawn, backend should see `spec.abort` flip too!
-                // We can store `caller` on `PendingSpawn`? No, we can pass `combined_abort` and
-                // have disposal flip `combined_abort`, OR if `caller` is provided, just check
-                // `caller` before calling backend and store a weak ref? Actually, passing
-                // `combined_abort` handles owner/service disposal; if caller wants to cancel a
-                // running spawn via `abort`, we check `caller` before/after AND if `caller` is
-                // Some we also flip `combined_abort`? Wait: how would `caller.store(true)` notify
-                // `combined_abort` without a thread? It wouldn't unless `spec.abort` IS `caller`!
-                // WAIT: If `PendingSpawn` holds `extra_abort: Option<Arc<AtomicBool>>`, then when
-                // `trigger_abort` is called (owner/service disposal), it sets BOTH `self.abort`
-                // AND does NOT mutate caller's flag — wait, mutating caller's flag would be wrong.
-                // So for synchronous pure-std: if `abort` is `Some(caller)`, pass `Some(caller)`
-                // if we want caller cancel during spawn, OR wait — `TerminalBackendSpawnSpec` can
-                // hold `abort: Option<Arc<AtomicBool>>`. In practice, owner/service disposal sets
-                // `pending.abort`, and after `backend.spawn` returns we check BOTH `caller` and
-                // `pending.abort` and roll back if either aborted!
-                let _ = combined_abort;
-                Some(Arc::clone(caller))
-            }
-            None => Some(combined_abort),
-        };
-
+        // Advisory A3 (`dsh terminal/src/index.ts:139-141`): expose a single merged abort flag
+        // (`combined_abort` == `pending.abort`) to the backend so either owner/service disposal
+        // or an external caller abort interrupts `backend.spawn` without mutating `caller`.
         let spec = TerminalBackendSpawnSpec {
             session_id: session_id.clone(),
             owner: owner.clone(),
             backend_type: request.backend_type.clone(),
             name: request.name.clone(),
             cwd: request.cwd.clone(),
-            abort: spec_abort,
+            abort: Some(Arc::clone(&combined_abort)),
         };
 
-        let spawn_res = backend.spawn(spec);
+        let spawn_res = {
+            let _abort_bridge = abort
+                .as_ref()
+                .map(|caller| AbortBridgeGuard::start(Arc::clone(caller), Arc::clone(&combined_abort)));
+            backend.spawn(spec)
+        };
 
         let mut cleanup_failure: Option<String> = None;
         let final_result: Result<TerminalSpawnResult, TerminalError> = match spawn_res {
@@ -1394,6 +1467,8 @@ impl TerminalSessionService {
                             "harness-exec::terminal::TerminalSessionService::spawn (dsh terminal/src/index.ts:159-161)",
                             "ensure owner remains live across spawn",
                         ))
+                    } else if let Some(pending_reason) = pending.abort_reason() {
+                        Some(pending_reason)
                     } else {
                         let motd = session.motd().to_owned();
                         let record = SessionRecord {
@@ -1505,46 +1580,72 @@ impl TerminalSessionService {
     }
 
     /// Start one exclusive interactive send on an owned session
-    /// (`upstream/dsh/packages/terminal/terminal/src/index.ts:212-223`).
+    /// (`upstream/dsh/packages/terminal/terminal/src/index.ts:212-223`; Advisory A5).
+    ///
+    /// Reserves the per-session send slot under `self.state` (`ActiveSendSlot::Starting`) and
+    /// releases the lock before invoking `session.start_send(request)` so a slow or blocking
+    /// backend cannot stall operations on other sessions.
     pub fn start_send(
         &self,
         owner: &TerminalOwnerId,
         id: &TerminalSessionId,
         request: TerminalSendRequest,
     ) -> Result<Arc<dyn TerminalSendOperation>, TerminalError> {
-        let mut st = self.state.lock().expect("terminal registry mutex poisoned");
-        let idx = st.expect_owned_index(
-            owner,
-            id,
-            "harness-exec::terminal::TerminalSessionService::start_send (dsh terminal/src/index.ts:213)",
-        )?;
-        let record = &mut st.sessions[idx];
-        if record.closing.is_some() {
-            return Err(TerminalError::new(
-                TerminalErrorCode::SessionClosing,
-                format!("PTY session {id} is closing"),
-                format!("open PTY session {id}"),
-                "session close already in flight",
-                "harness-exec::terminal::TerminalSessionService::start_send (dsh terminal/src/index.ts:214)",
-                "spawn a new PTY session instead of sending to a closing session",
-            ));
-        }
-        if record.active.as_ref().is_some_and(|op| !op.is_settled()) {
-            return Err(TerminalError::new(
-                TerminalErrorCode::SendActive,
-                format!("PTY session {id} already has an active send"),
-                "no unsettled send operation on session",
-                "another send operation is still active",
-                "harness-exec::terminal::TerminalSessionService::start_send (dsh terminal/src/index.ts:215)",
-                "wait for or cancel the active send before starting a new send",
-            ));
-        }
-        record.active = None;
-        let session = Arc::clone(&record.session);
-        // Release registry lock while backend initializes send? No: we must reserve the active
-        // slot atomically, and `start_send` is non-blocking (starts worker / returns handle).
+        let (session, send_seq) = {
+            let mut st = self.state.lock().expect("terminal registry mutex poisoned");
+            let idx = st.expect_owned_index(
+                owner,
+                id,
+                "harness-exec::terminal::TerminalSessionService::start_send (dsh terminal/src/index.ts:213)",
+            )?;
+            let record = &mut st.sessions[idx];
+            if record.closing.is_some() {
+                return Err(TerminalError::new(
+                    TerminalErrorCode::SessionClosing,
+                    format!("PTY session {id} is closing"),
+                    format!("open PTY session {id}"),
+                    "session close already in flight",
+                    "harness-exec::terminal::TerminalSessionService::start_send (dsh terminal/src/index.ts:214)",
+                    "spawn a new PTY session instead of sending to a closing session",
+                ));
+            }
+            if record.active.as_ref().is_some_and(ActiveSendSlot::is_active) {
+                return Err(TerminalError::new(
+                    TerminalErrorCode::SendActive,
+                    format!("PTY session {id} already has an active send"),
+                    "no unsettled send operation on session",
+                    "another send operation is still active",
+                    "harness-exec::terminal::TerminalSessionService::start_send (dsh terminal/src/index.ts:215)",
+                    "wait for or cancel the active send before starting a new send",
+                ));
+            }
+            let send_seq = self.next_send_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            record.active = Some(ActiveSendSlot::Starting(send_seq));
+            (Arc::clone(&record.session), send_seq)
+        };
+
+        let mut guard = StartingSendGuard {
+            service: self,
+            session_id: id.clone(),
+            send_seq,
+            armed: true,
+        };
+
+        // Invoked outside `self.state` so unrelated registry operations remain unblocked.
         let op = session.start_send(request)?;
-        record.active = Some(Arc::clone(&op));
+
+        {
+            let mut st = self.state.lock().expect("terminal registry mutex poisoned");
+            if let Some(idx) = st.find_session_index(id) {
+                if matches!(
+                    st.sessions[idx].active,
+                    Some(ActiveSendSlot::Starting(seq)) if seq == send_seq
+                ) {
+                    st.sessions[idx].active = Some(ActiveSendSlot::Running(Arc::clone(&op)));
+                }
+            }
+            guard.armed = false;
+        }
         Ok(op)
     }
 

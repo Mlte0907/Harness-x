@@ -1,0 +1,12 @@
+[package]
+name = "harness-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std MCP stdio JSON-RPC 2.0 client core: configuration validation, scrubbed child process transport, initialize/ping/tools-list/tools-call lifecycle, tool namespace & content projection, and explicit close(self) teardown for HarnessX."
+
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-caps = { path = "../harness-caps" }
+harness-exec = { path = "../harness-exec" }
+harness-settings = { path = "../harness-settings" }

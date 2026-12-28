@@ -9,7 +9,7 @@
 3. `docs/blood-design.md`（Blood 纪律逐条映射与状态）。
 4. `UPSTREAM.md`（当前基线与版本映射；基线之外的上游变更只进队列，不直接改代码）。
 
-当前状态（2026-12-28）：**HarnessX 0.1.0 已发版**（DSH 0.4.0rc1 锚点，M0+M1+M1.5 五批 + M2 batch1 subprocess/shell（harness-exec）+ M2 batch2 fs 文件层 + M2 batch3 fs-patch/apply_patch + M2 batch4 tool-fs-search glob/grep + M2 batch5 tool-str-replace-editor + M2 batch6 僵尸判活修复/read-image/watch + M2 batch7 fs-exec-host 路由 + M2 batch8 Advisory A1-A5 修复/terminal PTY（docs/tasks/M2-batch8.yaml），workspace 13 crates，339 测试全绿，跨进程 Cordis diff 45/45，Gemini 免费层公网冒烟通过）；基线 DSH 0.4.0rc1 @ a27af8b2 = HarnessX 0.1.0。上游源码只读参考在本地 `upstream/`（gitignore，不提交）；派单前 agy 必须读 DSH 原文件 + Blood guide 并在 lib.rs 标注出处，无出处/现编 API 打回。
+当前状态（2026-12-28）：**HarnessX 0.1.0 已发版**（DSH 0.4.0rc1 锚点，M0+M1+M1.5 五批 + M2 batch1 subprocess/shell（harness-exec）+ M2 batch2 fs 文件层 + M2 batch3 fs-patch/apply_patch + M2 batch4 tool-fs-search glob/grep + M2 batch5 tool-str-replace-editor + M2 batch6 僵尸判活修复/read-image/watch + M2 batch7 fs-exec-host 路由 + M2 batch8 Advisory A1-A5 修复/terminal PTY + M2 batch9 batch8 Advisory 修复/mcp stdio client/compaction 纯逻辑（docs/tasks/M2-batch9.yaml），workspace 15 crates，399 测试全绿，跨进程 Cordis diff 45/45，Gemini 免费层公网冒烟通过）；基线 DSH 0.4.0rc1 @ a27af8b2 = HarnessX 0.1.0。上游源码只读参考在本地 `upstream/`（gitignore，不提交）；派单前 agy 必须读 DSH 原文件 + Blood guide 并在 lib.rs 标注出处，无出处/现编 API 打回。
 
 ## 1. 分工（越界 = 打回）
 
