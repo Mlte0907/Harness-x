@@ -35,6 +35,8 @@ members = [
     "crates/harness-tmux-context",
     "crates/harness-working-directory-context",
     "crates/harness-lsp",
+    "crates/harness-session-reference",
+    "crates/harness-dev-context",
     "crates/harness-cli",
 ]
 

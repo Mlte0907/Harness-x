@@ -1,0 +1,46 @@
+# M2 第二十批 context 剩余 session-reference/harness-dev-context 纯逻辑 + batch19 Advisory 处置
+batch: M2-batch20
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "A1 登记延后: lsp-stdio host 活接线批复用 harness-exec (超时/env scrub/ETXTBSY/进程组回收) + file:// URI 叠加 harness-fs 受限根校验, 本批不做"
+  - "A2 本批采纳: AGENTS.md 状态行 batch19 标已复审放行 + batch20; 公共有界 JSON 下沉 harness-types 评估登记 (本批新代码若需 JSON 解析优先复用既有, 不新造解析器); 其余延后项 (P0 extensions guard/sandbox/evaluator, fs-sandbox, 存量 poison expect) 维持跟踪"
+remaining_after_batch:
+  - "session-reference 活接线 (会话加载/loader composition/spill 落盘) 与 harness-dev-context 活注入延后至 host 接线批"
+  - "extensions guard/sandbox/evaluator + fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁)"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖; 新 crate forbid(unsafe_code); caps=[] 默认; core 不改; 零直接 FS/Net/Process/Env/Clock IO (纯逻辑, 内容/响应由调用方注入)"
+  - "会话正文/路径不进 Debug 全文 (脱敏或仅长度); 错误结构化五字段"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/context/session-reference/src/{config,grammar,types,uri,projection,serialization,spill,index}.ts 与 tests/session-reference.spec.ts, upstream/dsh/packages/context/harness-dev-context/src/index.ts 与 tests/harness-dev-context.spec.ts, upstream/blood-guide/, crates/harness-lsp/src/lib.rs (风格)"
+cards:
+  - card_id: M2-049
+    title: "harness-session-reference 纯逻辑 (grammar/uri/projection/spill 决策)"
+    upstream_group: "packages/context/session-reference (纯逻辑子集, 活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-session-reference
+    priority: P1
+    invariants: [1, 2]
+    acceptance:
+      - "对照 grammar/types/uri/config 移植: session 引用提及解析与格式化, URI 编解码 fail-closed, 配置默认值与校验"
+      - "对照 projection/serialization/spill 移植纯逻辑: 投影/序列化形状, spill 阈值决策纯函数; 会话加载/落盘活接线延后登记"
+      - "边界: 空/超长/非 ASCII/checked/深度与数量上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+  - card_id: M2-050
+    title: "harness-dev-context 纯逻辑 (开发上下文条目组装)"
+    upstream_group: "packages/context/harness-dev-context (纯逻辑子集, 活注入延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-dev-context
+    priority: P2
+    invariants: [1, 2]
+    acceptance:
+      - "对照 src/index.ts 移植: 条目组装/格式化/预算截断纯逻辑, 输入由调用方注入"
+      - "边界: 空/超长/非 ASCII/checked; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+      - "cargo test --workspace 全绿 (基线 651 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-wiring, sandbox-implementation]
+known_differences:
+  - "session-reference 会话加载/loader composition/spill 落盘与 harness-dev-context 活注入延后 host 批"
+review_record:
+  author: "agy (2026-12-28 非交互派发)"
+  claude_self_check: "通过: 独立重跑 664全绿 (651+13), -D warnings 零警告, 生产代码零 panic 路径/直接IO, caps=[]"
+  gemini_rereview: "Approve 0阻塞 (gemini-3-flash-preview; 最高档 429降flash并标注, 本批非P0/sandbox)"

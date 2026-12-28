@@ -1,0 +1,10 @@
+[package]
+name = "harness-dev-context"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek harness-dev-context prompt section assembly, legacy-prompt projection fold, execution-host locality gating, and bounded context rendering for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }
