@@ -1,0 +1,9 @@
+[package]
+name = "harness-working-directory-context"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek working-directory-context CWD validation, host-policy selection, literal formatting, and assembly reconciliation for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }

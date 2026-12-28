@@ -1,0 +1,9 @@
+[package]
+name = "harness-progress-updates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek progress-updates prompt section definition, fail-closed config validation, and mount/injection logic for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }

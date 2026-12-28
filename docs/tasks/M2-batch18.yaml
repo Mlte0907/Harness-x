@@ -1,0 +1,65 @@
+# M2 第十八批 context 其余 progress-updates/time-context/tmux/working-directory 纯逻辑 + batch17 Advisory 处置
+batch: M2-batch18
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "A1 登记维持: harness-agent-instructions digest SHA-1 仅上游兼容内容标识/去重, 不作安全校验/签名边界, 本批不改"
+  - "A2 登记延后: BuiltinTimeZoneResolver 历史 DST/未内置 IANA 至 host 接线批完整 tzdb, 本批 time-context 复用同一边界不扩"
+  - "A3 本批采纳: AGENTS.md 状态行 batch17 标已复审放行 + batch18; 其余延后项维持跟踪"
+remaining_after_batch:
+  - "context 四包活接线 (per-turn 注入/tmux 进程探测/cwd 读取/时钟) 延后至 host 接线批"
+  - "extensions guard/sandbox/evaluator + fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁)"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖; 新 crate forbid(unsafe_code); caps=[] 默认; core 不改; 零直接 FS/Net/Process/Env/Clock IO (纯逻辑, 内容/时间/cwd/tmux 输出由调用方注入)"
+  - "路径/正文/tmux 内容不进 Debug 全文 (脱敏或仅长度); 错误结构化五字段"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/context/progress-updates/src/index.ts, time-context/src/{index,request-zone,timestamp}.ts, tmux-context/src/index.ts, working-directory-context/src/index.ts, 四包 tests, upstream/blood-guide/, crates/harness-latest-reminder/src/lib.rs (风格)"
+cards:
+  - card_id: M2-044
+    title: "harness-progress-updates 纯逻辑"
+    upstream_group: "packages/context/progress-updates (纯逻辑子集)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-progress-updates
+    priority: P1
+    invariants: [1, 2]
+    acceptance:
+      - "对照 index.ts+tests 移植纯逻辑: 配置校验 fail-closed, progress 注入判定/格式化; 活接线延后登记"
+      - "边界: 空/超长/非 ASCII/checked; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+  - card_id: M2-045
+    title: "harness-time-context 纯逻辑"
+    upstream_group: "packages/context/time-context (纯逻辑子集)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-time-context
+    priority: P1
+    invariants: [1, 2]
+    acceptance:
+      - "对照 index/request-zone/timestamp+tests 移植: 时间戳格式化, request zone 解析校验, 注入文案; 时钟/tzdb 活接线延后"
+      - "边界同上; 可复用 harness-latest-reminder 时区解析则复用不复制"
+  - card_id: M2-046
+    title: "harness-tmux-context 纯逻辑"
+    upstream_group: "packages/context/tmux-context (纯逻辑子集)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-tmux-context
+    priority: P1
+    invariants: [1, 2]
+    acceptance:
+      - "对照 index.ts+tests 移植: tmux 输出解析/截断/格式化纯逻辑 (输出注入), 进程探测延后; 解析深度/字节上限"
+      - "边界同上"
+  - card_id: M2-047
+    title: "harness-working-directory-context 纯逻辑"
+    upstream_group: "packages/context/working-directory-context (纯逻辑子集)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-working-directory-context
+    priority: P1
+    invariants: [1, 2]
+    acceptance:
+      - "对照 index.ts+tests 移植: cwd 校验/格式化/注入判定纯逻辑 (cwd 注入), 活读取延后"
+      - "边界同上; cargo test --workspace 全绿 (基线 623 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-wiring, sandbox-implementation]
+known_differences:
+  - "活接线延后 host 批; 纯 std 时区边界同 batch17 A2"
+review_record:
+  author: "agy (2026-12-28 非交互派发)"
+  claude_self_check: "通过: 独立重跑 641全绿 (623+18), -D warnings 零警告, 新 crate 生产代码零 unwrap/expect/panic/unsafe/直接IO"
+  gemini_rereview: "Approve 0阻塞 (gemini-3-flash-preview; 最高档 429降flash并标注, 本批非P0/sandbox)"

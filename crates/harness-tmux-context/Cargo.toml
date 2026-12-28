@@ -1,0 +1,9 @@
+[package]
+name = "harness-tmux-context"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek tmux-context output parsing, layout nesting-depth bounds, rendering, projection fold, and refresh throttling for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }

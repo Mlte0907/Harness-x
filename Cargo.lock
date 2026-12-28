@@ -80,6 +80,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-agent-instructions"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+]
+
+[[package]]
 name = "harness-caps"
 version = "0.1.0"
 dependencies = [
@@ -157,6 +164,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-file-reference"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+]
+
+[[package]]
 name = "harness-fs"
 version = "0.1.0"
 dependencies = [
@@ -194,6 +208,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-latest-reminder"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+]
+
+[[package]]
 name = "harness-llm"
 version = "0.1.0"
 dependencies = [
@@ -225,6 +246,13 @@ dependencies = [
  "harness-caps",
  "harness-core",
  "harness-types",
+]
+
+[[package]]
+name = "harness-progress-updates"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
 ]
 
 [[package]]
@@ -292,6 +320,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-time-context"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-latest-reminder",
+]
+
+[[package]]
+name = "harness-tmux-context"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+]
+
+[[package]]
 name = "harness-todo"
 version = "0.1.0"
 dependencies = [
@@ -325,6 +368,13 @@ dependencies = [
  "harness-core",
  "harness-settings",
  "harness-types",
+]
+
+[[package]]
+name = "harness-working-directory-context"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
 ]
 
 [[package]]

@@ -1,0 +1,10 @@
+[package]
+name = "harness-time-context"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek time-context timestamp formatting, browser request-zone validation, projection fold, and throttling for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-latest-reminder = { path = "../harness-latest-reminder" }
