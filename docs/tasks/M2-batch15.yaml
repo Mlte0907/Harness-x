@@ -1,0 +1,55 @@
+# M2 第十五批 session-search 纯逻辑 + batch14 Advisory 处置
+batch: M2-batch15
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "A1 采纳: harness-extensions 新增严格模式 validate_plugin_prefix_strict 对照上游 /^[a-z]{3,6}$/ (tool-cordis index.ts:189), 原宽校验保留兼容, 单测覆盖"
+  - "A2 登记延后: client-only ClientPending 可观测性, orchestrator 接线批处理 (已在 batch14 known_differences)"
+  - "A3 登记延后: 注入校验闭包差分测试, evaluator/sandbox 接线前补 (等最高档)"
+  - "A4 采纳: harness-exec 测试脚手架同类 ETXTBSY 加固 (写脚本 sync_all+关句柄再 chmod / spawn 有界重试仅 ExecutableFileBusy), 与 harness-mcp 口径一致"
+  - "A5 部分采纳: poison expect 渐进, 本批新 crate 零 unwrap/expect/panic, 触碰文件顺手清, 存量登记"
+remaining_after_batch:
+  - "session-search-sqlite 活接线 (SQLite/FTS5/zstd/文件索引/writer 锁, 需新依赖决策) 延后"
+  - "extensions guard/sandbox/evaluator 等安全面 (等 Gemini 最高档 + sandbox 批)"
+  - "fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁)"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖; 新 crate forbid(unsafe_code); caps=[] 默认; core 不改"
+  - "密钥/会话正文不进 Debug/错误全文 (snippet 除外为结果字段); 错误结构化 code 对照 types.ts 闭集"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/session-search/session-search/src/{types,index}.ts, session-search-sqlite/src/{text,match,query-plan,extract,rows}.ts, upstream/blood-guide/, crates/harness-extensions/src/lib.rs (风格), crates/harness-types/src/json.rs"
+cards:
+  - card_id: M2-039
+    title: "batch14 Advisory 处置 (A1 严格 prefix + A4 exec ETXTBSY 脚手架)"
+    upstream_group: "packages/extensions + packages/subprocess (前置加固)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: "harness-extensions/harness-exec"
+    priority: P1
+    invariants: [2]
+    acceptance:
+      - "validate_plugin_prefix_strict: 仅 [a-z]{3,6} 通过, 数字/连字符/大写/长度越界拒绝, 单测"
+      - "harness-exec 写可执行脚本处 sync_all 后关句柄再 chmod, spawn ETXTBSY 有界重试仅该错误, 现有测试全绿"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps]
+    known_differences: []
+  - card_id: M2-040
+    title: "harness-session-search 纯逻辑 (seam types + text/match/query-plan + 内存索引)"
+    upstream_group: "packages/session-search"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-session-search
+    priority: P1
+    invariants: [1, 2, 4]
+    acceptance:
+      - "types: Field 六值 canonical 顺序/闭集错误码十值/Range/Scope/Highlight/Match/Hit/Query/WithinQuery/Frame/Result/Capabilities 对照 types.ts, 校验: 空 query/NUL/空 fields/非法 limit/范围倒置 fail-closed 对应错误码"
+      - "text: cleanText (NUL->空格/空白折叠/trim; NFC 无 std 登记差异), fold (ASCII+Unicode lowercase 近似, NFKC/全折叠登记差异), codePointLength, isCjk/cjkGrams 对照 text.ts"
+      - "match: compileQuery (引号短语/未闭合引号/去重/空丢弃), trigram 表达式上限24采样, CJK 表达式, matchText (hits/whole/words/run/span), matchScore 公式对照 match.ts, buildExcerpt (省略号计数/高亮合并/UTF-16 区间) 边界不 panic"
+      - "内存索引: 文档增删/会话元数据, search 跨会话过滤 (scope/requireCwd/fields/include/exclude/origins/parent/createdAt/eventTime/eventSeq) 排序 limit hasMore, searchSession 单会话, capabilities, close(self) 后查询 SESSION_SEARCH_CLOSED, declared_caps=[]"
+      - "边界: 空索引/超长 query 与文本上限/极小 maxChars/非 ASCII 与 CJK/溢出 checked; 公开 API 不 panic"
+      - "cargo test --workspace 全绿 (基线 575 只增不减), -D warnings 零警告"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sqlite-live-wiring, sandbox-implementation]
+    known_differences:
+      - "SQLite/FTS5/zstd/文件持久化/writer 锁/extract 事件抽取活接线延后 (需新依赖决策); 本批内存索引纯逻辑"
+      - "NFC/NFKC/Unicode 全 case folding 无 std 实现, 以 lowercase 近似并登记 (ß/Σ 等差异)"
+review_record:
+  author: "agy (2026-12-28 非交互派发, 自报 591 测试)"
+  claude_self_check: "通过: 独立重跑 cargo test --workspace 591全绿 (基线575,+16), -D warnings check 零警告, 新 crate 零 unwrap/expect/panic/unsafe, 出处标注齐, DoS 上限/checked_add"
+  gemini_rereview: "Approve 0阻塞 (gemini-flash-lite; 最高档 gemini-3.1-pro-preview 与 gemini-3-flash-preview 均429降flash-lite并标注, 本批非P0/sandbox)"

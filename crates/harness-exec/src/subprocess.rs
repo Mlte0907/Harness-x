@@ -30,8 +30,11 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use harness_types::{ErrorCode, HarnessError};
 
@@ -542,6 +545,61 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Maximum bounded retries when `Command::spawn` fails with `ETXTBSY`
+/// (`io::ErrorKind::ExecutableFileBusy`), e.g. under concurrent fork/exec of a freshly written
+/// script (batch15 A4, matching `harness-mcp` transport retry policy).
+pub(crate) const MAX_ETXTBSY_SPAWN_ATTEMPTS: usize = 50;
+/// Sleep between `ETXTBSY` spawn retry attempts (batch15 A4).
+pub(crate) const ETXTBSY_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+/// Returns `true` iff `err` is `ETXTBSY` (`io::ErrorKind::ExecutableFileBusy` / Unix errno 26).
+pub(crate) fn is_executable_file_busy(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::ExecutableFileBusy {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(26) {
+        return true;
+    }
+    false
+}
+
+/// Spawn `cmd`, retrying with a bounded backoff ONLY on `ETXTBSY` (`ExecutableFileBusy`).
+pub(crate) fn spawn_with_etxtbsy_retry(cmd: &mut Command) -> io::Result<Child> {
+    spawn_with_etxtbsy_retry_using(
+        || cmd.spawn(),
+        MAX_ETXTBSY_SPAWN_ATTEMPTS,
+        ETXTBSY_RETRY_DELAY,
+    )
+}
+
+pub(crate) fn spawn_with_etxtbsy_retry_using<T, F>(
+    mut spawn_fn: F,
+    max_attempts: usize,
+    delay: Duration,
+) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    let limit = max_attempts.max(1);
+    let mut attempt = 0usize;
+    loop {
+        match spawn_fn() {
+            Ok(val) => return Ok(val),
+            Err(err)
+                if is_executable_file_busy(&err)
+                    && attempt.checked_add(1).is_some_and(|next| next < limit) =>
+            {
+                attempt = attempt.saturating_add(1);
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,16 +670,33 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn resolve_executable_handles_bare_absolute_relative_and_missing() {
+    fn write_executable_script(path: &Path, body: &str) {
+        use std::fs::OpenOptions;
+        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
 
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)
+                .expect("create executable script");
+            file.write_all(body.as_bytes())
+                .expect("write executable script");
+            file.sync_all().expect("sync executable script");
+        }
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).expect("chmod +x executable script");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_executable_handles_bare_absolute_relative_and_missing() {
         let tmp = TempDirGuard::new("resolve");
         let custom_bin = tmp.path.join("my-custom-tool");
-        fs::write(&custom_bin, "#!/bin/sh\necho ok\n").unwrap();
-        let mut perms = fs::metadata(&custom_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&custom_bin, perms).unwrap();
+        write_executable_script(&custom_bin, "#!/bin/sh\necho ok\n");
 
         let non_exec = tmp.path.join("not-executable");
         fs::write(&non_exec, "plain text").unwrap();
@@ -691,5 +766,61 @@ mod tests {
 
         let inv: HarnessError = SubprocessError::invalid_argv("empty argv").into();
         assert_eq!(inv.code, ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn etxtbsy_spawn_retry_retries_only_executable_file_busy_within_bound() {
+        let busy = io::Error::from(io::ErrorKind::ExecutableFileBusy);
+        assert!(is_executable_file_busy(&busy));
+        let not_found = io::Error::from(io::ErrorKind::NotFound);
+        assert!(!is_executable_file_busy(&not_found));
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(!is_executable_file_busy(&denied));
+
+        // Succeeds after transient ETXTBSY failures.
+        let mut calls = 0usize;
+        let ok = spawn_with_etxtbsy_retry_using(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+                } else {
+                    Ok(42usize)
+                }
+            },
+            5,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(ok, 42);
+        assert_eq!(calls, 3);
+
+        // Does NOT retry non-ETXTBSY errors.
+        let mut non_busy_calls = 0usize;
+        let err = spawn_with_etxtbsy_retry_using::<usize, _>(
+            || {
+                non_busy_calls += 1;
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            },
+            5,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(non_busy_calls, 1);
+
+        // Stops at bounded max_attempts when ETXTBSY persists.
+        let mut bounded_calls = 0usize;
+        let err = spawn_with_etxtbsy_retry_using::<usize, _>(
+            || {
+                bounded_calls += 1;
+                Err(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+            },
+            4,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(is_executable_file_busy(&err));
+        assert_eq!(bounded_calls, 4);
     }
 }

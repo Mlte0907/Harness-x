@@ -31,12 +31,18 @@ pub const MAX_PLUGINS: usize = 1_024;
 pub const MAX_PENDING_APPROVALS: usize = 1_024;
 /// Maximum byte length for a plugin ID prefix passed to `mint_plugin_id` (`own-design` DoS cap).
 pub const MAX_PREFIX_BYTES: usize = 64;
+/// Minimum ASCII letter count for strict `cordis_define` plugin prefix
+/// (`upstream/dsh/packages/extensions/cordis-host-runner/src/index.ts:189`, `/^[a-z]{3,6}$/`).
+pub const STRICT_PREFIX_MIN_LEN: usize = 3;
+/// Maximum ASCII letter count for strict `cordis_define` plugin prefix
+/// (`upstream/dsh/packages/extensions/cordis-host-runner/src/index.ts:189`, `/^[a-z]{3,6}$/`).
+pub const STRICT_PREFIX_MAX_LEN: usize = 6;
 
 /// Validate a lowercase semantic plugin ID prefix (`registry.ts:146-153`, `own-design` bounds).
 ///
 /// Rules: non-empty, `<= MAX_PREFIX_BYTES`, ASCII lowercase `[a-z0-9-]`, no leading or trailing
-/// hyphen. (Upstream `index.ts:189` further narrows `cordis_define` to `/^[a-z]{3,6}$/`; see
-/// `known_differences`.)
+/// hyphen. For strict upstream `cordis_define` parity (`/^[a-z]{3,6}$/`,
+/// `cordis-host-runner/src/index.ts:188-190`), use [`validate_plugin_prefix_strict`].
 pub fn validate_plugin_prefix(prefix: &str) -> Result<(), ExtensionsError> {
     let location =
         "harness-extensions::registry::validate_plugin_prefix (upstream: registry.ts:146-153)";
@@ -77,6 +83,35 @@ pub fn validate_plugin_prefix(prefix: &str) -> Result<(), ExtensionsError> {
             "prefix contains disallowed characters",
             location,
             "use only lowercase ASCII letters, digits, and interior hyphens",
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly validate a `cordis_define` plugin ID prefix against upstream `/^[a-z]{3,6}$/`
+/// (`upstream/dsh/packages/extensions/cordis-host-runner/src/index.ts:188-190`, batch15 A1).
+///
+/// Accepts ONLY 3 to 6 ASCII lowercase letters (`'a'..='z'`); rejects digits, hyphens, uppercase,
+/// whitespace, non-ASCII, and lengths outside `3..=6`.
+pub fn validate_plugin_prefix_strict(prefix: &str) -> Result<(), ExtensionsError> {
+    let location = "harness-extensions::registry::validate_plugin_prefix_strict (upstream: cordis-host-runner/src/index.ts:188-190)";
+    if !prefix.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Err(ExtensionsError::new(
+            "EXT_INVALID_PREFIX",
+            "3-6 lowercase ASCII letters [a-z]{3,6}",
+            "prefix contains characters outside a-z",
+            location,
+            "use only 3 to 6 lowercase ASCII letters (a-z) without digits, hyphens, or uppercase",
+        ));
+    }
+    let len = prefix.len();
+    if !(STRICT_PREFIX_MIN_LEN..=STRICT_PREFIX_MAX_LEN).contains(&len) {
+        return Err(ExtensionsError::new(
+            "EXT_INVALID_PREFIX",
+            format!("prefix length in {STRICT_PREFIX_MIN_LEN}..={STRICT_PREFIX_MAX_LEN} matching [a-z]{{3,6}}"),
+            format!("{len} bytes"),
+            location,
+            "use 3 to 6 lowercase ASCII letters (a-z) such as \"demo\" or \"notes\"",
         ));
     }
     Ok(())

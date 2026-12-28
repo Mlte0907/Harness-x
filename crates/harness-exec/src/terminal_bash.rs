@@ -1374,7 +1374,7 @@ mod unix_pty {
                 });
             }
 
-            let child = cmd.spawn().map_err(|err| {
+            let child = crate::subprocess::spawn_with_etxtbsy_retry(&mut cmd).map_err(|err| {
                 TerminalError::io_error(
                     format!("failed to spawn PTY shell {:?}: {err}", argv[0]),
                     format!("executable shell {:?}", argv[0]),
@@ -2910,7 +2910,8 @@ mod unit_tests {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .process_group(0);
-                let child = cmd.spawn().expect("spawn sleep child");
+                let child = crate::subprocess::spawn_with_etxtbsy_retry(&mut cmd)
+                    .expect("spawn sleep child");
                 let pid = child.id();
                 let mut child_opt = Some(child);
 

@@ -26,6 +26,7 @@ members = [
     "crates/harness-plan",
     "crates/harness-guard",
     "crates/harness-extensions",
+    "crates/harness-session-search",
     "crates/harness-cli",
 ]
 

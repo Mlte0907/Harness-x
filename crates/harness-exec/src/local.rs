@@ -37,9 +37,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::subprocess::{
-    child_env, resolve_executable, subprocess_spawn_failure, CollectedOutput, SubprocessError,
-    SubprocessErrorCode, SubprocessOutcome, SubprocessOutputMode, SubprocessOutputRead,
-    SubprocessOutputReader, SubprocessSpawnSpec, SubprocessStdinMode, MAX_TIMER_DELAY_MS,
+    child_env, resolve_executable, spawn_with_etxtbsy_retry, subprocess_spawn_failure,
+    CollectedOutput, SubprocessError, SubprocessErrorCode, SubprocessOutcome, SubprocessOutputMode,
+    SubprocessOutputRead, SubprocessOutputReader, SubprocessSpawnSpec, SubprocessStdinMode,
+    MAX_TIMER_DELAY_MS,
 };
 
 #[cfg(unix)]
@@ -852,8 +853,7 @@ impl LocalSubprocess {
             cmd.process_group(0);
         }
 
-        let mut child = cmd
-            .spawn()
+        let mut child = spawn_with_etxtbsy_retry(&mut cmd)
             .map_err(|err| subprocess_spawn_failure(&err, program))?;
         let pid = child.id();
 

@@ -1,0 +1,10 @@
+[package]
+name = "harness-session-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std session full-text search seam types, text normalization/folding, substring matching/scoring/excerpts, query planning, and in-memory index for HarnessX."
+
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-caps = { path = "../harness-caps" }

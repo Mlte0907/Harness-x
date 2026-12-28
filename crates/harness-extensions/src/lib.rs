@@ -58,7 +58,8 @@
 //!   - `HostProviderRegistrationToken` numeric identity modeling upstream JS object-identity
 //!     disposer semantics.
 //!   - `validate_plugin_prefix` accepts lowercase semantic `[a-z0-9-]` without leading/trailing
-//!     hyphen (upstream `index.ts:189` narrows `cordis_define` further to `/^[a-z]{3,6}$/`).
+//!     hyphen (preserved for backward compatibility); `validate_plugin_prefix_strict` enforces the
+//!     strict upstream `/^[a-z]{3,6}$/` rule (`cordis-host-runner/src/index.ts:188-190`, batch15 A1).
 //! - **Deferred** (recorded in `docs/tasks/M2-batch14.yaml`):
 //!   - `guard`, `sandbox`, `evaluator`, `orchestrator`, `client-runner`, `ui-cordis`,
 //!     `recommendations`, generated `api-catalog`/`slot-catalog`, code evaluation, and live
@@ -93,12 +94,13 @@ pub use lifecycle::{
     augment_already_registered_error, missing_services, RunAttemptMachine, MAX_WAITING_SERVICES,
 };
 pub use registry::{
-    missing_plugin_message, validate_plugin_prefix, DynamicCordisDefineReceipt,
-    DynamicCordisDefineRequest, DynamicCordisDefineTarget, DynamicCordisDefinition,
-    DynamicCordisPackageInspection, DynamicCordisPendingRequest, DynamicCordisPlugin,
-    DynamicCordisPluginInspection, DynamicCordisReference, DynamicCordisRegistry,
-    MAX_CODE_HALF_BYTES, MAX_PACKAGES_PER_PLUGIN, MAX_PENDING_APPROVALS, MAX_PLUGINS,
-    MAX_PLUGIN_NAME_BYTES, MAX_PLUGIN_PURPOSE_BYTES, MAX_PREFIX_BYTES,
+    missing_plugin_message, validate_plugin_prefix, validate_plugin_prefix_strict,
+    DynamicCordisDefineReceipt, DynamicCordisDefineRequest, DynamicCordisDefineTarget,
+    DynamicCordisDefinition, DynamicCordisPackageInspection, DynamicCordisPendingRequest,
+    DynamicCordisPlugin, DynamicCordisPluginInspection, DynamicCordisReference,
+    DynamicCordisRegistry, MAX_CODE_HALF_BYTES, MAX_PACKAGES_PER_PLUGIN, MAX_PENDING_APPROVALS,
+    MAX_PLUGINS, MAX_PLUGIN_NAME_BYTES, MAX_PLUGIN_PURPOSE_BYTES, MAX_PREFIX_BYTES,
+    STRICT_PREFIX_MAX_LEN, STRICT_PREFIX_MIN_LEN,
 };
 pub use tool_cordis::{
     cordis_inspect_declared_caps, present_inspect_call, present_inspect_call_view,
@@ -2287,5 +2289,49 @@ mod tests {
             read_exact(Some(r#"{"service":"ok"} trailing"#), "service"),
             None
         );
+    }
+
+    #[test]
+    fn validate_plugin_prefix_strict_matches_upstream_and_preserves_legacy() {
+        // Strict mode accepts only /^[a-z]{3,6}$/.
+        for good in ["abc", "demo", "notes", "plugin", "zzz", "abcdef"] {
+            assert!(
+                validate_plugin_prefix_strict(good).is_ok(),
+                "expected strict prefix {good:?} to pass"
+            );
+        }
+
+        // Strict mode rejects length out of bounds, digits, hyphens, uppercase, whitespace, non-ASCII, NUL.
+        for bad in [
+            "",
+            "a",
+            "ab",
+            "abcdefg",
+            "abc1",
+            "123",
+            "ab-c",
+            "-abc",
+            "abc-",
+            "Abc",
+            "ABC",
+            "a_bc",
+            " abc",
+            "abc ",
+            "a bc",
+            "中文文",
+            "ééé",
+            "ab\0c",
+        ] {
+            let err = validate_plugin_prefix_strict(bad).unwrap_err();
+            assert_eq!(
+                err.code, "EXT_INVALID_PREFIX",
+                "expected strict prefix {bad:?} to fail with EXT_INVALID_PREFIX"
+            );
+            assert!(err.location.contains("index.ts:188-190"));
+        }
+
+        // Legacy loose validator remains backward compatible with digits and interior hyphens.
+        assert!(validate_plugin_prefix("my-plugin-2").is_ok());
+        assert!(validate_plugin_prefix("a").is_ok());
     }
 }
