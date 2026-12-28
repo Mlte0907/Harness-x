@@ -18,6 +18,11 @@
 //!   - Pure-`std` synchronous provider: `CommandExt::process_group(0)` places each Unix child in
 //!     its own process group (`pgid == pid`), with direct `extern "C" kill(-pgid, sig)` delivering
 //!     `SIGTERM -> grace_ms -> SIGKILL` without any third-party `libc` crate.
+//!   - Linux `process_group_alive` (`M2-011`, Gemini Advisory `dba6411`): after `kill(-pgid, 0)`
+//!     reports the group exists, scans `/proc/<pid>/stat` (splitting after the last `')'` to
+//!     tolerate spaces/parentheses in `comm`) and treats groups whose remaining members are all
+//!     in `Z`/`X` state as exited; unreadable/unparseable `/proc` falls back conservatively to
+//!     the `kill(-pgid, 0)` result.
 //!   - Dedicated lightweight monitor thread per spawned handle coordinates `try_wait()`, abort
 //!     polling, grace escalation, post-exit collect pipe drain, and process-group quiescence.
 
@@ -39,6 +44,8 @@ use crate::subprocess::{
 
 #[cfg(unix)]
 mod unix_signal {
+    #[cfg(target_os = "linux")]
+    use std::fs;
     use std::io;
 
     // SAFETY: POSIX `kill(2)` is provided by the platform libc linked into every Rust `std`
@@ -58,6 +65,168 @@ mod unix_signal {
 
     // POSIX `ESRCH` (no such process / process group) is 3 on Linux, macOS, and BSD.
     const ESRCH: i32 = 3;
+
+    /// Parsed subset of Linux `/proc/<pid>/stat` needed for process-group liveness checks.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct ProcStatSummary {
+        pub state: char,
+        pub pgrp: i32,
+    }
+
+    /// Failure mode when reading one `/proc/<pid>/stat` file.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ProcReadIssue {
+        /// Process exited concurrently (`ENOENT`/`ESRCH`); safe to ignore.
+        Vanished,
+        /// Unexpected I/O or permission error; caller must fall back conservatively.
+        Unreadable,
+    }
+
+    /// Outcome of scanning `/proc` for live (non-`Z`/non-`X`) members of a process group.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ProcGroupProbe {
+        /// At least one non-`Z`/non-`X` process belongs to `pgid`.
+        LiveMemberFound,
+        /// Every process observed in `pgid` is in `Z` (zombie) or `X` (dead) state.
+        OnlyDeadOrZombieMembers,
+        /// Readable `/proc` entries contained no process belonging to `pgid`.
+        NoMembersSeen,
+        /// `/proc` could not be read or parsed reliably; fall back to `kill(-pgid, 0)`.
+        Indeterminate,
+    }
+
+    /// Parse `state` (field 3) and `pgrp` (field 5) from one Linux `/proc/<pid>/stat` line.
+    ///
+    /// Splits strictly after the last `')'` so process names (`comm`) containing spaces,
+    /// newlines, or nested parentheses are handled without misaligning subsequent fields.
+    pub(crate) fn parse_proc_stat(content: &str) -> Option<ProcStatSummary> {
+        let lparen = content.find('(')?;
+        let rparen = content.rfind(')')?;
+        if rparen <= lparen {
+            return None;
+        }
+        let pid: i32 = content[..lparen].trim().parse().ok()?;
+        if pid <= 0 {
+            return None;
+        }
+        let after = &content[rparen + 1..];
+        let mut fields = after.split_ascii_whitespace();
+        let state_str = fields.next()?;
+        let mut chars = state_str.chars();
+        let state = chars.next()?;
+        if chars.next().is_some() {
+            return None;
+        }
+        let _ppid: i32 = fields.next()?.parse().ok()?;
+        let pgrp: i32 = fields.next()?.parse().ok()?;
+        Some(ProcStatSummary { state, pgrp })
+    }
+
+    /// Returns `true` for Linux zombie (`Z`) or dead (`X`) process states.
+    pub(crate) const fn is_dead_or_zombie_state(state: char) -> bool {
+        matches!(state, 'Z' | 'X')
+    }
+
+    /// Classify a process group's liveness from a sequence of `/proc/<pid>/stat` samples.
+    ///
+    /// - Any live (non-`Z`/`X`) member in `pgid` immediately yields `LiveMemberFound`.
+    /// - If every observed member in `pgid` is `Z` or `X` and no parse/read error occurred,
+    ///   yields `OnlyDeadOrZombieMembers`.
+    /// - If `/proc` yielded no parseable entries or encountered an unreadable/malformed stat
+    ///   without finding a live member, yields `Indeterminate` so the caller falls back to
+    ///   `kill(-pgid, 0)` and never falsely declares a live group dead.
+    pub(crate) fn classify_proc_group<'a>(
+        pgid: i32,
+        entries: impl IntoIterator<Item = Result<&'a str, ProcReadIssue>>,
+    ) -> ProcGroupProbe {
+        let mut saw_any_parsed = false;
+        let mut saw_group_member = false;
+        let mut had_error = false;
+
+        for entry in entries {
+            match entry {
+                Ok(raw) => match parse_proc_stat(raw) {
+                    Some(stat) => {
+                        saw_any_parsed = true;
+                        if stat.pgrp == pgid {
+                            saw_group_member = true;
+                            if !is_dead_or_zombie_state(stat.state) {
+                                return ProcGroupProbe::LiveMemberFound;
+                            }
+                        }
+                    }
+                    None => {
+                        had_error = true;
+                    }
+                },
+                Err(ProcReadIssue::Vanished) => {}
+                Err(ProcReadIssue::Unreadable) => {
+                    had_error = true;
+                }
+            }
+        }
+
+        if had_error || !saw_any_parsed {
+            ProcGroupProbe::Indeterminate
+        } else if saw_group_member {
+            ProcGroupProbe::OnlyDeadOrZombieMembers
+        } else {
+            ProcGroupProbe::NoMembersSeen
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn probe_proc_group_linux(pgid: i32) -> ProcGroupProbe {
+        let Ok(read_dir) = fs::read_dir("/proc") else {
+            return ProcGroupProbe::Indeterminate;
+        };
+
+        let mut samples: Vec<Result<String, ProcReadIssue>> = Vec::new();
+        for entry in read_dir {
+            let Ok(entry) = entry else {
+                samples.push(Err(ProcReadIssue::Unreadable));
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let stat_path = entry.path().join("stat");
+            match fs::read_to_string(&stat_path) {
+                Ok(content) => samples.push(Ok(content)),
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || err.raw_os_error() == Some(ESRCH) =>
+                {
+                    samples.push(Err(ProcReadIssue::Vanished));
+                }
+                Err(_) => samples.push(Err(ProcReadIssue::Unreadable)),
+            }
+        }
+
+        classify_proc_group(
+            pgid,
+            samples.iter().map(|item| match item {
+                Ok(s) => Ok(s.as_str()),
+                Err(issue) => Err(*issue),
+            }),
+        )
+    }
+
+    /// Raw `kill(-pgid, 0)` existence check (`true` unless `ESRCH`).
+    fn kill_group_exists(pgid_i32: i32) -> bool {
+        // SAFETY: Signal `0` performs an existence/permission check only and sends no signal;
+        // `-pgid_i32 < -1` targets only the child's dedicated process group.
+        let rc = unsafe { kill(-pgid_i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        let err = io::Error::last_os_error();
+        err.raw_os_error() != Some(ESRCH)
+    }
 
     /// Deliver `sig` to the entire POSIX process group `-pgid`.
     pub fn kill_process_group(pgid: u32, sig: i32) -> io::Result<()> {
@@ -88,7 +257,12 @@ mod unix_signal {
         }
     }
 
-    /// Check whether any live process remains in POSIX process group `pgid` via `kill(-pgid, 0)`.
+    /// Check whether any live process remains in POSIX process group `pgid`.
+    ///
+    /// First checks `kill(-pgid, 0)`. On Linux, when `kill` reports the group exists, scans
+    /// `/proc/<pid>/stat` to exclude zombie (`Z`) and dead (`X`) members left unreaped under
+    /// non-reaping PID 1 containers (Gemini Advisory `dba6411`). Falls back to the `kill`
+    /// result if `/proc` is unreadable or fails to parse. Non-Linux Unix behavior is unchanged.
     pub fn process_group_alive(pgid: u32) -> bool {
         let Ok(pgid_i32) = i32::try_from(pgid) else {
             return false;
@@ -96,14 +270,22 @@ mod unix_signal {
         if pgid_i32 <= 1 {
             return false;
         }
-        // SAFETY: Signal `0` performs an existence/permission check only and sends no signal;
-        // `-pgid_i32 < -1` targets only the child's dedicated process group.
-        let rc = unsafe { kill(-pgid_i32, 0) };
-        if rc == 0 {
-            return true;
+        if !kill_group_exists(pgid_i32) {
+            return false;
         }
-        let err = io::Error::last_os_error();
-        err.raw_os_error() != Some(ESRCH)
+        #[cfg(target_os = "linux")]
+        {
+            match probe_proc_group_linux(pgid_i32) {
+                ProcGroupProbe::LiveMemberFound => true,
+                ProcGroupProbe::OnlyDeadOrZombieMembers => false,
+                ProcGroupProbe::NoMembersSeen => kill_group_exists(pgid_i32),
+                ProcGroupProbe::Indeterminate => true,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
     }
 
     /// Map a Unix signal number to its canonical POSIX signal name.
@@ -943,8 +1125,9 @@ fn spawn_process_monitor(
             }
 
             // 4. Settle direct outcome once collected pipes drain or grace_ms elapses, and check
-            //    whether the managed process range is completely empty.
-            let done = {
+            //    whether the managed process range is completely empty (probing `/proc` outside
+            //    the state mutex so concurrent callers of `terminate()`/`wait()` never stall).
+            let need_group_probe = {
                 let mut st = shared.state.lock().expect("process state mutex poisoned");
                 if st.direct_exited && st.settled_outcome.is_none() {
                     let streams_done = st.stdout_eof && st.stderr_eof;
@@ -962,19 +1145,24 @@ fn spawn_process_monitor(
                         shared.cv.notify_all();
                     }
                 }
+                st.direct_exited && !st.range_empty
+            };
 
-                if st.direct_exited && !st.range_empty {
-                    #[cfg(unix)]
-                    let group_alive = unix_signal::process_group_alive(shared.pid);
-                    #[cfg(not(unix))]
-                    let group_alive = false;
+            if need_group_probe {
+                #[cfg(unix)]
+                let group_alive = unix_signal::process_group_alive(shared.pid);
+                #[cfg(not(unix))]
+                let group_alive = false;
 
-                    if !group_alive {
-                        st.range_empty = true;
-                        shared.cv.notify_all();
-                    }
+                if !group_alive {
+                    let mut st = shared.state.lock().expect("process state mutex poisoned");
+                    st.range_empty = true;
+                    shared.cv.notify_all();
                 }
+            }
 
+            let done = {
+                let st = shared.state.lock().expect("process state mutex poisoned");
                 st.settled_outcome.is_some() && st.range_empty
             };
 
@@ -1408,5 +1596,154 @@ mod tests {
         assert_eq!(outcome.signal.as_deref(), Some("SIGKILL"));
         assert!(start.elapsed() < Duration::from_secs(5));
         let _ = handle.close();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_stat_parser_handles_spaces_parens_and_zombie_dead_states() {
+        use unix_signal::{parse_proc_stat, ProcStatSummary};
+
+        // Standard single-word comm
+        assert_eq!(
+            parse_proc_stat("1234 (sleep) S 100 1234 1234 0 -1 4194304\n"),
+            Some(ProcStatSummary {
+                state: 'S',
+                pgrp: 1234,
+            })
+        );
+
+        // comm containing spaces and nested/unbalanced parentheses + Zombie state
+        assert_eq!(
+            parse_proc_stat("5678 (my (weird) proc ) name) Z 1 5000 5000 0 -1\n"),
+            Some(ProcStatSummary {
+                state: 'Z',
+                pgrp: 5000,
+            })
+        );
+
+        // comm containing spaces + Dead ('X') state
+        assert_eq!(
+            parse_proc_stat("999 (worker thread 2) X 1 5000 5000\n"),
+            Some(ProcStatSummary {
+                state: 'X',
+                pgrp: 5000,
+            })
+        );
+
+        // Running state ('R') with negative-free ppid/pgrp
+        assert_eq!(
+            parse_proc_stat("42 (a b (c)) R 10 42 42\n"),
+            Some(ProcStatSummary {
+                state: 'R',
+                pgrp: 42,
+            })
+        );
+
+        // Malformed inputs fail cleanly with None
+        assert_eq!(parse_proc_stat(""), None);
+        assert_eq!(parse_proc_stat("1234 no-parens S 1 1234"), None);
+        assert_eq!(parse_proc_stat("1234 (only-open S 1 1234"), None);
+        assert_eq!(parse_proc_stat("0 (zero-pid) S 1 1234"), None);
+        assert_eq!(parse_proc_stat("1234 (bad-state) ZZ 1 1234"), None);
+        assert_eq!(parse_proc_stat("1234 (missing-pgrp) S 1"), None);
+        assert_eq!(parse_proc_stat("1234 (non-numeric-pgrp) S 1 abc"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_group_classifier_marks_zombie_only_groups_dead_and_falls_back_on_errors() {
+        use unix_signal::{classify_proc_group, ProcGroupProbe, ProcReadIssue};
+
+        // 1. Group containing only Z and X members (alongside unrelated live processes) -> dead
+        let zombie_only = [
+            Ok("1 (init) S 0 1 1"),
+            Ok("400 (grandchild (1)) Z 1 300 300"),
+            Ok("401 (grandchild 2) X 1 300 300"),
+            Ok("500 (other-live) R 1 500 500"),
+            Err(ProcReadIssue::Vanished),
+        ];
+        assert_eq!(
+            classify_proc_group(300, zombie_only),
+            ProcGroupProbe::OnlyDeadOrZombieMembers
+        );
+
+        // 2. Group with a zombie AND a live member -> alive
+        let mixed = [
+            Ok("400 (zombie child) Z 1 300 300"),
+            Ok("401 (still alive) S 1 300 300"),
+        ];
+        assert_eq!(
+            classify_proc_group(300, mixed),
+            ProcGroupProbe::LiveMemberFound
+        );
+
+        // 3. Live member found even if another unrelated stat was unreadable -> alive
+        let live_with_error = [
+            Err(ProcReadIssue::Unreadable),
+            Ok("401 (still alive) R 1 300 300"),
+        ];
+        assert_eq!(
+            classify_proc_group(300, live_with_error),
+            ProcGroupProbe::LiveMemberFound
+        );
+
+        // 4. Zombie member + malformed or unreadable stat -> Indeterminate (fallback to kill)
+        let zombie_with_corrupt = [
+            Ok("400 (zombie) Z 1 300 300"),
+            Ok("corrupt-stat-line"),
+        ];
+        assert_eq!(
+            classify_proc_group(300, zombie_with_corrupt),
+            ProcGroupProbe::Indeterminate
+        );
+        let zombie_with_unreadable = [
+            Ok("400 (zombie) Z 1 300 300"),
+            Err(ProcReadIssue::Unreadable),
+        ];
+        assert_eq!(
+            classify_proc_group(300, zombie_with_unreadable),
+            ProcGroupProbe::Indeterminate
+        );
+
+        // 5. Empty /proc (e.g. unmounted) -> Indeterminate (fallback to kill)
+        let empty: [Result<&str, ProcReadIssue>; 0] = [];
+        assert_eq!(
+            classify_proc_group(300, empty),
+            ProcGroupProbe::Indeterminate
+        );
+
+        // 6. Readable /proc with no members in target pgid -> NoMembersSeen
+        let no_members = [Ok("1 (init) S 0 1 1")];
+        assert_eq!(
+            classify_proc_group(300, no_members),
+            ProcGroupProbe::NoMembersSeen
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_group_alive_reports_true_for_live_group_and_false_after_exit() {
+        let tmp = TempDirGuard::new("pg-alive");
+        let proc_svc = LocalSubprocess::with_spill_dir(tmp.path.join("spills"));
+        let handle = proc_svc
+            .spawn(SubprocessSpawnSpec {
+                argv: vec!["sleep".into(), "30".into()],
+                cwd: tmp.path.clone(),
+                stdio: collect_stdio(SubprocessStdinMode::Ignore, 1024, None),
+                grace_ms: 150,
+                abort: None,
+                env: BTreeMap::new(),
+            })
+            .unwrap();
+        let pgid = handle.pid();
+        assert!(
+            unix_signal::process_group_alive(pgid),
+            "live spawned process group must be reported alive"
+        );
+        let _ = handle.close();
+        assert!(
+            !unix_signal::process_group_alive(pgid),
+            "terminated and closed process group must be reported dead"
+        );
     }
 }

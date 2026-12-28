@@ -1,9 +1,10 @@
-//! `harness-fs` — Filesystem capability seam, local host provider (`LocalFileSystem`),
-//! per-session observation policy (`ObservedStateGate`), pure patch parsing/application
-//! (`fs_patch`), ripgrep-backed search (`search`: `glob` / `grep`), `str_replace_editor`
-//! (`editor`: `view` / `create` / `str_replace` / `insert`), bounded read
-//! windowing/rendering, contextual hunk diffing, and model-facing `read` / `write` /
-//! `edit` / `apply_patch` / `glob` / `grep` / `str_replace_editor` tools.
+//! `harness-fs` — Filesystem capability seam, local host provider (`LocalFileSystem`) with
+//! pure-`std` polling watcher (`watch`), per-session observation policy (`ObservedStateGate`),
+//! pure patch parsing/application (`fs_patch`), ripgrep-backed search (`search`: `glob` /
+//! `grep`), `str_replace_editor` (`editor`: `view` / `create` / `str_replace` / `insert`),
+//! bounded read windowing/rendering, contextual hunk diffing, and model-facing `read` /
+//! `read_image` / `write` / `edit` / `apply_patch` / `glob` / `grep` / `str_replace_editor`
+//! tools.
 //!
 //! # Provenance
 //! - **DSH baseline** (`dsh-v0.4.0-rc.1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`):
@@ -14,7 +15,7 @@
 //!     `FsErrorCode`, `FsError`)
 //!   - `upstream/dsh/packages/fs/fs/src/errno.ts:18-33` (`fsErrorFromErrno`)
 //!   - `upstream/dsh/packages/fs/fs/src/index.ts:111-418` (`FileSystem` abstract seam,
-//!     including `patchText` `:365-372` and `moveFile` `:403-418`)
+//!     including `watch` `:116-132`, `patchText` `:365-372`, and `moveFile` `:403-418`)
 //!   - `upstream/dsh/packages/fs/fs-patch/src/types.ts:1-54` (`PatchHunk`,
 //!     `PatchOperation`, `HunkApplyFailure`, `ApplyHunksResult`)
 //!   - `upstream/dsh/packages/fs/fs-patch/src/parse.ts:1-175` (`PatchParseError`,
@@ -23,8 +24,8 @@
 //!     `seekSequence`, EOF tail semantics, trailing empty-line sentinel retry)
 //!   - `upstream/dsh/packages/fs/fs-patch/src/index.ts:1-5` (`fs-patch` exports)
 //!   - `upstream/dsh/packages/fs/fs-local/src/index.ts:34-220` (`LocalFileSystem`,
-//!     `Config`, `DEFAULT_DIFF_BASIS_MAX_BYTES`, ordered per-target locking, `contains`,
-//!     `fileUrl`, `patchText` `:199-203`, `moveFile` `:209-217`)
+//!     `Config`, `DEFAULT_DIFF_BASIS_MAX_BYTES`, `watch` `:59-77`, ordered per-target
+//!     locking, `contains`, `fileUrl`, `patchText` `:199-203`, `moveFile` `:209-217`)
 //!   - `upstream/dsh/packages/fs/fs-local/src/fsio.ts:29-174` (`expandHomePrefix`,
 //!     `readByteWindow`, `streamWholeText`, sibling staging dir/file naming)
 //!   - `upstream/dsh/packages/util/file-operations/src/index.ts:227-843,910-995`
@@ -45,6 +46,13 @@
 //!     `WindowResult`, `FileReadOutcome`, `buildWindow`, `formatReadOutput`)
 //!   - `upstream/dsh/packages/fs/tool-fs/src/read-target.ts:19-53`
 //!     (`requireRegularReadTarget`, `resolveRegularReadTarget`)
+//!   - `upstream/dsh/packages/fs/tool-fs/src/read-image.ts:1-385` & `image-error.ts:1-36`
+//!     (`IMAGE_INPUT_ERROR_CODES`, `PNG_SIGNATURE`, `JPEG_SIGNATURE`, `sniffImageMediaType`,
+//!     `imageMediaTypeForPath`, `formatImageReadOutput`, `read_image` pre-read gates, bounded
+//!     `readBytes`, `saveFailureDetail`, `presentCall`)
+//!   - `upstream/dsh/packages/attachment/attachment/src/{types,error}.ts` &
+//!     `attachment-local/src/{index,image}.ts` (default image byte/pixel/dimension caps and
+//!     `AttachmentError` admission codes)
 //!   - `upstream/dsh/packages/fs/tool-fs/src/write.ts:25-153` (`parseWriteArgs`,
 //!     `formatWriteOutput`, `write` tool)
 //!   - `upstream/dsh/packages/fs/tool-fs/src/edit.ts:19-170` (`parseEditArgs`,
@@ -97,10 +105,11 @@
 //!     isolated inside `harness-fs` / `harness-exec`; `harness-core` keeps zero ambient side
 //!     effects, Invariant #3)
 //!   - `upstream/blood-guide/packages.txt:15-30` (`declared_caps = [Cap::Fs]` on `read`,
-//!     `write`, `edit`, `apply_patch`, `glob`, `grep`, and `str_replace_editor`,
+//!     `read_image`, `write`, `edit`, `apply_patch`, `glob`, `grep`, and `str_replace_editor`,
 //!     deny-by-default under `CapabilityGate`, Invariant #2)
-//!   - `upstream/blood-guide/ownership.txt:39-48` (`#[must_use]` `StagingDir` and consuming
-//!     `LocalSubprocessHandle::close(self)`, Invariant #4)
+//!   - `upstream/blood-guide/ownership.txt:39-48` (`#[must_use]` `StagingDir`, consuming
+//!     `FsWatchHandle::close(self)`, and consuming `LocalSubprocessHandle::close(self)`,
+//!     Invariant #4)
 //!   - `upstream/blood-guide/style.txt:36-52` & `upstream/blood-guide/traps.txt` (closed
 //!     enums making invalid states unrepresentable, `patch/` directory grouping, UTF-8
 //!     boundary-safe streaming/truncation)
@@ -109,18 +118,24 @@
 //!   - Synchronous pure-`std` API replaces Node `Promise`/`AsyncIterable`/`AbortSignal`
 //!     (`Option<&AtomicBool>` / `Option<Arc<AtomicBool>>` cancellation; `stream_text` returns
 //!     a boxed synchronous `Iterator<Item = Result<String, FsError>>`).
-//!   - `watch` (chokidar) is deferred to a subsequent batch; the trait default returns
-//!     explicit unsupported `FS_IO_ERROR` (and `FS_ABORTED` if cancelled), matching
-//!     upstream's default `watch` rejection.
+//!   - `watch` uses a pure-`std` bounded-interval polling thread (mtime/size/Unix ino+ctime
+//!     snapshot diff, default 100 ms, range 10..=60_000 ms) instead of `chokidar`/`notify`,
+//!     preserving zero third-party dependencies; base `FileSystem::watch` default checks abort
+//!     (`FS_ABORTED`) and rejects with `FS_IO_ERROR`.
+//!   - `read_image` uses pure-`std` PNG/JPEG/WebP/GIF container & header dimension parsing
+//!     and pure-`std` SHA-256 `attachment_id` generation instead of `sharp`/libvips pixel
+//!     re-encoding & automatic downscaling (`ImageAttachmentSink` provides the seam for a
+//!     future durable attachment store). `read_image_tool` is exposed independently alongside
+//!     `fs_tools`'s 4-tool signature.
 //!   - Windows / `win32.ts` path and DACL replacement semantics are not ported.
 //!   - `FileOperationHooks` (`util-file-operations` test/native hooks) is omitted.
 //!   - `ObservedStateGate` uses an opaque [`FsObservationOwner`] string key rather than JS
 //!     `WeakMap<object, ...>` object identity.
 //!   - `sandbox` escalation fields (`ESCALATION_SCHEMA_FIELDS`, `sandboxPolicy`),
-//!     `exec-host` routing, `read_image`, and concrete `spillStore` backend are deferred to
-//!     subsequent batches; `LocalFileSystemConfig::confined_root` and
-//!     `SearchToolContext::confined_root` provide optional containment defense-in-depth prior
-//!     to the dedicated P0 `fs-sandbox` batch.
+//!     `exec-host` routing, and concrete `spillStore` backend are deferred to subsequent
+//!     batches; `LocalFileSystemConfig::confined_root` and `SearchToolContext::confined_root`
+//!     provide optional containment defense-in-depth prior to the dedicated P0 `fs-sandbox`
+//!     batch.
 //!   - Packaged `@vscode/ripgrep` is not bundled; `resolve_rg_path` checks explicit config
 //!     `rg_path`, then `HARNESS_RG_PATH`, then system `PATH` for `rg`, returning structured
 //!     `SearchError` when absent. `fs_tools` keeps its 4-tool signature; `glob`/`grep` are
@@ -138,11 +153,13 @@ pub mod fs_patch;
 pub mod local;
 pub mod patch;
 pub mod policy;
+pub mod read_image;
 pub mod read_render;
 pub mod seam;
 pub mod search;
 pub mod tools;
 pub mod types;
+pub mod watch;
 
 pub use diff::{compute_hunk_diffs, remediate_fs_error, FileDiff, DIFF_CONTEXT};
 pub use editor::{
@@ -173,6 +190,15 @@ pub use patch::{
     PlannedOperationKind, APPLY_PATCH_DESCRIPTION, APPLY_PATCH_GUIDANCE,
 };
 pub use policy::{FsObservationOwner, ObservedStateGate};
+pub use read_image::{
+    execute_read_image, format_image_read_output, image_media_type_for_path,
+    parse_image_dimensions, path_basename, path_extname, present_read_image_call, read_image_tool,
+    sha256_attachment_id, sniff_image_media_type, ImageAttachmentSaveInput, ImageAttachmentSink,
+    ImageDimensions, ImageLimits, ImageMediaType, ImageReadError, ImageReadErrorCode,
+    ImageReadMetadata, ImageReadOutcome, ImageRouteCapability, ReadImageCallView, ReadImageContext,
+    DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGE_DIMENSION, DEFAULT_MAX_IMAGE_PIXELS,
+    DEFAULT_MAX_MESSAGE_IMAGE_BYTES, IMAGE_INPUT_ERROR_CODES, JPEG_SIGNATURE, PNG_SIGNATURE,
+};
 pub use read_render::{
     build_window, format_read_output, FileReadOutcome, FileTextLine, ReadToolCaps, ReadWindow,
     WindowResult, READ_LIMIT, READ_MAX_BYTES, READ_MAX_LINE_LENGTH, STREAM_MIN_SIZE,
@@ -210,4 +236,8 @@ pub use types::{
     FsMoveOutcome, FsMoveSourceFailure, FsMoveSourceRemoval, FsObservation, FsPathEntryType,
     FsPathInfo, FsResolveOptions, FsTarget, FsTargetKey, FsVersion, FsWriteBytesOutcome,
     FsWriteIntent, FsWriteOperation, FsWriteOutcome, FS_ERROR_CODES,
+};
+pub use watch::{
+    validate_watch_poll_interval_ms, FsWatchCallback, FsWatchCloser, FsWatchEvent, FsWatchHandle,
+    DEFAULT_WATCH_POLL_INTERVAL_MS, MAX_WATCH_POLL_INTERVAL_MS, MIN_WATCH_POLL_INTERVAL_MS,
 };

@@ -46,9 +46,11 @@
 //!   - Synchronous pure-`std` API replaces Node `Promise`/`AbortSignal`/Node streams (`Arc<AtomicBool>`
 //!     cancellation; pipe mode exposes `std::process::{ChildStdin, ChildStdout, ChildStderr}`).
 //!   - Managed process range is a POSIX process group (`CommandExt::process_group(0)` +
-//!     `extern "C" kill(-pgid, sig)` for `SIGTERM -> grace_ms -> SIGKILL`); Linux systemd-scope
-//!     and `win32-process` job runners are deferred (grandchildren escaping via `setsid` are outside
-//!     observation range; non-Unix targets fall back to `child.kill()`).
+//!     `extern "C" kill(-pgid, sig)` for `SIGTERM -> grace_ms -> SIGKILL`); Linux `process_group_alive`
+//!     additionally scans `/proc/<pid>/stat` to exclude zombie (`Z`) / dead (`X`) members left under
+//!     non-reaping PID 1 (falling back to `kill` when `/proc` is unreadable/unparseable; M2-011);
+//!     Linux systemd-scope and `win32-process` job runners are deferred (grandchildren escaping via
+//!     `setsid` are outside observation range; non-Unix targets fall back to `child.kill()`).
 //!   - `control` fd 7 constants (`SUBPROCESS_CONTROL_FD`, `SUBPROCESS_CONTROL_ENV`) are registered
 //!     only; inherited fd 7 transport (Node-child protocol) is not implemented.
 //!   - Terminal/PTY (`spawnTerminal`, `tool-bash-persistent`), proxy child env overlay

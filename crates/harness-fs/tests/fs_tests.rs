@@ -765,19 +765,17 @@ fn write_through_symlink_updates_target_and_keeps_symlink_intact() {
 }
 
 #[test]
-fn deferred_watch_returns_explicit_unsupported_and_respects_abort() {
+fn watch_and_patch_respect_abort_flag() {
     let tmp = TempDir::new("deferred");
     let fs_local = local_fs(tmp.path());
     let target = fs_local.resolve("a.txt", &FsResolveOptions::default()).unwrap();
 
-    assert_eq!(
-        fs_local.watch(&target, None).unwrap_err().code,
-        FsErrorCode::IoError
-    );
-
     let abort = AtomicBool::new(true);
     assert_eq!(
-        fs_local.watch(&target, Some(&abort)).unwrap_err().code,
+        fs_local
+            .watch(&target, Box::new(|_| {}), Some(&abort))
+            .unwrap_err()
+            .code,
         FsErrorCode::Aborted
     );
     assert_eq!(

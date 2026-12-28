@@ -295,7 +295,7 @@ pub fn format_edit_output(display_path: &str, replace_all: bool) -> String {
 
 /// Observe absence and require a regular file target
 /// (`upstream/dsh/packages/fs/tool-fs/src/read-target.ts:19-33`).
-fn require_regular_read_target(
+pub(crate) fn require_regular_read_target(
     ctx: &FsToolContext,
     target: &FsTarget,
     info: Option<FsInfo>,

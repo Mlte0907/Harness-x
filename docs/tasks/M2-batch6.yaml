@@ -1,0 +1,104 @@
+# M2 第六批 僵尸判活修复 + read-image/watch (主人 2026-12-28 10:13 说继续, 今日 agy 批次授权延续)
+# 僵尸修复源: Gemini 实跑 Advisory (dba6411): harness-exec 进程组终止测试在
+#   非回收型 PID1 下孙进程变僵尸, process_group_alive 仍判活致超时挂起;
+#   建议 Linux 扫 /proc 排除 Z/X 状态。
+# read-image 出处 upstream/dsh/packages/fs/tool-fs/src/read-image.ts (385 行)
+#   + image-error.ts; watch 出处 fs/src/index.ts:124-132 seam 默认未支持 +
+#   fs-local/src/index.ts:59-77 chokidar 实现。
+# 延后登记: sandbox MutationPolicy/fs-sandbox (P0 安全, Gemini 最高档门禁,
+#   等最高档恢复), fs-exec-host 路由, write/edit-intent waterfall 钩子。
+batch: M2-batch6
+upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+remaining_after_batch:
+  - fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁, 等最高档恢复)
+  - fs-exec-host 后续批
+  - terminal/PTY, pwsh/Windows, mcp/compaction/context/skill/web 按 M2 顺序
+  - 版本号不发 0.1.1 (攒批/阶段门再 patch+1)
+
+hard_constraints:
+  - 密钥不入代码/日志/错误; 错误结构化 code+expected+found+location+fix_hint (AGENTS §6)
+  - core 零直接 IO 不变式不破: harness-core 不改
+  - 纯 std 零新第三方依赖 (watch 不引入 notify/chokidar 等价 crate, 轮询实现登记差异)
+  - 测试只用本地临时目录/本地进程, 不联网不烧额度
+  - 模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回
+  - 动手前必读: upstream/dsh/packages/fs/tool-fs/src/read-image.ts 全文,
+    image-error.ts, fs/src/index.ts watch seam, fs-local/src/index.ts watch 实现,
+    upstream/blood-guide/, crates/harness-exec/src/local.rs process_group_alive
+    及调用处, crates/harness-fs/src/{seam,tools,types}.rs
+
+cards:
+  - card_id: M2-011
+    title: harness-exec 僵尸判活修复 (Linux /proc 排除 Z/X)
+    upstream_group: packages/subprocess (自有修复, Gemini Advisory)
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-exec
+    priority: P1
+    invariants: [4]
+    acceptance:
+      - "process_group_alive 在 Linux 下: kill(-pgid,0) 判活后扫 /proc, 组内仅剩 Z/X 状态进程时判死; 有任一非 Z/X 进程判活"
+      - "/proc 不可读/解析失败时回落 kill 判定 (不误杀活组); 非 Linux 平台行为不变"
+      - "解析 /proc/<pid>/stat 的 pgrp 与 state 字段须处理 comm 含空格/括号 (从最后一个 ')' 后切分)"
+      - "单测: stat 解析 (含空格 comm/Z/X/正常状态)、僵尸组判死逻辑 (纯函数注入样本)、活组判活不回归"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps]
+    known_differences:
+      - "自有修复 (Gemini Advisory dba6411): DSH upstream subprocess-local 在 Linux 下可使用 systemd-scope 等机制, 本仓纯 std 进程组路径在 kill(-pgid,0) 判活后仅在 #[cfg(target_os = \"linux\")] 下扫描 /proc/<pid>/stat 排除 Z/X 状态进程"
+      - "/proc 读取或任意 stat 解析失败 (含不可读/空 /proc) 时统一返回 Indeterminate 并回落 kill(-pgid,0) 判定 (不误杀活组); 当 /proc 可读但未见目标 pgrp 成员时二次核对 kill(-pgid,0) 以区分并发回收与不可见成员; 非 Linux 平台行为保持不变"
+      - "spawn_process_monitor 将 process_group_alive 移出 shared.state 锁外执行, 避免 /proc 扫描阻塞并发 terminate()/wait()"
+  - card_id: M2-012
+    title: read-image 工具落 harness-fs (对照 tool-fs/read-image.ts)
+    upstream_group: packages/fs/tool-fs
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-fs
+    priority: P1
+    invariants: [1, 2, 3]
+    acceptance:
+      - "格式嗅探/尺寸解析/大小上限/错误文案逐项对照 read-image.ts 与 image-error.ts, 出处行号标注"
+      - "declared_caps=[Cap::Fs], 经 seam readBytes 有界读取, 超限/非图片/不存在 fail-closed 结构化错误"
+      - "单测 (临时目录): 各支持格式最小样本/截断文件/超限/非图片/未授权 Cap 拒绝"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps]
+    known_differences:
+      - "纯 std 零新第三方依赖: 以纯 std 二进制容器与头解析器 (PNG IHDR+IEND 分块完整校验 / JPEG SOF+SOS+EOI / WebP RIFF+VP8/VP8L/VP8X / GIF87a/GIF89a LSD+0x3B 尾字节) 替代 DSH 的 sharp/libvips 全像素解码、EXIF 旋转与自动缩图重编码; 超像素/超边长按 DSH 文案 fail-closed 拒绝, 缩图与落盘存储通过可插拔 ImageAttachmentSink seam 预留给后续 harness-attachment 批"
+      - "内置纯 std FIPS 180-4 SHA-256 生成规范 sha256:<64-hex> attachmentId, 未挂载外部 ImageAttachmentSink 时直接产出兼容 ImageReadMetadata"
+      - "以显式 ImageRouteCapability (Supported / Unsupported { model } / Unavailable) 与 attachment_service_available 建模上游 ctx.llm.resolveModelInfo 与 ctx.get('attachments') 门禁, 不在 harness-fs 内耦合 Cordis 运行时或改动 harness-core"
+      - "harness-core::ToolExecutionSuccess 当前承载 JSON value + Vec<String> 文本块 (无独立 Image ContentBlock 且本批不改 harness-core), read_image_tool 返回结构化 JSON value ({path, image}) 与 DSH formatImageReadOutput XML 信封; fs_tools 保持 4 工具签名, read_image_tool 独立导出且 declared_caps=[Cap::Fs]"
+      - "未覆盖上游 exec-host 路由与 PTC 绑定 (延后至对应批)"
+  - card_id: M2-013
+    title: watch seam + 本地轮询实现 (对照 fs seam + fs-local chokidar)
+    upstream_group: packages/fs/fs + packages/fs/fs-local
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-fs
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "seam watch 签名语义对照 fs/src/index.ts:124-132 (默认未支持 FS_IO_ERROR, 取消 FS_ABORTED)"
+      - "本地实现对照 fs-local/src/index.ts:59-77 语义: 目标树变更回调、错误回调、close 显式终结 (不变式 4, close(self) 消费型)"
+      - "纯 std 轮询 (mtime/size 快照 diff), 间隔可配有界, 线程可 join 不泄漏"
+      - "单测 (临时目录): 变更触发回调/无变更不误报/close 后不再回调/未支持 provider 默认错误"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps]
+    known_differences:
+      - "纯 std 零新第三方依赖: LocalFileSystem::watch 采用有界间隔轮询线程 (默认 100ms, 校验范围 10..=60000ms; 比对 mtime/size 及 Unix dev/ino/ctime 快照, Condvar 即时唤醒退出并 join 线程) 替代 DSH fs-local 的 chokidar/inotify 事件驱动监听, 变更检测存在最多一个轮询周期的延迟"
+      - "同步纯 std seam (own-design): FileSystem::watch(&self, target, on_event: FsWatchCallback, abort: Option<&AtomicBool>) -> Result<FsWatchHandle, FsError> 替换 Node Promise/AbortSignal; 以 #[must_use] 消费型 FsWatchHandle::close(self) (Blood 不变式 4, Drop 兜底停止+join 防泄漏) 替代异步 () => Promise<void>"
+      - "初始化期同步采集基线快照后再返回句柄 (对齐上游 ignoreInitial: true + await once(watcher, 'ready')); 初始化失败先回调 FsWatchEvent::Error 再返回 Err, 不启动后台线程"
+      - "错误事件按 (code, message) 去重上报以避免持久错误按轮询周期刷屏, 恢复正常快照后自动清除去重态"
+
+review_record:
+  agy: |
+    自测通过 (2026-12-28):
+    - RUSTFLAGS='-D warnings' cargo check --workspace --all-targets: 0 warnings, 0 errors
+    - cargo test --workspace: 315 passed, 0 failed, 0 ignored (原 299 + 新增 16: harness-exec +3, harness-fs/read_image_tests +6, harness-fs/watch_tests +7)
+    - harness-core 未改, 版本号未改 (0.1.0), 零新增第三方依赖
+    - 变更/新增文件清单与行数:
+      - crates/harness-exec/src/local.rs (修改, 1749 lines: Linux /proc 排除 Z/X 僵尸判活、comm 含空格/括号 stat 解析、不可读/解析失败回落 kill、+3 单测)
+      - crates/harness-exec/src/lib.rs (修改, 102 lines: Provenance 补充 M2-011 说明)
+      - crates/harness-fs/src/read_image.rs (新增, 1310 lines: read_image 工具、扩展名/魔数嗅探、PNG/JPEG/WebP/GIF 纯 std 尺寸/完整性解析、纯 std SHA-256、字节/像素/边长/媒体类型/路由门禁、五字段结构化错误、declared_caps=[Cap::Fs])
+      - crates/harness-fs/src/watch.rs (新增, 399 lines: FsWatchEvent/FsWatchCallback/FsWatchCloser/消费型 FsWatchHandle::close(self)、有界轮询区间校验与纯 std 快照 diff 轮询线程)
+      - crates/harness-fs/src/seam.rs (修改, 194 lines: FileSystem::watch seam 签名对齐 fs/src/index.ts:116-132, 默认 FS_ABORTED/FS_IO_ERROR)
+      - crates/harness-fs/src/local.rs (修改, 1879 lines: LocalFileSystemConfig::watch_poll_interval_ms 校验与 LocalFileSystem::watch 轮询实现)
+      - crates/harness-fs/src/tools.rs (修改, 843 lines: require_regular_read_target 改为 pub(crate) 供 read_image 复用)
+      - crates/harness-fs/src/lib.rs (修改, 243 lines: 导出 read_image 与 watch 模块并补全 Provenance 标注)
+      - crates/harness-fs/tests/fs_tests.rs (修改, 1312 lines: 原 deferred watch 断言更新为 LocalFileSystem abort 校验, 未支持 provider 测试落 watch_tests.rs)
+      - crates/harness-fs/tests/read_image_tests.rs (新增, 648 lines, 6 tests: 扩展名/嗅探/SHA-256、四格式全样本+无扩展名/点文件、截断/损坏/格式错配/非图片/缺失/目录、字节/像素/边长/允许格式/路由与附件服务门禁、缩图坐标文案+自定义 sink 失败包装、Cap::Fs 默认拒绝与授权放行)
+      - crates/harness-fs/tests/watch_tests.rs (新增, 427 lines, 7 tests: 未支持 provider 默认 FS_IO_ERROR 与 FS_ABORTED、轮询间隔边界校验、单文件变更/忽略同目录兄弟/删除/close 后零回调、不存在路径创建监听、目录直属项监听无误报、运行时错误回调 ELOOP、预取消不回调不启线程)
+      - docs/tasks/M2-batch6.yaml (修改: 填写三卡 known_differences 与 review_record.agy)
+  claude_review: "独立重跑 cargo test --workspace 315 passed (299+16) 0 failed, -D warnings 零警告; 僵尸 classify/parse 逻辑抽查无误 (仅 Z/X 判死/解析失败回落), read_image declared_caps=[Cap::Fs], watch close(self) 消费终结; core/版本号未动, 通过"
+  gemini_rereview: "最高档 gemini-3.1-pro-preview 429, 降 gemini-3-flash-preview Approve 无阻塞 (标注档位; sandbox 批须最高档)"

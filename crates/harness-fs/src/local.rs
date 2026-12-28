@@ -3,10 +3,10 @@
 //! # Provenance
 //! - **DSH baseline** (`dsh-v0.4.0-rc.1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`):
 //!   - `upstream/dsh/packages/fs/fs-local/src/index.ts:34-220` (`Config`,
-//!     `DEFAULT_DIFF_BASIS_MAX_BYTES`, `LocalFileSystem`: per-target ordered locking,
-//!     `resolve`, `processPath`, `processPathFromHostPath`, `fileUrl`, `contains`,
-//!     `stat`, `lstat`, `readText`, `streamText`, `readBytes`, `readByteRange`, `listDir`,
-//!     `writeText`, `writeBytes`, `editText`, `deleteFile`, `moveFile`)
+//!     `DEFAULT_DIFF_BASIS_MAX_BYTES`, `LocalFileSystem`: `watch` `:59-77`, per-target
+//!     ordered locking, `resolve`, `processPath`, `processPathFromHostPath`, `fileUrl`,
+//!     `contains`, `stat`, `lstat`, `readText`, `streamText`, `readBytes`, `readByteRange`,
+//!     `listDir`, `writeText`, `writeBytes`, `editText`, `deleteFile`, `moveFile`)
 //!   - `upstream/dsh/packages/fs/fs-local/src/fsio.ts:29-174` (`stagingDirectoryName`,
 //!     `stagingFileName`, `expandHomePrefix`, `readByteWindow`, `streamWholeText`)
 //!   - `upstream/dsh/packages/util/file-operations/src/index.ts:227-843,914-995`
@@ -51,6 +51,10 @@ use crate::types::{
     FsResolveOptions, FsTarget, FsTargetKey, FsVersion, FsWriteBytesOutcome, FsWriteIntent,
     FsWriteOperation, FsWriteOutcome,
 };
+use crate::watch::{
+    start_local_poll_watch, validate_watch_poll_interval_ms, FsWatchCallback, FsWatchHandle,
+    DEFAULT_WATCH_POLL_INTERVAL_MS,
+};
 
 /// Default exclusive UTF-8 byte cap on each overwrite/delete/move diff basis (10 MiB)
 /// (`upstream/dsh/packages/fs/fs-local/src/index.ts:44`).
@@ -80,6 +84,9 @@ pub struct LocalFileSystemConfig {
     /// `resolve()` rejects targets outside this root (including via `..` or symlinks)
     /// with `FS_SANDBOX_DENIED`. Defaults to `None` to match upstream bare `fs-local`.
     pub confined_root: Option<PathBuf>,
+    /// Pure-`std` polling interval in milliseconds for [`LocalFileSystem::watch`], bounded to
+    /// `[MIN_WATCH_POLL_INTERVAL_MS, MAX_WATCH_POLL_INTERVAL_MS]` (default 100 ms).
+    pub watch_poll_interval_ms: u64,
 }
 
 impl LocalFileSystemConfig {
@@ -90,6 +97,7 @@ impl LocalFileSystemConfig {
             cwd: cwd.into(),
             diff_basis_max_bytes: DEFAULT_DIFF_BASIS_MAX_BYTES,
             confined_root: None,
+            watch_poll_interval_ms: DEFAULT_WATCH_POLL_INTERVAL_MS,
         }
     }
 
@@ -100,6 +108,7 @@ impl LocalFileSystemConfig {
             cwd: root.clone(),
             diff_basis_max_bytes: DEFAULT_DIFF_BASIS_MAX_BYTES,
             confined_root: Some(root),
+            watch_poll_interval_ms: DEFAULT_WATCH_POLL_INTERVAL_MS,
         }
     }
 
@@ -112,6 +121,12 @@ impl LocalFileSystemConfig {
     /// Set an explicit canonical containment root enforced by `resolve()`.
     pub fn with_confined_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.confined_root = Some(root.into());
+        self
+    }
+
+    /// Override the bounded polling interval (in milliseconds) for [`LocalFileSystem::watch`].
+    pub fn with_watch_poll_interval_ms(mut self, interval_ms: u64) -> Self {
+        self.watch_poll_interval_ms = interval_ms;
         self
     }
 }
@@ -140,6 +155,7 @@ impl LocalFileSystem {
                 "set diff_basis_max_bytes to a positive value (default 10 MiB)",
             ));
         }
+        validate_watch_poll_interval_ms(config.watch_poll_interval_ms)?;
         Ok(Self {
             config,
             locks: Mutex::new(HashMap::new()),
@@ -755,6 +771,32 @@ impl FileSystem for LocalFileSystem {
                     source_removal,
                 })
             },
+        )
+    }
+
+    /// Pure-`std` polling watcher (`upstream/dsh/packages/fs/fs-local/src/index.ts:59-77`,
+    /// Blood Invariant #4): watches a single file/absent path or a directory's direct entries
+    /// (`depth: 0`), firing `on_event` on mtime/size/inode snapshot changes or errors until
+    /// explicitly closed via [`FsWatchHandle::close`].
+    fn watch(
+        &self,
+        target: &FsTarget,
+        on_event: FsWatchCallback,
+        abort: Option<&AtomicBool>,
+    ) -> Result<FsWatchHandle, FsError> {
+        check_aborted(abort, "watch")?;
+        let path = PathBuf::from(self.process_path(target));
+        let is_directory = self
+            .stat(target, abort)?
+            .is_some_and(|info| info.entry_type == FsEntryType::Directory);
+        check_aborted(abort, "watch")?;
+        start_local_poll_watch(
+            path,
+            target.display_path.clone(),
+            is_directory,
+            self.config.watch_poll_interval_ms,
+            on_event,
+            abort,
         )
     }
 }

@@ -12,8 +12,9 @@
 //! - **Own design (`own-design`)**:
 //!   - Synchronous pure-`std` trait (`Send + Sync`) replacing Node `Promise`/`AsyncIterable`/
 //!     `AbortSignal`. `stream_text` yields a boxed synchronous `Iterator<Item = Result<String, FsError>>`.
-//!   - `watch` defaults to explicit unsupported `FsError` (`FS_IO_ERROR`) until its
-//!     dedicated batch, matching DSH's default `watch` rejection (`index.ts:126-131`).
+//!   - `watch` takes an [`FsWatchCallback`] and optional abort flag, returning a consuming
+//!     [`FsWatchHandle`] (`close(self)`, Blood Invariant #4). Base default checks abort
+//!     (`FS_ABORTED`) and rejects with `FS_IO_ERROR`, matching DSH `index.ts:126-131`.
 
 use std::sync::atomic::AtomicBool;
 
@@ -23,6 +24,7 @@ use crate::types::{
     FsError, FsErrorCode, FsInfo, FsMoveOptions, FsMoveOutcome, FsPathInfo, FsResolveOptions,
     FsTarget, FsVersion, FsWriteBytesOutcome, FsWriteIntent, FsWriteOutcome,
 };
+use crate::watch::{FsWatchCallback, FsWatchHandle};
 
 /// Boxed synchronous decoded UTF-8 text chunk stream returned by [`FileSystem::stream_text`].
 pub type TextChunkStream = Box<dyn Iterator<Item = Result<String, FsError>> + Send>;
@@ -167,16 +169,26 @@ pub trait FileSystem: Send + Sync {
         abort: Option<&AtomicBool>,
     ) -> Result<FsEditOutcome, FsError>;
 
-    /// Deferred watch seam (`index.ts:126-131`): checks abort, then reports unsupported.
-    fn watch(&self, _target: &FsTarget, abort: Option<&AtomicBool>) -> Result<(), FsError> {
+    /// Observe one file, an absent path (for creation), or a directory's direct entries
+    /// (`upstream/dsh/packages/fs/fs/src/index.ts:116-132`).
+    ///
+    /// Checks `abort` first (`FS_ABORTED`); default implementation rejects with `FS_IO_ERROR`
+    /// when a provider does not support watching. Callers explicitly terminate an active
+    /// watcher via [`FsWatchHandle::close`] (Blood Invariant #4).
+    fn watch(
+        &self,
+        _target: &FsTarget,
+        _on_event: FsWatchCallback,
+        abort: Option<&AtomicBool>,
+    ) -> Result<FsWatchHandle, FsError> {
         check_aborted(abort, "watch")?;
         Err(FsError::new(
             FsErrorCode::IoError,
             "Filesystem watching is not supported by this provider.",
             "a filesystem provider implementing watch",
-            "watch deferred to a later M2 batch",
+            "default FileSystem::watch",
             "harness-fs::seam::FileSystem::watch (dsh fs/src/index.ts:126-131)",
-            "poll stat/list_dir or wait for the watch batch",
+            "use a provider such as LocalFileSystem that supports watching",
         ))
     }
 }
