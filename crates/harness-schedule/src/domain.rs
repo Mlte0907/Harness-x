@@ -1110,8 +1110,18 @@ impl InMemoryScheduleStore {
                         return Ok(ScheduleEditResult::Conflict { id });
                     }
                 }
+                // A5 (batch12 Advisory): out-of-range clock fails closed —
+                // never delete with an empty audit timestamp.
+                let at = format_four_digit_year_instant(now_ms).ok_or_else(|| {
+                    ScheduleError::new(
+                        ScheduleErrorCode::TimeOutOfRange,
+                        "four-digit-year clock instant",
+                        format!("clock returned out-of-range epoch {now_ms}"),
+                        "harness-schedule::domain::InMemoryScheduleStore::edit (delete)",
+                        "inject a valid four-digit-year epoch-ms clock",
+                    )
+                })?;
                 g.tasks.remove(&id);
-                let at = format_four_digit_year_instant(now_ms).unwrap_or_default();
                 g.audit.push(ScheduleAuditEvent::Deleted {
                     id: id.clone(),
                     at,
@@ -1539,5 +1549,69 @@ mod tests {
             render_recurring_reminder_batch_framing(&[(&id, "Check", "2026-09-01T09:00:00.000Z")]);
         assert!(batch.starts_with("[SCHEDULE REMINDER BATCH]\n"));
         assert!(batch.contains(r#""schedule_id":"sched-1""#));
+    }
+
+    #[test]
+    fn delete_with_out_of_range_clock_fails_closed_and_keeps_task() {
+        // A5: Delete must not swallow an out-of-range timestamp into an
+        // empty audit `at` while still deleting the task.
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let now = parse_offset_instant("2026-09-01T08:00:00Z").unwrap();
+        let clock = Arc::new(AtomicI64::new(now));
+        let clock_c = Arc::clone(&clock);
+        let guard = InMemoryScheduleStore::new(
+            Arc::new(move || clock_c.load(Ordering::SeqCst)),
+            Arc::new(FixedTimeZoneResolver::new()),
+            120,
+        );
+        let store = guard.store();
+        let entry = store
+            .create(
+                ScheduleCreateRequest {
+                    title: "Morning check".to_owned(),
+                    prompt: "Summarize".to_owned(),
+                    timing: ScheduleTiming::Daily { daily: DailyInput {
+                        time: "09:00:00".to_owned(),
+                        time_zone: "UTC".to_owned(),
+                    } },
+                    target: None,
+                },
+                None,
+            )
+            .unwrap();
+        let id = entry.record.id().clone();
+        let audit_before = store.audit_events().len();
+
+        // Clock jumps out of four-digit-year range: delete fails closed.
+        clock.store(crate::time::MAX_FOUR_DIGIT_YEAR_MS + 1, Ordering::SeqCst);
+        let err = store
+            .edit(
+                ScheduleEditRequest::Delete {
+                    id: id.clone(),
+                    expected_updated_at: None,
+                },
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ScheduleErrorCode::TimeOutOfRange);
+        assert!(store.view(&id).is_some(), "task must survive failed delete");
+        assert_eq!(store.audit_events().len(), audit_before, "no audit entry on failure");
+
+        // Back in range: delete succeeds with a real audit timestamp.
+        clock.store(now, Ordering::SeqCst);
+        let deleted = store
+            .edit(
+                ScheduleEditRequest::Delete {
+                    id: id.clone(),
+                    expected_updated_at: None,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(deleted, ScheduleEditResult::Deleted { id });
+        assert!(matches!(
+            store.audit_events().last(),
+            Some(ScheduleAuditEvent::Deleted { at, .. }) if !at.is_empty()
+        ));
     }
 }

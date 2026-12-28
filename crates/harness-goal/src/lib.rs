@@ -18,7 +18,10 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use harness_caps::Cap;
-use harness_core::tools::{ToolDefinition, ToolExecutionRequest, ToolExecutionSuccess, ToolFailure, ToolInput};
+use harness_core::tools::{
+    ToolDefinition, ToolErrorInfo, ToolExecutionRequest, ToolExecutionSuccess, ToolFailure,
+    ToolInput,
+};
 
 /// Structured goal error (AGENTS.md §6; codes from `goal/src/domain.ts:104-114`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,7 +221,16 @@ pub fn apply_goal_change(state: &mut GoalFoldState, change: &GoalChange) -> Resu
                     }
                     state.seen_goal_ids.insert(goal.id.clone());
                 }
-                GoalOperation::Clear => unreachable!("clear uses the tombstone variant"),
+                // A1 (batch12 Advisory): a Snapshot carrying Clear is corrupt log
+                // data, not a programmer invariant — fail closed, never panic.
+                GoalOperation::Clear => {
+                    return Err(err(
+                        GoalErrorCode::StateCorrupt,
+                        "clear via GoalChange::Clear tombstone variant",
+                        "GoalChange::Snapshot with operation=Clear",
+                        "append a GoalChange::Clear tombstone instead of a Snapshot",
+                    ));
+                }
                 op => {
                     let current = state.goal.clone().ok_or_else(|| err(GoalErrorCode::NotFound, "current goal", "none", "create a goal first"))?;
                     require_next_revision(&current, &goal.goal_ref())?;
@@ -253,7 +265,9 @@ pub fn apply_goal_change(state: &mut GoalFoldState, change: &GoalChange) -> Resu
                             require_same_definition(&current, goal)?;
                             if current.phase != GoalPhase::Active || goal.phase != GoalPhase::Blocked { return Err(invalid("active->blocked")); }
                         }
-                        GoalOperation::Create | GoalOperation::Clear => unreachable!(),
+                        GoalOperation::Create | GoalOperation::Clear => {
+                            return Err(invalid("non-create/clear operation in snapshot transition"));
+                        }
                     }
                 }
             }
@@ -391,16 +405,60 @@ impl GoalStore {
         Ok(r)
     }
     /// Render the current projection (`tool-goal/src/projection.ts`).
+    ///
+    /// A2 (batch12 Advisory): strings go through RFC 8259 [`json_escape`]
+    /// (Rust `{:?}` emits `\u{..}` escapes that are not valid JSON), and a
+    /// blocked goal surfaces its `blockedReason` (`{code, message}`, else
+    /// `null`) so model/UI consumers see why it is blocked.
     pub fn render(&self) -> String {
         match &self.state.goal {
             None => "{\"goal\":null}".to_owned(),
-            Some(g) => format!(
-                "{{\"goal\":{{\"id\":{:?},\"revision\":{},\"objective\":{:?},\"phase\":{:?},\"roundsStarted\":{},\"maxGoalRounds\":{}}},\"activation\":{:?}}}",
-                g.id, g.revision, g.objective, g.phase.as_str(), self.state.rounds_started,
-                g.max_goal_rounds, self.activation().as_str()
-            ),
+            Some(g) => {
+                let blocked = match &g.blocked_reason {
+                    Some(r) => format!(
+                        "{{\"code\":{},\"message\":{}}}",
+                        json_escape(&r.code),
+                        json_escape(&r.message)
+                    ),
+                    None => "null".to_owned(),
+                };
+                format!(
+                    "{{\"goal\":{{\"id\":{},\"revision\":{},\"objective\":{},\"phase\":{},\"blockedReason\":{},\"roundsStarted\":{},\"maxGoalRounds\":{}}},\"activation\":{}}}",
+                    json_escape(&g.id),
+                    g.revision,
+                    json_escape(&g.objective),
+                    json_escape(g.phase.as_str()),
+                    blocked,
+                    self.state.rounds_started,
+                    g.max_goal_rounds,
+                    json_escape(self.activation().as_str())
+                )
+            }
         }
     }
+}
+
+/// RFC 8259 JSON string escaping (quoted): `\"`, `\\`, `\b`, `\f`, `\n`,
+/// `\r`, `\t`, and `\u00XX` for other C0 controls. Non-ASCII passes through
+/// unescaped, matching `JSON.stringify`.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Tool context; `declared_caps = []` by default (invariant #2).
@@ -427,9 +485,23 @@ fn arg<'a>(req: &'a ToolExecutionRequest, key: &str) -> Option<&'a str> {
         ToolInput::Text(_) => None,
     }
 }
-fn fail(e: GoalError) -> ToolFailure { ToolFailure::new(e.to_string()) }
+/// A3 (batch12 Advisory): every tool failure carries structured
+/// [`ToolErrorInfo`] (`name = "GoalError"`, `code = GOAL_*`) so policy/replay
+/// can route on the code without parsing the message.
+fn fail(e: GoalError) -> ToolFailure {
+    let code = e.code.as_str();
+    ToolFailure::with_info(e.to_string(), ToolErrorInfo::new("GoalError", code))
+}
+fn fail_code(code: GoalErrorCode, message: impl Into<String>) -> ToolFailure {
+    ToolFailure::with_info(message, ToolErrorInfo::new("GoalError", code.as_str()))
+}
 fn lock(ctx: &GoalToolContext) -> Result<std::sync::MutexGuard<'_, GoalStore>, ToolFailure> {
-    ctx.store.lock().map_err(|_| ToolFailure::new("GOAL_STATE_CORRUPT: goal store lock poisoned"))
+    ctx.store.lock().map_err(|_| {
+        fail_code(
+            GoalErrorCode::StateCorrupt,
+            "GOAL_STATE_CORRUPT: goal store lock poisoned",
+        )
+    })
 }
 
 /// `get_goal` tool (`tool-goal/src/index.ts:208-220`).
@@ -444,9 +516,9 @@ pub fn get_goal_tool(ctx: GoalToolContext) -> ToolDefinition {
 pub fn create_goal_tool(ctx: GoalToolContext) -> ToolDefinition {
     let caps = ctx.declared_caps.clone();
     ToolDefinition::new("create_goal", "Create a goal from a direct human request.", move |req| {
-        let objective = arg(req, "objective").ok_or_else(|| ToolFailure::new("GOAL_INVALID_OBJECTIVE: objective is required"))?;
+        let objective = arg(req, "objective").ok_or_else(|| fail_code(GoalErrorCode::InvalidObjective, "GOAL_INVALID_OBJECTIVE: objective is required"))?;
         let max = match arg(req, "max_goal_rounds") {
-            Some(v) => v.parse::<u64>().map_err(|_| ToolFailure::new("GOAL_INVALID_MAX_ROUNDS: not a positive integer"))?,
+            Some(v) => v.parse::<u64>().map_err(|_| fail_code(GoalErrorCode::InvalidMaxRounds, "GOAL_INVALID_MAX_ROUNDS: not a positive integer"))?,
             None => ctx.default_max_rounds,
         };
         let mut store = lock(&ctx)?;
@@ -460,13 +532,13 @@ pub fn create_goal_tool(ctx: GoalToolContext) -> ToolDefinition {
 pub fn update_goal_tool(ctx: GoalToolContext) -> ToolDefinition {
     let caps = ctx.declared_caps.clone();
     ToolDefinition::new("update_goal", "Update the current goal.", move |req| {
-        let id = arg(req, "goal_id").ok_or_else(|| ToolFailure::new("GOAL_NOT_FOUND: goal_id is required"))?.to_owned();
+        let id = arg(req, "goal_id").ok_or_else(|| fail_code(GoalErrorCode::NotFound, "GOAL_NOT_FOUND: goal_id is required"))?.to_owned();
         let revision: u64 = arg(req, "revision").and_then(|v| v.parse().ok())
-            .ok_or_else(|| ToolFailure::new("GOAL_STALE_REVISION: revision must be a positive integer"))?;
-        let action = arg(req, "action").ok_or_else(|| ToolFailure::new("GOAL_INVALID_TRANSITION: action is required"))?;
+            .ok_or_else(|| fail_code(GoalErrorCode::StaleRevision, "GOAL_STALE_REVISION: revision must be a positive integer"))?;
+        let action = arg(req, "action").ok_or_else(|| fail_code(GoalErrorCode::InvalidTransition, "GOAL_INVALID_TRANSITION: action is required"))?;
         let human = arg(req, "authority") == Some("human");
         if matches!(action, "edit" | "pause" | "resume") && !human {
-            return Err(ToolFailure::new("GOAL_INVALID_TRANSITION: edit/pause/resume require a direct human request (authority=human)"));
+            return Err(fail_code(GoalErrorCode::InvalidTransition, "GOAL_INVALID_TRANSITION: edit/pause/resume require a direct human request (authority=human)"));
         }
         let expected = GoalRef { id, revision };
         let now = (ctx.now_ms)();
@@ -474,7 +546,7 @@ pub fn update_goal_tool(ctx: GoalToolContext) -> ToolDefinition {
         match action {
             "edit" => {
                 let max = match arg(req, "max_goal_rounds") {
-                    Some(v) => Some(v.parse::<u64>().map_err(|_| ToolFailure::new("GOAL_INVALID_MAX_ROUNDS: not a positive integer"))?),
+                    Some(v) => Some(v.parse::<u64>().map_err(|_| fail_code(GoalErrorCode::InvalidMaxRounds, "GOAL_INVALID_MAX_ROUNDS: not a positive integer"))?),
                     None => None,
                 };
                 store.edit(&expected, arg(req, "objective"), max, now).map_err(fail)?;
@@ -484,10 +556,10 @@ pub fn update_goal_tool(ctx: GoalToolContext) -> ToolDefinition {
             "complete" => { store.complete(&expected, now).map_err(fail)?; }
             "blocked" => {
                 let reason = arg(req, "blocked_reason")
-                    .ok_or_else(|| ToolFailure::new("GOAL_INVALID_BLOCK_REASON: blocked_reason is required with action blocked"))?;
+                    .ok_or_else(|| fail_code(GoalErrorCode::InvalidBlockReason, "GOAL_INVALID_BLOCK_REASON: blocked_reason is required with action blocked"))?;
                 store.block(&expected, GoalBlockReason::new("blocked", reason).map_err(fail)?, now).map_err(fail)?;
             }
-            other => return Err(ToolFailure::new(format!("GOAL_INVALID_TRANSITION: unknown action {other:?}"))),
+            other => return Err(fail_code(GoalErrorCode::InvalidTransition, format!("GOAL_INVALID_TRANSITION: unknown action {other:?}"))),
         }
         Ok(ToolExecutionSuccess::text(store.render()))
     }).with_declared_caps(caps)
@@ -550,5 +622,141 @@ mod tests {
         assert_eq!(store.create("  padded  ", 1, 0).unwrap_err().code, GoalErrorCode::InvalidObjective);
         assert!(GoalBlockReason::new("NotKebab", "x").is_err());
         assert!(GoalBlockReason::new("ok-code", " padded ").is_err());
+    }
+
+    #[test]
+    fn snapshot_with_clear_operation_fails_closed_not_panic() {
+        // A1: corrupt log entry must be Err(StateCorrupt), state untouched.
+        let mut store = GoalStore::new();
+        let r1 = store.create("ship it", 3, 100).unwrap();
+        let mut state = store.state().clone();
+        let corrupt = GoalChange::Snapshot {
+            operation: GoalOperation::Clear,
+            goal: state.goal.clone().unwrap(),
+            rounds_started: 0,
+            created_at: 100,
+            updated_at: 110,
+        };
+        let err = apply_goal_change(&mut state, &corrupt).unwrap_err();
+        assert_eq!(err.code, GoalErrorCode::StateCorrupt);
+        assert_eq!(state.goal.as_ref().unwrap().goal_ref(), r1);
+        // Replay of a log containing the corrupt entry also fails closed.
+        let mut log = store.log().to_vec();
+        log.push(corrupt);
+        assert_eq!(fold_goal(&log).unwrap_err().code, GoalErrorCode::StateCorrupt);
+    }
+
+    #[test]
+    fn render_escapes_rfc8259_and_surfaces_blocked_reason() {
+        // A2: control chars / quote / backslash must be valid JSON escapes.
+        assert_eq!(json_escape("a\"b\\c\nd\u{0001}e\u{0008}f\u{000c}g\th\ri"),
+                   "\"a\\\"b\\\\c\\nd\\u0001e\\bf\\fg\\th\\ri\"");
+        let mut store = GoalStore::new();
+        let r1 = store.create("ship \"it\"\nnow\u{0002}", 3, 100).unwrap();
+        let rendered = store.render();
+        assert!(rendered.contains(r#"ship \"it\"\nnow\u0002"#), "{rendered}");
+        assert!(rendered.contains("\"blockedReason\":null"), "{rendered}");
+        assert!(!rendered.contains("\\u{"), "Rust-debug escape leaked: {rendered}");
+        store.block(&r1, GoalBlockReason::new("needs-input", "waiting \"x\"").unwrap(), 110).unwrap();
+        let rendered = store.render();
+        assert!(rendered.contains(
+            r#""blockedReason":{"code":"needs-input","message":"waiting \"x\""}"#
+        ), "{rendered}");
+        assert!(rendered.contains("\"phase\":\"blocked\""));
+    }
+
+    #[test]
+    fn goal_tools_enforce_human_authority_and_structured_failures() {
+        // A3: exercise all three tools through the real dispatch path.
+        use harness_caps::{CapabilityGate, Grant};
+        use harness_core::{MemoryToolSink, ToolLogSink, ToolRegistry, ToolsService};
+        use harness_types::ToolCallId;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let clock = AtomicU64::new(1_000);
+        let ctx = GoalToolContext::new(move || clock.fetch_add(10, Ordering::SeqCst));
+        assert!(get_goal_tool(ctx.clone()).declared_caps().is_empty());
+        let svc = ToolsService::new(Arc::new(MemoryToolSink::new()) as Arc<dyn ToolLogSink>);
+        let _g = svc.register(get_goal_tool(ctx.clone())).unwrap();
+        let _c = svc.register(create_goal_tool(ctx.clone())).unwrap();
+        let _u = svc.register(update_goal_tool(ctx)).unwrap();
+        let gate = CapabilityGate::from_grants("test", [Grant::direct([])]);
+        let call = |id: &str, name: &str, args: Vec<(&str, &str)>| {
+            svc.dispatch(
+                &ToolExecutionRequest::new(
+                    ToolCallId::new(id).unwrap(),
+                    name,
+                    ToolInput::map(args),
+                ),
+                &gate,
+            )
+            .unwrap()
+        };
+
+        // get before create: null goal.
+        let out = call("g1", "get_goal", vec![]);
+        assert!(out.is_success());
+        assert_eq!(out.content()[0], "{\"goal\":null}");
+
+        // create missing objective: structured ToolErrorInfo.
+        let out = call("g2", "create_goal", vec![]);
+        let failure = out.as_failure().unwrap();
+        let info = failure.error.info.as_ref().unwrap();
+        assert_eq!(info.name, "GoalError");
+        assert_eq!(info.code, "GOAL_INVALID_OBJECTIVE");
+
+        let out = call("g3", "create_goal", vec![("objective", "ship it"), ("max_goal_rounds", "3")]);
+        assert!(out.is_success(), "{:?}", out.content());
+        assert!(out.content()[0].contains("\"id\":\"goal-1\""));
+
+        // edit/pause/resume without authority=human are intercepted (agent + missing).
+        for (id, args) in [
+            ("g4", vec![("goal_id", "goal-1"), ("revision", "1"), ("action", "pause"), ("authority", "agent")]),
+            ("g5", vec![("goal_id", "goal-1"), ("revision", "1"), ("action", "edit"), ("objective", "x")]),
+            ("g6", vec![("goal_id", "goal-1"), ("revision", "1"), ("action", "resume"), ("authority", "agent")]),
+        ] {
+            let out = call(id, "update_goal", args);
+            let info = out.as_failure().unwrap().error.info.as_ref().unwrap();
+            assert_eq!(info.code, "GOAL_INVALID_TRANSITION", "{id}");
+        }
+        // State untouched by intercepted writes.
+        let out = call("g7", "get_goal", vec![]);
+        assert!(out.content()[0].contains("\"phase\":\"active\""));
+        assert!(out.content()[0].contains("\"revision\":1"));
+
+        // human pause + human resume succeed.
+        let out = call("g8", "update_goal", vec![
+            ("goal_id", "goal-1"), ("revision", "1"), ("action", "pause"), ("authority", "human"),
+        ]);
+        assert!(out.is_success(), "{:?}", out.content());
+        assert!(out.content()[0].contains("\"phase\":\"paused\""));
+        let out = call("g9", "update_goal", vec![
+            ("goal_id", "goal-1"), ("revision", "2"), ("action", "resume"), ("authority", "human"),
+        ]);
+        assert!(out.is_success(), "{:?}", out.content());
+
+        // agent may block (with blockedReason rendered) and complete.
+        let out = call("g10", "update_goal", vec![
+            ("goal_id", "goal-1"), ("revision", "3"), ("action", "blocked"),
+            ("authority", "agent"), ("blocked_reason", "waiting on input"),
+        ]);
+        assert!(out.is_success(), "{:?}", out.content());
+        assert!(out.content()[0].contains("\"blockedReason\":{\"code\":\"blocked\""));
+        let out = call("g11", "update_goal", vec![
+            ("goal_id", "goal-1"), ("revision", "4"), ("action", "resume"), ("authority", "human"),
+        ]);
+        assert!(out.is_success(), "{:?}", out.content());
+        let out = call("g12", "update_goal", vec![
+            ("goal_id", "goal-1"), ("revision", "5"), ("action", "complete"), ("authority", "agent"),
+        ]);
+        assert!(out.is_success(), "{:?}", out.content());
+        assert!(out.content()[0].contains("\"phase\":\"complete\""));
+
+        // unknown action carries structured info too.
+        let out = call("g13", "update_goal", vec![
+            ("goal_id", "goal-1"), ("revision", "6"), ("action", "explode"), ("authority", "human"),
+        ]);
+        assert_eq!(out.as_failure().unwrap().error.info.as_ref().unwrap().code,
+                   "GOAL_INVALID_TRANSITION");
     }
 }

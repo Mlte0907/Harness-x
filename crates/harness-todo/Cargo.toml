@@ -1,0 +1,11 @@
+[package]
+name = "harness-todo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std todo whole-list validation, projection fold, stale-list reminder, and todo_write tool pure logic for HarnessX."
+
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-caps = { path = "../harness-caps" }
+harness-core = { path = "../harness-core" }

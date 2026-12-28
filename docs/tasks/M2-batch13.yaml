@@ -1,0 +1,91 @@
+# M2 第十三批 todo/plan/guard + batch12 Advisory 采纳修复
+batch: M2-batch13
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "A1 采纳: harness-goal apply_goal_change Snapshot+Clear 改 Err(StateCorrupt) 不 unreachable panic"
+  - "A2 采纳: GoalStore::render 改 RFC8259 json_escape, Blocked 输出 blockedReason"
+  - "A3 采纳: goal 三 tool 补单测含 authority=human 写拦截, ToolFailure 填结构化 ToolErrorInfo"
+  - "A4 采纳: harness-jobs pump_job/settle_first_wins 外部 read 移出 inner 锁外再合并"
+  - "A5 部分采纳: next_job_seq checked_add; schedule Delete 越界时间戳 fail-closed; Drop 兜底与 poison 结构化错误评估后登记 (39 处 expect 若改动面过大登记延后并说明)"
+remaining_after_batch:
+  - "fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁, 等最高档恢复)"
+  - "版本号不发 0.1.1 (攒批/阶段门再 patch+1)"
+hard_constraints:
+  - "密钥不入代码/日志/错误/Debug; 错误结构化 code+expected+found+location+fix_hint (AGENTS §6)"
+  - "core 零直接 IO 不变式不破: harness-core 不改"
+  - "纯 std 零新第三方依赖; 新 crate forbid(unsafe_code)"
+  - "测试只用 mock/纯内存/注入时钟, 不联网不烧额度; 线程测试须有超时守卫"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/todo/tool-todo/src/*.ts, upstream/dsh/packages/plan/plan-mode/src/*.ts, upstream/dsh/packages/guard/{repeat-tool-reminder,timeout-policy}/src/*.ts, upstream/blood-guide/, crates/harness-goal/src/lib.rs, crates/harness-jobs/src/registry.rs, crates/harness-schedule/src/"
+cards:
+  - card_id: M2-033
+    title: "batch12 Advisory A1-A5 修复"
+    upstream_group: "packages/goal + packages/jobs + packages/schedule"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: "harness-goal + harness-jobs + harness-schedule"
+    priority: P1
+    invariants: [2, 4]
+    acceptance:
+      - "A1: Snapshot+Clear 返回 Err(StateCorrupt) 不 panic, 测试覆盖"
+      - "A2: render 控制字符合法 JSON 转义, Blocked 含 blockedReason, 测试覆盖"
+      - "A3: get/create/update goal tool 单测含 authority=human 写拦截; ToolFailure 带结构化 ToolErrorInfo"
+      - "A4: pump/settle 外部 read 不在 inner 锁内 (重入/阻塞 mock 测试或锁序证明)"
+      - "A5: next_job_seq checked_add 溢出 fail-closed; schedule Delete 越界 fail-closed; Drop/poison 处置登记"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "A5 poison: jobs/schedule inner 锁 expect(poison) 共约 39 处保留 — 全量结构化 poison 错误需改 list/get 等无 Result 签名, 改动面过大, 评估后登记延后; goal 工具锁已结构化 (GOAL_STATE_CORRUPT+ToolErrorInfo), detach_controller 改 poison-tolerant 供 Drop 兜底; 外部 read 移出锁后持锁 panic 面已缩小"
+      - "A5 Drop: ControllerRegistration 新增 Drop 兜底注销 (显式 detach(self) 仍为首选, Invariant #4); JobPump/ScheduleStoreGuard 无 Drop 兜底 (finish/close 需 sink/返回值, Drop 无法等价执行), 靠 #[must_use] 约束"
+      - "A4 并发语义: pump/settle 锁外 drain 期间 job 被并发 settle/remove 时, 已 drain chunks 丢弃并记 warning (与 append_output 对 settled job 行为一致); settle 竞争落败方 first-wins 返回 Ok(None)/strict 仍 Err"
+      - "A2 render 新增 blockedReason 字段 (null 或 {code,message}), 为投影增字段, 旧消费者忽略未知字段"
+  - card_id: M2-034
+    title: "harness-todo 纯逻辑 (tool-todo)"
+    upstream_group: "packages/todo"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-todo
+    priority: P1
+    invariants: [1, 2, 4]
+    acceptance:
+      - "todo 类型/状态/校验对照 tool-todo/src/{types,index,reminder}.ts 纯逻辑移植"
+      - "tool 参数校验与渲染纯逻辑, declared_caps 说明; client 活接线延后登记"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "client/live 活接线延后: Cordis 注册, session append (todo/write), pre-step reminder 注入, sessionProjections 注册, 浏览器 client 投影均未接; 纯逻辑以 TodoStore/投影 fold/ReminderState 承载"
+      - "tool 参数编码为 own-design ToolInput::Map 行式编码 (status<TAB>content, 空串=清空), 上游 JSON-schema 数组形状随活接线补; 解析后校验语义与 toTodoList 一致; content 含换行暂不可表达"
+      - "字符计数按 Unicode scalar 计, 上游 JS 按 UTF-16 code unit 计 (astral 字符提醒截断点可能差 1-2 chars); MIN_REMINDER_CHARS 同理"
+  - card_id: M2-035
+    title: "harness-plan 纯逻辑 (plan-mode)"
+    upstream_group: "packages/plan"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-plan
+    priority: P1
+    invariants: [1, 2, 4]
+    acceptance:
+      - "plan-mode 类型/错误/状态机对照 plan-mode/src/{types,error,index}.ts 纯逻辑移植, 非法迁移 fail-closed"
+      - "client 活接线延后登记"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "client/live 活接线延后: Cordis service, session append (plan/mode), systemPrompt section 注册, user-questions 通道, per-agent exit tool admission, /plan 命令注册均未接; commit 以 PlanEffect::{AppendMode,Narrate} 返回宿主落盘, 本 crate fold 状态同步推进"
+      - "resolve_config 以 Option<&str>+unknown_keys 建模上游动态 config 校验, 错误码借用 PLAN_STATE_UNAVAILABLE (上游为普通 Error 无 code)"
+      - "validate_exit_plan 失败在 tool 层映射 ToolArgsError/INVALID_ARGS (上游同), 纯函数层错误码为 PLAN_REVISION_REQUESTED 仅作载体"
+  - card_id: M2-036
+    title: "harness-guard 纯逻辑 (repeat-tool-reminder + timeout-policy)"
+    upstream_group: "packages/guard"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-guard
+    priority: P1
+    invariants: [1, 2, 4]
+    acceptance:
+      - "repeat 检测/提醒阈值对照 repeat-tool-reminder/src/index.ts, 注入计数纯逻辑测试"
+      - "timeout policy 对照 timeout-policy/src/index.ts, 注入时钟纯逻辑测试"
+      - "cargo test --workspace 全绿 (基线 490 只增不减), -D warnings 零警告"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "live 活接线延后: Cordis tools/post-execute 与 tools/execute 监听, exec.signal 交换/恢复, dsh-timeout 定时器均未接; repeat 以 agent_key 字符串建模上游 WeakMap<Agent>, timeout 以注入时钟 ArmedDeadline/evaluate_timeout 纯逻辑承载"
+      - "JSON canonicalize 为纯 std 自研解析器: 数字按 JSON.stringify 常见形态归一 (1.0->1, 1e2->100, -0->0), 极端指数/精度形态可能与 JS 有别; 重复键 last-wins 同 JSON.parse; 畸形 JSON 走 raw-string fallback 同上游"
+      - "preview_arguments 字符计数按 Unicode scalar, 上游 UTF-16 code unit (astral 字符差 1-2 chars); 检测链 key 始终用全量 canonical 串不受影响"
+      - "timeout 到期判定 now>=deadline; 上游 deadline() 内部语义 (util/timeout) 未在本批移植范围, 活接线时对齐"
+review_record:
+  author: "agy 额度耗尽 (约 28 分钟重置), 按降级表 Muse 降级补写 M2-033..036 全部四卡"
+  claude_self_check: "cargo test --workspace 519 passed (基线 490+29: goal+3/jobs+3/schedule+1/todo 7/plan 8/guard 7), RUSTFLAGS='-D warnings' cargo check --workspace --all-targets 零警告; harness-core 未改; 纯 std 零新第三方依赖 (新 crate 仅 path 依赖 harness-types/caps/core); 未 git 提交/推送"
+  flaky_note: "复跑中 harness-mcp 既有集成测试 advisory_a2_bounded_channel_close_never_blocks_under_notification_flood 偶发 ExecutableFileBusy spawn 失败 (本批未改 harness-mcp; 多数复跑 519/0 全绿), 登记待后续批次处理"
+  gemini_rereview: "待复核 (本批非 P0 安全模块; sandbox 批仍等 Gemini 最高档恢复)"

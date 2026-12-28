@@ -168,6 +168,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-guard"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-core",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-jobs"
 version = "0.1.0"
 dependencies = [
@@ -198,6 +207,15 @@ dependencies = [
  "harness-caps",
  "harness-exec",
  "harness-settings",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-plan"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-core",
  "harness-types",
 ]
 
@@ -254,6 +272,15 @@ dependencies = [
  "harness-caps",
  "harness-core",
  "harness-subagent",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-todo"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-core",
  "harness-types",
 ]
 

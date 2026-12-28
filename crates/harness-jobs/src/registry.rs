@@ -155,6 +155,18 @@ impl ControllerRegistration {
     }
 }
 
+/// A5 (batch12 Advisory) Drop backstop: forgetting `detach()` must not leak a
+/// controller registration forever. Explicit consuming `detach(self)` stays
+/// the preferred path (Invariant #4); Drop only unregisters and never panics
+/// (poison-tolerant lock in `detach_controller`).
+impl Drop for ControllerRegistration {
+    fn drop(&mut self) {
+        if !self.detached {
+            self.registry.detach_controller(self.token);
+        }
+    }
+}
+
 struct ControllerEntry {
     _name: String,
     /// `None` means global controller (serves every owner); `Some(scope)` serves that scope only.
@@ -330,11 +342,12 @@ impl LocalJobRegistry {
     }
 
     fn detach_controller(&self, token: u64) {
-        self.inner
-            .lock()
-            .expect("LocalJobRegistry mutex poisoned")
-            .controllers
-            .remove(&token);
+        // Poison-tolerant: called from Drop, must never panic. If the mutex is
+        // poisoned the registry is already fail-closed elsewhere; unregistering
+        // is best-effort here.
+        if let Ok(mut g) = self.inner.lock() {
+            g.controllers.remove(&token);
+        }
     }
 
     /// Preflight access, controller coverage, validation, and concurrency limit, then run `starter`
@@ -430,7 +443,17 @@ impl LocalJobRegistry {
             }
 
             let id = loop {
-                g.next_job_seq = g.next_job_seq.saturating_add(1);
+                // A5: checked_add fail-closed — saturating would reissue the
+                // same id forever once the sequence space is exhausted.
+                g.next_job_seq = g.next_job_seq.checked_add(1).ok_or_else(|| {
+                    JobError::new(
+                        JobErrorCode::JobLimitReached,
+                        "job id sequence space (next_job_seq < u64::MAX)",
+                        "next_job_seq exhausted at u64::MAX",
+                        location,
+                        "start a new registry/session; job ids are not reused",
+                    )
+                })?;
                 let candidate =
                     JobId::new(format!("{}-{:016x}", spec.kind, g.next_job_seq))?;
                 if !g.jobs.contains_key(&candidate) {
@@ -592,8 +615,16 @@ impl LocalJobRegistry {
     }
 
     /// Deterministically run one pull-source drain round on `id`.
+    ///
+    /// A4 (batch12 Advisory): the external `JobOutputSource::read` runs
+    /// WITHOUT the `inner` lock (take pump out -> drain into a collecting
+    /// sink -> re-lock and merge), so a slow/blocking/re-entrant source can
+    /// neither stall nor deadlock the registry. Chunks drained while the job
+    /// concurrently settled/was removed are dropped with a warning, matching
+    /// `append_output`'s settled-job behavior.
     pub fn pump_job(&self, id: &JobId) -> Result<(), JobError> {
-        let output_event = {
+        // Phase 1 (locked): validate + take the pump out.
+        let (mut pump, retain_bytes, prev_total) = {
             let mut g = self.inner.lock().expect("LocalJobRegistry mutex poisoned");
             let retain_bytes = g.config.retain_bytes;
             let Some(job) = g.jobs.get_mut(id) else {
@@ -602,20 +633,36 @@ impl LocalJobRegistry {
             if job.status.is_terminal() {
                 return Ok(());
             }
-            let Some(mut pump) = job.pump.take() else {
+            let Some(pump) = job.pump.take() else {
                 return Ok(());
             };
-            let prev_total = job.ring.total();
-            let mut sink = LocalPumpSink {
-                ring: &mut job.ring,
-                retain_bytes,
-                spill_paths: &mut job.spill_paths,
-                warnings: Vec::new(),
+            (pump, retain_bytes, job.ring.total())
+        };
+        // Phase 2 (unlocked): external reads.
+        let mut sink = CollectingSink::default();
+        pump.drain_once(&mut sink);
+        // Phase 3 (locked): merge + restore pump if still live.
+        let output_event = {
+            let mut g = self.inner.lock().expect("LocalJobRegistry mutex poisoned");
+            g.warnings.extend(std::mem::take(&mut sink.warnings));
+            let Some(job) = g.jobs.get_mut(id) else {
+                g.warnings.push(format!(
+                    "jobs: pump output for removed job {id} dropped"
+                ));
+                return Ok(());
             };
-            pump.drain_once(&mut sink);
-            let sink_warnings = sink.warnings;
+            if job.status.is_terminal() {
+                g.warnings.push(format!(
+                    "jobs: pump output for settled job {id} dropped"
+                ));
+                return Ok(());
+            }
+            sink.merge_into(job, retain_bytes);
+            if job.pump.is_none() {
+                job.pump = Some(pump);
+            }
             let new_total = job.ring.total();
-            let ev = if new_total != prev_total {
+            if new_total != prev_total {
                 Some((
                     JobEvent::Output {
                         id: job.id.clone(),
@@ -627,10 +674,7 @@ impl LocalJobRegistry {
                 ))
             } else {
                 None
-            };
-            job.pump = Some(pump);
-            g.warnings.extend(sink_warnings);
-            ev
+            }
         };
         if let Some((ev, owner, scope)) = output_event {
             self.events.emit(&ev, owner.as_ref(), scope.as_deref());
@@ -798,10 +842,12 @@ impl LocalJobRegistry {
         strict: bool,
     ) -> Result<Option<JobView>, JobError> {
         let finished_at = (self.clock)();
-        let emitted = {
+        // A4: take the pump out under the lock, run the final external drain
+        // (`index.ts:296`, `pump.ts:103`) WITHOUT the lock, then re-lock,
+        // re-validate (a concurrent settle/remove wins), merge, and settle.
+        let taken = {
             let mut g = self.inner.lock().expect("LocalJobRegistry mutex poisoned");
             let retain_bytes = g.config.retain_bytes;
-            let settled_retain_bytes = g.config.settled_retain_bytes;
             let Some(job) = g.jobs.get_mut(id) else {
                 return Err(not_found_err(id));
             };
@@ -811,19 +857,29 @@ impl LocalJobRegistry {
                 }
                 return Ok(None);
             }
-
-            // Final pull-source drain before closing and trimming the ring (`index.ts:296`, `pump.ts:103`).
-            let mut pump_warnings = Vec::new();
-            if let Some(pump) = job.pump.take() {
-                let mut sink = LocalPumpSink {
-                    ring: &mut job.ring,
-                    retain_bytes,
-                    spill_paths: &mut job.spill_paths,
-                    warnings: Vec::new(),
-                };
-                pump.finish(&mut sink);
-                pump_warnings = sink.warnings;
+            (job.pump.take(), retain_bytes)
+        };
+        let (pump, retain_bytes) = taken;
+        let mut sink = CollectingSink::default();
+        if let Some(pump) = pump {
+            pump.finish(&mut sink);
+        }
+        let emitted = {
+            let mut g = self.inner.lock().expect("LocalJobRegistry mutex poisoned");
+            let settled_retain_bytes = g.config.settled_retain_bytes;
+            let Some(job) = g.jobs.get_mut(id) else {
+                return Err(not_found_err(id));
+            };
+            if job.status.is_terminal() {
+                // Concurrent settle won while draining unlocked; drained
+                // chunks are dropped (first-wins), strict still fails closed.
+                if strict {
+                    let _ = job.status.transition(outcome.status.to_job_status())?;
+                }
+                return Ok(None);
             }
+            sink.merge_into(job, retain_bytes);
+            let pump_warnings = std::mem::take(&mut sink.warnings);
 
             let target_status = outcome.status.to_job_status();
             job.status = job.status.transition(target_status)?;
@@ -1068,23 +1124,37 @@ impl LocalJobRegistry {
     }
 }
 
-struct LocalPumpSink<'a> {
-    ring: &'a mut OutputRing,
-    retain_bytes: usize,
-    spill_paths: &'a mut Vec<Option<String>>,
+/// Collecting [`PumpSink`] for A4: external source reads drain into owned
+/// buffers while the registry lock is released; [`Self::merge_into`] then
+/// applies chunks/spills to the job under the lock, preserving drain order.
+#[derive(Default)]
+struct CollectingSink {
+    chunks: Vec<(String, Option<JobAppendOptions>)>,
+    spills: Vec<(usize, Option<String>)>,
     warnings: Vec<String>,
 }
 
-impl<'a> PumpSink for LocalPumpSink<'a> {
+impl CollectingSink {
+    fn merge_into(&mut self, job: &mut TrackedJob, retain_bytes: usize) {
+        for (text, options) in std::mem::take(&mut self.chunks) {
+            job.ring.append(&text, options, retain_bytes);
+        }
+        for (index, path) in std::mem::take(&mut self.spills) {
+            if job.spill_paths.len() <= index {
+                job.spill_paths.resize(index + 1, None);
+            }
+            job.spill_paths[index] = path;
+        }
+    }
+}
+
+impl PumpSink for CollectingSink {
     fn append(&mut self, text: &str, options: Option<JobAppendOptions>) {
-        self.ring.append(text, options, self.retain_bytes);
+        self.chunks.push((text.to_owned(), options));
     }
 
     fn spill(&mut self, index: usize, path: Option<String>) {
-        if self.spill_paths.len() <= index {
-            self.spill_paths.resize(index + 1, None);
-        }
-        self.spill_paths[index] = path;
+        self.spills.push((index, path));
     }
 
     fn warn(&mut self, message: String) {
@@ -1476,5 +1546,118 @@ mod tests {
         ));
 
         ctrl.detach();
+    }
+
+    /// Source whose `read` re-enters the registry (`list` takes `inner`).
+    /// If pump/settle held the lock during the external read this deadlocks;
+    /// the timeout guard turns that into a test failure instead of a hang.
+    struct ReentrantSource {
+        registry: std::sync::Weak<LocalJobRegistry>,
+        reads: usize,
+        offset: usize,
+    }
+    impl JobOutputSource for ReentrantSource {
+        fn read(&mut self, _from_byte: usize) -> Result<JobSourceRead, String> {
+            if let Some(reg) = self.registry.upgrade() {
+                // Re-entrant registry access from inside the external read.
+                let _ = reg.list(None);
+                let _ = reg.warnings();
+            }
+            self.reads += 1;
+            let text = format!("chunk{}\n", self.reads);
+            self.offset += text.len();
+            Ok(JobSourceRead {
+                text,
+                next_offset: self.offset,
+                lossy: false,
+                spill_path: None,
+            })
+        }
+    }
+
+    fn run_with_timeout<T: Send + 'static>(
+        what: &'static str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{what} did not finish in 10s (inner lock held during external read?)"))
+    }
+
+    #[test]
+    fn pump_and_settle_external_reads_run_outside_inner_lock() {
+        // A4: re-entrant source must not deadlock pump_job or settle.
+        let reg = LocalJobRegistry::new(LocalJobRegistryConfig::default(), fixed_clock()).unwrap();
+        let ctrl = reg.attach_controller("global", None);
+        let source = ReentrantSource {
+            registry: Arc::downgrade(&reg),
+            reads: 0,
+            offset: 0,
+        };
+        // start() performs the initial drain (read #1, re-entrant).
+        let id = reg
+            .start(JobStartSpec::new("bash", "reentrant"), vec![Box::new(source)], |_| {
+                Ok(MockHooks::new(false))
+            })
+            .unwrap();
+
+        let reg2 = Arc::clone(&reg);
+        let id2 = id.clone();
+        run_with_timeout("pump_job", move || reg2.pump_job(&id2).unwrap());
+
+        let reg3 = Arc::clone(&reg);
+        let id3 = id.clone();
+        let view = run_with_timeout("settle_first_wins", move || {
+            reg3.settle_first_wins(&id3, JobOutcome::completed(), None, true, false)
+                .unwrap()
+        });
+        assert!(view.is_some());
+
+        // All three drains merged in order (initial + pump + final settle drain).
+        let read = reg.read(&id, None).unwrap();
+        let joined: String = read.chunks.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(joined, "chunk1\nchunk2\nchunk3\n");
+        ctrl.detach();
+    }
+
+    #[test]
+    fn next_job_seq_overflow_fails_closed_without_registering() {
+        // A5: checked_add — exhausted sequence must error, not reissue ids.
+        let reg = LocalJobRegistry::new(LocalJobRegistryConfig::default(), fixed_clock()).unwrap();
+        let ctrl = reg.attach_controller("global", None);
+        reg.inner.lock().unwrap().next_job_seq = u64::MAX;
+        let err = reg
+            .start(JobStartSpec::new("bash", "overflow"), Vec::new(), |_| {
+                Ok(MockHooks::new(false))
+            })
+            .unwrap_err();
+        assert_eq!(err.code, JobErrorCode::JobLimitReached);
+        assert!(reg.list(None).is_empty());
+        ctrl.detach();
+    }
+
+    #[test]
+    fn controller_registration_drop_unregisters_as_backstop() {
+        // A5 Drop backstop: dropping without detach() removes the controller.
+        let reg = LocalJobRegistry::new(LocalJobRegistryConfig::default(), fixed_clock()).unwrap();
+        {
+            let _ctrl = reg.attach_controller("global", None);
+            let id = reg
+                .start(JobStartSpec::new("bash", "one"), Vec::new(), |_| {
+                    Ok(MockHooks::new(false))
+                })
+                .unwrap();
+            reg.settle_first_wins(&id, JobOutcome::completed(), None, true, false)
+                .unwrap();
+        } // _ctrl dropped here without detach()
+        let err = reg
+            .start(JobStartSpec::new("bash", "two"), Vec::new(), |_| {
+                Ok(MockHooks::new(false))
+            })
+            .unwrap_err();
+        assert_eq!(err.code, JobErrorCode::JobControllerUnavailable);
     }
 }
