@@ -230,6 +230,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-lsp"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+]
+
+[[package]]
 name = "harness-mcp"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,37 @@
+# M2 第十九批 lsp 纯逻辑 + batch18 Advisory 处置
+batch: M2-batch19
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "A1 登记延后: host 活接线批 time-context 经 TimeZoneOffsetResolver 接完整 tzdb, tmux-context 子进程探测复用 harness-exec (超时+env scrub), 本批不做"
+  - "A2 本批采纳: AGENTS.md 状态行 batch18 标已复审放行 + batch19; 其余延后项 (P0 extensions guard/sandbox/evaluator, fs-sandbox, 存量 poison expect) 维持跟踪"
+remaining_after_batch:
+  - "lsp-stdio 活接线 (子进程语言服务器/连接生命周期) 延后至 host 接线批, 复用 harness-exec"
+  - "extensions guard/sandbox/evaluator + fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁)"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖; 新 crate forbid(unsafe_code); caps=[] 默认; core 不改; 零直接 FS/Net/Process/Env/Clock IO (纯逻辑, 内容/响应由调用方注入)"
+  - "路径/源码正文/hover 内容不进 Debug 全文 (脱敏或仅长度); 错误结构化五字段"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/lsp/lsp/src/{brand,types,index}.ts, lsp-stdio/src/{protocol,framing,translate,abort}.ts, tool-lsp/src/{index,render}.ts, 三包 tests (lsp.spec/render.spec/tool-lsp.spec/framing.spec/translate.spec), upstream/blood-guide/, crates/harness-progress-updates/src/lib.rs (风格)"
+cards:
+  - card_id: M2-048
+    title: "harness-lsp 纯逻辑 (seam + framing/translate + tool render)"
+    upstream_group: "packages/lsp (lsp + lsp-stdio 纯逻辑子集 + tool-lsp, 活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-lsp
+    priority: P1
+    invariants: [1, 2]
+    acceptance:
+      - "对照 lsp/src 移植 seam 纯逻辑: 四种只读操作类型, provider 按扩展名选择, 归一化结果类型, LspError 结构化错误码全表"
+      - "对照 lsp-stdio/src/framing+protocol+translate 移植纯逻辑: Content-Length 分帧编解码 (字节上限/畸形 fail-closed), 请求/响应翻译纯函数; 连接/实例/子进程活接线延后登记"
+      - "对照 tool-lsp/src 移植: 工具参数校验 fail-closed, render 结果格式化/截断纯逻辑; 活调用延后"
+      - "边界: 空/超长/非 ASCII/checked/深度上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+      - "cargo test --workspace 全绿 (基线 641 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-wiring, sandbox-implementation]
+known_differences:
+  - "lsp-stdio 连接/实例/host 活接线延后 host 批"
+review_record:
+  author: "agy (2026-12-28 非交互派发)"
+  claude_self_check: "通过: 独立重跑 651全绿 (641+10), -D warnings 零警告, 生产代码零 unwrap/expect/panic/unsafe/直接IO"
+  gemini_rereview: "Approve 0阻塞 (gemini-3-flash-preview; 最高档 429降flash并标注, 本批非P0/sandbox)"
