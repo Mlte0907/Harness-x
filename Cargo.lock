@@ -371,6 +371,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-preset"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-system-prompt",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-progress-updates"
 version = "0.1.0"
 dependencies = [
@@ -439,6 +448,15 @@ name = "harness-settings"
 version = "0.1.0"
 dependencies = [
  "harness-caps",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-settings-form"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-settings",
  "harness-types",
 ]
 

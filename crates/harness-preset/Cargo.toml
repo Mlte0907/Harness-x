@@ -1,0 +1,11 @@
+[package]
+name = "harness-preset"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std agent preset display, session projections, composition inventory, and persona configuration decisions for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }
+harness-system-prompt = { path = "../harness-system-prompt" }

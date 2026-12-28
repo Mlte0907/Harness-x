@@ -1,0 +1,58 @@
+# M2 第三十三批 preset/settings 剩余纯逻辑 + batch32 Advisory 处置
+batch: M2-batch33
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch32 复审 (Muse 邮箱 2026-12-28 邮件 id 1499763693225726, 附件 harness-x-m2-batch32-review.md, APPROVE 0 Blocking/2 Advisory) A1: host 批补 POSIX 0o077 权限拒绝/符号链接/原子替换/DOCUMENT_LOCK_WAIT_MS 30s 超时/flat layout 迁移边界 (BOM/CRLF/混合 directive/注释/超限) 集成回归 -> 登记 host 活接线批, 本批纯逻辑不处置"
+  - "batch32 A2: host/UI/API 序列化延续单向脱敏, 严禁掩码回填真实凭据落盘或 raw grant payload/secret 进日志错误 -> 登记 host 批, 本批新代码延续 (persona/settings 值不进 Debug 全文仅长度)"
+  - "本批采纳: AGENTS.md 状态行 batch32 标已复审放行 + batch33 同步; 新 crate 按功能分模块 (batch31 A2 延续)"
+remaining_after_batch:
+  - "preset registry/mount Cordis 服务本体、persona section 注册活接线、settings Forms 服务/configEditor/profile/legacy 文档 IO 活接线延后 host 批; sandbox 本体仍等 Gemini 最高档"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖 (可依赖 workspace 内 harness-types/harness-settings/harness-system-prompt); 新 crate forbid(unsafe_code); caps=[] 默认; 零直接 FS/Net/Process/Env/Clock IO (值/模式/计数注入)"
+  - "persona/settings 文本值不进 Debug/错误全文 (仅长度/计数); 错误结构化 code 枚举; fail-closed"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/preset/persona/src/index.ts, upstream/dsh/packages/preset/agent-preset-registry/src/{display,session,composition-inventory,types,definition}.ts, upstream/dsh/packages/settings/settings/src/{schema,types,index}.ts, upstream/blood-guide/, crates/harness-settings/src/lib.rs 与 crates/harness-credentials/src/lib.rs (风格)"
+cards:
+  - card_id: M2-079
+    title: "harness-preset 纯逻辑 (display 内置词表/session 投影 fold/composition 清单 flatten/persona 配置决策)"
+    upstream_group: "packages/preset (persona + agent-preset-registry display/session/composition-inventory 纯逻辑子集, registry/mount 服务延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-preset
+    priority: P1
+    invariants: [2, 3]
+    acceptance:
+      - "display: 内置五 id (standard/chat/ptc/minimal/cordis) name/description copy key 全表 (display.ts:14-20, types.ts:5-10); is_built_in 仅 name 缺席且 id 命中 (display.ts:28-30); preset_display_text 注入 locale lookup, 内置走 key, 否则 name ?? id 且 description 缺席不产出 (display.ts:39-50); id/name/description 字节上限"
+      - "session 投影: agentPreset key/stateVersion=1, init header ?? null, selected 事件推进/其他不变 (session.ts:24-33); selectable 三态 unrecorded/recorded/started fold: started 终态, selected->recorded, turn/start 仅 recorded->started, view = state!=started (session.ts:44-62); 事件词表 agent-preset/selected 与 turn/start 实值; id 有界"
+      - "composition: enablement 三值 true/false/conditional; disabled 贡献: !!js 表达式注入 evaluator, 抛错/拒绝=conditional, Boolean(value) 语义注入形状 (composition-inventory.ts:86-102); combine: 任一 true 禁用, 否则任一 conditional 条件, 否则启用 (104-118)"
+      - "composition flatten: group 行只发子行并继承 disabled, 非 group 发 entryId (空/非串=null)/moduleName/enabled/condition (仅 !!js) (133-160); definition_composition 先 entryListProblem 校验 broken 透传 (162-175, definition.ts); 深度/行数上限防递归 DoS; mounted rows 纯投影: 跳 group, entryId 去 owner 前缀, enabled=!disabled, condition/fiberState 可选 (177-205) 注入行形状"
+      - "persona: name=persona, inject=[systemPrompt] 词表 (persona/src/index.ts:15-18); Config prefix 必填/suffix 缺省空/complete 缺省 false/includeRuntimeContext 缺省 true (21-46); apply 决策纯投影: prefix section (name/order key/complete) + suffix section + suppressRuntimeContext 仅 include=false (52-67), section 名复用 harness-system-prompt 常量核对; 文本字节上限, Debug 仅长度"
+      - "边界空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; declared_caps=[]"
+  - card_id: M2-080
+    title: "harness-settings-form 纯逻辑 (volatile form 投影/projectForm/isVolatilePath/plainConfig/legacy 映射/revision 与 mutate 决策)"
+    upstream_group: "packages/settings/settings 纯逻辑子集 (Forms 服务/configEditor/文档 IO 延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-settings-form
+    priority: P1
+    invariants: [2, 3]
+    acceptance:
+      - "schema 形状注入 (type/dict/inner/list/meta volatile/role/default/required): plain_schema 删 volatile, secret 删 default+required, 非 secret default 经 redact 投影决策 (schema.ts:18-32); 深度/节点上限"
+      - "volatile_form: 根 volatile 整表 plain, object 递归保留有 volatile 后代字段, 无 live 字段=None, 非 object 非 volatile=None (schema.ts:34-49)"
+      - "project_form: object 且非 __jsExpr 单键表达式才按 dict 投影缺席字段不产出, 表达式/非 object 原样 (schema.ts:51-68); is_volatile_path: volatile 祖先即真, 沿 dict 下钻, 缺失=false, 空路径仅根 volatile 真 (70-79)"
+      - "plain_config: volatile 包装注入解包, array/object 递归, 标量原样 (schema.ts:6-16); 深度/节点上限, 值不进 Debug 全文"
+      - "legacy section 映射: ui-developer-tools->ui-settings, ui-onboarding->ui-settings-general, shell 按注入 platform win32?pwsh-sandbox:bash-sandbox, 未命中原样 (index.ts:202-208, importLegacyDocument 决策投影不做 IO)"
+      - "descriptor revision 决策: 新 id revision=0, raw 变化 +1 不变持平, autoGenerate 缺省 true, raw/auto 变化才 emit document-updated, 消失 id raw 清空 revision+1 emit 一次 (index.ts describe 段); checked 溢出 fail-closed; namespace 有界"
+      - "mutate unset 决策: 父为 array 走 unset 删元素, 否则 inherited own 值存在改 set 回填, 不存在 unset (index.ts mutate 段); update=mergeLayers(current,patch), replace=mergeLayers(base,section) 决策词表; write 前置: 无 entry/schema 拒绝, 无 volatile 字段拒绝, 非 volatile path 拒绝, revision 冲突 SETTINGS_CONFLICT (expected/actual) (index.ts write 段, types.ts SettingsNamespaceView/PathOpView 形状)"
+      - "validate/strip volatile 纯决策: next 中非 volatile 叶子拒绝 (object 沿 dict 下钻), strip 删 volatile 键递归 (index.ts write 段 validatePaths/strip)"
+      - "边界空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+      - "cargo test --workspace 全绿 (基线 919 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-wiring, sandbox-implementation]
+known_differences:
+  - "preset registry/mount Cordis 服务、persona section 注册、settings Forms/configEditor/profile/legacy 文档 IO 延后 host 批; 本批只移植纯词表/投影/fold/决策, schema/行/事件为注入形状"
+  - "既有 harness-cordis::preset (definition/registry 子集) 与 harness-settings (layers/redact/schema 校验) 不动, 本批补剩余面不重复"
+review_record:
+  author: "agy"
+  claude_review: "独立重跑 RUSTFLAGS=-D warnings cargo test --workspace 934 全绿 (919+15), 66 crates, 零警告; 生产零 panic/IO (unwrap 仅测试), caps=[]"
+  gemini_review: "gemini-3.1-pro-preview 429, 降 gemini-3-flash-preview (非 P0/sandbox 可降档, 已标注): APPROVE 0 Blocking"
+  status: "待推送 main (snapshot 批准卡)"

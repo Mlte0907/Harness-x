@@ -64,6 +64,8 @@ members = [
     "crates/harness-account",
     "crates/harness-credentials",
     "crates/harness-credentials-local",
+    "crates/harness-preset",
+    "crates/harness-settings-form",
     "crates/harness-cli",
 ]
 

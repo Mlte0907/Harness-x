@@ -1,0 +1,11 @@
+[package]
+name = "harness-settings-form"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std settings volatile form schema projection, plainConfig unwrapping, legacy section mapping, revision tracking, and write/mutate decisions for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }
+harness-settings = { path = "../harness-settings" }
