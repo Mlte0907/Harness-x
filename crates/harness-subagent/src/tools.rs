@@ -959,7 +959,13 @@ pub fn subagent_tool(
     parent_selection: Option<AgentModelSelection>,
 ) -> ToolDefinition {
     let tool_name = config.tool_name.clone();
-    let (wording, _) = provider_wording(false);
+    // A1: derive delegation wording dynamically from bound provider's inherits_parent_context()
+    // (`tool-subagent/src/index.ts:115-136, 200-210`), falling back to `false` if unbound.
+    let inherits_parent_context = ctx
+        .runtime
+        .get_provider(&config.provider)
+        .is_some_and(|p| p.inherits_parent_context());
+    let (wording, _) = provider_wording(inherits_parent_context);
     let caps = ctx.declared_caps.clone();
     let def = ToolDefinition::new(tool_name, wording, move |req: &ToolExecutionRequest| {
         let args = parse_subagent_args(&req.arguments)?;
@@ -1458,5 +1464,53 @@ mod tests {
 
         // Clean up active children
         rt.drain_all().unwrap();
+    }
+
+    struct TestForkProvider;
+
+    impl SubagentProvider for TestForkProvider {
+        fn name(&self) -> &str {
+            "fork"
+        }
+        fn capabilities(&self) -> SubagentCapabilities {
+            SubagentCapabilities {
+                agent_options: true,
+                agent_preset: false,
+                depth_limit: true,
+            }
+        }
+        fn inherits_parent_context(&self) -> bool {
+            true
+        }
+        fn continuable(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a1_subagent_tool_selects_wording_from_provider_inherits_context() {
+        let rt = SubagentRuntime::new(SubagentRuntimeConfig::default()).unwrap();
+        let root_id = SessionId::new("root-a1").unwrap();
+        rt.register_root(root_id.clone(), "/repo", None).unwrap();
+        let _spawn_reg = rt.register_provider(Arc::new(TestLocalProvider)).unwrap();
+        let _fork_reg = rt.register_provider(Arc::new(TestForkProvider)).unwrap();
+
+        let ctx = SubagentToolContext::new(Arc::clone(&rt), root_id);
+
+        // Fork provider (inherits_parent_context = true) gets inherits wording
+        let mut fork_cfg = ToolSubagentConfig::new("fork");
+        fork_cfg.tool_name = "subagent_fork".to_owned();
+        let fork_tool = subagent_tool(ctx.clone(), fork_cfg, None, None);
+        assert_eq!(fork_tool.description(), provider_wording(true).0);
+        assert!(fork_tool.description().contains("inherits this conversation"));
+
+        // Normal provider (inherits_parent_context = false) gets self-contained wording
+        let spawn_tool = subagent_tool(ctx.clone(), ToolSubagentConfig::new("spawn"), None, None);
+        assert_eq!(spawn_tool.description(), provider_wording(false).0);
+        assert!(spawn_tool.description().contains("self-contained"));
+
+        // Unregistered provider falls back safely to self-contained wording (false)
+        let missing_tool = subagent_tool(ctx, ToolSubagentConfig::new("unbound"), None, None);
+        assert_eq!(missing_tool.description(), provider_wording(false).0);
     }
 }

@@ -1,0 +1,82 @@
+# M2 第十二批 jobs/schedule/goal + batch11 Advisory 采纳修复
+batch: M2-batch12
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "A1 采纳: subagent_tool 按绑定 provider inherits_parent_context() 动态选 wording (查不到 provider 时回落 false)"
+  - "A2 采纳: child_depth i64::try_from 溢出 fail-closed; interrupt 外部 dispose 错误透传不静默忽略"
+  - "A3 采纳: TeamTransaction 批量 append 后统一 flush 一次; next_seq checked_add; 清理 committed 字段"
+  - "A4 采纳: task_board update 锁外 resolve_assignee 后复核 revision; create 校验 caller 成员身份"
+remaining_after_batch:
+  - "fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁, 等最高档恢复)"
+  - "jobs 真实 producer/PTY 活接线, schedule runtime/storage 活接线, goal round-driver 活接线按后续批次"
+  - "版本号不发 0.1.1 (攒批/阶段门再 patch+1)"
+hard_constraints:
+  - "密钥不入代码/日志/错误/Debug; 错误结构化 code+expected+found+location+fix_hint (AGENTS §6)"
+  - "core 零直接 IO 不变式不破: harness-core 不改"
+  - "纯 std 零新第三方依赖; 新 crate forbid(unsafe_code)"
+  - "测试只用 mock/纯内存/注入时钟, 不联网不烧额度; 线程测试须有超时守卫"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/jobs/{jobs,jobs-local,tool-jobs}/src/*.ts, upstream/dsh/packages/schedule/{schedule,tool-schedule}/src/*.ts, upstream/dsh/packages/goal/{goal,tool-goal,command-goal,goal-round-driver}/src/*.ts, upstream/blood-guide/, crates/harness-core/src/, crates/harness-subagent/src/{tools,manager}.rs, crates/harness-team/src/{journal,task_board}.rs"
+cards:
+  - card_id: M2-029
+    title: "batch11 Advisory A1-A4 修复"
+    upstream_group: "packages/subagent + packages/team"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: "harness-subagent + harness-team"
+    priority: P1
+    invariants: [2, 4]
+    acceptance:
+      - "A1: fork 类 provider (inherits=true) 的 subagent_tool 描述为 inherits wording, 普通 provider 为 self-contained, 测试覆盖"
+      - "A2: child_depth 转换溢出结构化错误; interrupt 外部 dispose 失败透传错误, 测试覆盖"
+      - "A3: 多 staged 事务只 flush 一次且 flush 失败无部分可见语义登记; next_seq checked_add 溢出 fail-closed; committed 字段删除, 测试覆盖"
+      - "A4: update resolver 回调不在 journal 锁内执行 (并发/重入测试或锁序注释+revision 复核); create 非成员 caller 拒绝, 测试覆盖"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "延后项登记见卡片 acceptance; 纯 std 同步纯逻辑, declared_caps=[] 默认"
+  - card_id: M2-030
+    title: "harness-jobs seam/local 纯逻辑 + tool-jobs 纯逻辑"
+    upstream_group: "packages/jobs"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-jobs
+    priority: P1
+    invariants: [1, 2, 4]
+    acceptance:
+      - "job 类型/状态/错误码对照 jobs/src/{types,view,error,brand}.ts"
+      - "local registry/ring/pump 纯逻辑对照 jobs-local/src/{index,ring,pump,events}.ts: 注册/输出环有界/结算状态机非法迁移 fail-closed/事件过滤, mock producer 测试"
+      - "tool-jobs 参数校验与渲染纯逻辑对照 tool-jobs/src/{index,render}.ts, declared_caps 说明"
+      - "延后登记: 真实 producer 进程/PTY 活接线, archive admission 全量"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences: []
+  - card_id: M2-031
+    title: "harness-schedule domain 纯逻辑 + tool-schedule 纯逻辑"
+    upstream_group: "packages/schedule"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-schedule
+    priority: P1
+    invariants: [1, 2, 4]
+    acceptance:
+      - "schedule record/input/错误对照 schedule/src/{types,domain}.ts: after/at/every/daily/weekly/cron 校验 (标题/间隔下限/未来时刻/时区字符串校验范围登记)"
+      - "occurrence 解析纯逻辑对照 domain.ts resolve*Occurrence: 注入 now 的确定性测试, 不读系统时钟"
+      - "tool-schedule 参数校验与渲染纯逻辑对照 tool-schedule/src/index.ts, declared_caps 说明"
+      - "延后登记: runtime/storage/delivery 活接线, Temporal 时区全量, rrule 全量 (或纯逻辑子集登记)"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences: []
+  - card_id: M2-032
+    title: "harness-goal domain/fold 纯逻辑 + tool-goal 纯逻辑"
+    upstream_group: "packages/goal"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-goal
+    priority: P1
+    invariants: [1, 2, 4]
+    acceptance:
+      - "goal 类型/phase/activation/错误对照 goal/src/{types,domain}.ts"
+      - "fold/projection 纯逻辑对照 goal/src/{fold,domain}.ts: append-only change 重放投影一致性, 非法迁移 fail-closed"
+      - "tool-goal 参数校验/authority/渲染纯逻辑对照 tool-goal/src/{index,authority,projection,wrapup}.ts, declared_caps 说明"
+      - "cargo test --workspace 全绿 (基线 461 只增不减), -D warnings 零警告"
+      - "延后登记: goal-round-driver/command-goal 活接线, session persistence"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences: []
+review_record:
+  agy: "M2-029..031 完成 (jobs/schedule 两 crate + Advisory 修复); 中途额度耗尽 RESOURCE_EXHAUSTED, 约 2h 后重置"
+  claude_review: "Muse 补写 harness-goal 小模块 (降级表: agy 耗尽 Muse 写小模块); 独立重跑 cargo test --workspace 490 passed (461+29), -D warnings 零警告; 修 schedule 未用 import"
+  gemini_rereview: "最高两档 429, 降 gemini-3-flash-preview Approve 无阻塞 (标注档位; sandbox 批须最高档)"

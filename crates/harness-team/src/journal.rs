@@ -52,7 +52,6 @@ enum StagedOp {
 pub struct TeamTransaction<'a> {
     journal: &'a mut TeamJournal,
     staged: Vec<StagedOp>,
-    committed: bool,
 }
 
 impl<'a> TeamTransaction<'a> {
@@ -71,22 +70,23 @@ impl<'a> TeamTransaction<'a> {
         self.staged.push(StagedOp::Task(task));
     }
 
-    /// Explicitly commit all staged events to the append-only journal and flush (`journal.ts:62-75`).
+    /// Explicitly commit all staged events to the append-only journal and flush once (`journal.ts:62-75`).
+    ///
+    /// All staged operations are validated for sequence overflow before any mutation, appended
+    /// together as a single batch, and flushed once. If durability flush fails or is unconfirmed,
+    /// `TEAM_TASK_PERSISTENCE_UNCONFIRMED` is returned and the entire batch (never a partial subset
+    /// of staged operations) remains visible in the in-memory journal/projection, matching DSH
+    /// append-before-flush semantics (`journal.ts:62-75`).
     pub fn commit(mut self) -> Result<(), TeamError> {
-        self.committed = true;
         let ops = std::mem::take(&mut self.staged);
-        for op in ops {
-            match op {
-                StagedOp::Mode(enabled) => self.journal.append_and_flush_mode(enabled)?,
-                StagedOp::Task(task) => self.journal.append_and_flush_task(task)?,
-            }
+        if ops.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        self.journal.commit_batch(ops)
     }
 
     /// Explicitly abort this transaction without appending any events.
     pub fn abort(mut self) {
-        self.committed = true;
         self.staged.clear();
     }
 }
@@ -146,7 +146,6 @@ impl TeamJournal {
         TeamTransaction {
             journal: self,
             staged: Vec::new(),
-            committed: false,
         }
     }
 
@@ -186,15 +185,7 @@ impl TeamJournal {
 
     /// Append a `team/mode` event (if changed) and flush (`agent-team/src/index.ts:115-116`).
     pub fn append_and_flush_mode(&mut self, enabled: bool) -> Result<(), TeamError> {
-        let currently_enabled = self.projection.enabled == Some(true);
-        if currently_enabled != enabled {
-            let seq = self.next_seq;
-            self.next_seq += 1;
-            let event = TeamEvent::Mode { seq, enabled };
-            self.projection = apply_projection_event(&self.projection, &event);
-            self.events.push(event);
-        }
-        self.flush_or_unconfirmed(None)
+        self.commit_batch(vec![StagedOp::Mode(enabled)])
     }
 
     /// Append one task snapshot and flush (`journal.ts:62-75`).
@@ -202,25 +193,70 @@ impl TeamJournal {
     /// Matches upstream semantics: the event is appended before flush so if durability fails,
     /// `TEAM_TASK_PERSISTENCE_UNCONFIRMED` signals callers to re-read before retrying.
     pub fn append_and_flush_task(&mut self, task: TeamTaskSnapshot) -> Result<(), TeamError> {
-        let task_id = task.id.clone();
-        let revision = task.revision;
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        let event = TeamEvent::Task {
-            seq,
-            version: TEAM_EVENT_VERSION,
-            team_id: TeamId::from_session(&self.root_id),
-            task,
-        };
-        self.projection = apply_projection_event(&self.projection, &event);
-        self.events.push(event);
-        self.flush_or_unconfirmed(Some((task_id.as_str(), revision)))
+        self.commit_batch(vec![StagedOp::Task(task)])
+    }
+
+    fn commit_batch(&mut self, ops: Vec<StagedOp>) -> Result<(), TeamError> {
+        // Pre-compute how many events will actually be emitted and verify checked_add overflow
+        // before mutating either `events` or `projection` (fail-closed, zero partial state).
+        let mut simulated_enabled = self.projection.enabled == Some(true);
+        let mut events_needed: u64 = 0;
+        for op in &ops {
+            match op {
+                StagedOp::Mode(enabled) => {
+                    if simulated_enabled != *enabled {
+                        events_needed = events_needed.checked_add(1).ok_or_else(seq_overflow_err)?;
+                        simulated_enabled = *enabled;
+                    }
+                }
+                StagedOp::Task(_) => {
+                    events_needed = events_needed.checked_add(1).ok_or_else(seq_overflow_err)?;
+                }
+            }
+        }
+        if self.next_seq.checked_add(events_needed).is_none() {
+            return Err(seq_overflow_err());
+        }
+
+        let mut last_task_meta: Option<(String, u64)> = None;
+        for op in ops {
+            match op {
+                StagedOp::Mode(enabled) => {
+                    let currently_enabled = self.projection.enabled == Some(true);
+                    if currently_enabled != enabled {
+                        let seq = self.next_seq;
+                        self.next_seq = self.next_seq.checked_add(1).ok_or_else(seq_overflow_err)?;
+                        let event = TeamEvent::Mode { seq, enabled };
+                        self.projection = apply_projection_event(&self.projection, &event);
+                        self.events.push(event);
+                    }
+                }
+                StagedOp::Task(task) => {
+                    last_task_meta = Some((task.id.as_str().to_owned(), task.revision));
+                    let seq = self.next_seq;
+                    self.next_seq = self.next_seq.checked_add(1).ok_or_else(seq_overflow_err)?;
+                    let event = TeamEvent::Task {
+                        seq,
+                        version: TEAM_EVENT_VERSION,
+                        team_id: TeamId::from_session(&self.root_id),
+                        task,
+                    };
+                    self.projection = apply_projection_event(&self.projection, &event);
+                    self.events.push(event);
+                }
+            }
+        }
+        self.flush_or_unconfirmed(
+            last_task_meta
+                .as_ref()
+                .map(|(id, rev)| (id.as_str(), *rev)),
+        )
     }
 
     /// Append a raw historical/external event directly (for replay & corruption testing).
     pub fn append_raw_event(&mut self, event: TeamEvent) {
         if event.seq() >= self.next_seq {
-            self.next_seq = event.seq() + 1;
+            self.next_seq = event.seq().saturating_add(1);
         }
         self.projection = apply_projection_event(&self.projection, &event);
         self.events.push(event);
@@ -257,6 +293,16 @@ impl TeamJournal {
             )),
         }
     }
+}
+
+fn seq_overflow_err() -> TeamError {
+    TeamError::new(
+        TeamErrorCode::TeamStateCorrupt,
+        "journal sequence number within u64::MAX",
+        "TeamJournal next_seq overflowed u64::MAX",
+        "harness-team::journal::TeamJournal::commit_batch",
+        "start a fresh Team session log before sequence space is exhausted",
+    )
 }
 
 #[cfg(test)]
@@ -312,5 +358,115 @@ mod tests {
         assert_eq!(err.code, TeamErrorCode::TeamTaskPersistenceUnconfirmed);
         assert_eq!(flaky.events().len(), 1);
         assert_eq!(flaky.raw_projection_state(), &flaky.replay());
+    }
+
+    struct CountingDurability {
+        flushes: std::sync::atomic::AtomicUsize,
+        result: Result<bool, String>,
+    }
+
+    impl TeamDurabilityHook for CountingDurability {
+        fn flush(&self, _root_id: &SessionId) -> Result<bool, String> {
+            self.flushes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.result.clone()
+        }
+    }
+
+    #[test]
+    fn a3_multi_staged_tx_flushes_once_and_no_partial_visibility_on_flush_failure() {
+        let root = SessionId::new("lead-a3").unwrap();
+        let ok_hook = Arc::new(CountingDurability {
+            flushes: std::sync::atomic::AtomicUsize::new(0),
+            result: Ok(true),
+        });
+        let mut journal = TeamJournal::with_durability(root.clone(), 0, Arc::clone(&ok_hook) as Arc<dyn TeamDurabilityHook>);
+        let task1 = TeamTaskSnapshot {
+            id: TeamTaskId::new("task-1").unwrap(),
+            revision: 1,
+            subject: "one".to_owned(),
+            description: "first".to_owned(),
+            status: TeamTaskStatus::Pending,
+            owner_id: None,
+            owner_name: None,
+            blocked_by: Vec::new(),
+            write_scopes: Vec::new(),
+        };
+        let task2 = TeamTaskSnapshot {
+            id: TeamTaskId::new("task-2").unwrap(),
+            revision: 1,
+            subject: "two".to_owned(),
+            description: "second".to_owned(),
+            status: TeamTaskStatus::Pending,
+            owner_id: None,
+            owner_name: None,
+            blocked_by: Vec::new(),
+            write_scopes: Vec::new(),
+        };
+        {
+            let mut tx = journal.begin_transaction();
+            tx.stage_mode(true);
+            tx.stage_task(task1.clone());
+            tx.stage_task(task2.clone());
+            tx.commit().unwrap();
+        }
+        // Multiple staged ops must flush exactly once
+        assert_eq!(
+            ok_hook.flushes.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(journal.events().len(), 3);
+        assert_eq!(journal.raw_projection_state(), &journal.replay());
+
+        // On flush failure, still flushes once and appends the full batch together (never partial)
+        let fail_hook = Arc::new(CountingDurability {
+            flushes: std::sync::atomic::AtomicUsize::new(0),
+            result: Err("disk full".to_owned()),
+        });
+        let mut fail_journal = TeamJournal::with_durability(
+            root,
+            0,
+            Arc::clone(&fail_hook) as Arc<dyn TeamDurabilityHook>,
+        );
+        let err = {
+            let mut tx = fail_journal.begin_transaction();
+            tx.stage_mode(true);
+            tx.stage_task(task1);
+            tx.commit().unwrap_err()
+        };
+        assert_eq!(err.code, TeamErrorCode::TeamTaskPersistenceUnconfirmed);
+        assert_eq!(
+            fail_hook.flushes.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(fail_journal.events().len(), 2);
+        assert_eq!(fail_journal.raw_projection_state(), &fail_journal.replay());
+    }
+
+    #[test]
+    fn a3_next_seq_overflow_fails_closed_without_mutating_journal() {
+        let root = SessionId::new("lead-seq-max").unwrap();
+        let mut journal =
+            TeamJournal::with_durability(root, u64::MAX, Arc::new(InMemoryDurability));
+        let task = TeamTaskSnapshot {
+            id: TeamTaskId::new("task-1").unwrap(),
+            revision: 1,
+            subject: "overflow".to_owned(),
+            description: "should fail closed".to_owned(),
+            status: TeamTaskStatus::Pending,
+            owner_id: None,
+            owner_name: None,
+            blocked_by: Vec::new(),
+            write_scopes: Vec::new(),
+        };
+        let err = {
+            let mut tx = journal.begin_transaction();
+            tx.stage_mode(true);
+            tx.stage_task(task);
+            tx.commit().unwrap_err()
+        };
+        assert_eq!(err.code, TeamErrorCode::TeamStateCorrupt);
+        assert!(err.found.contains("overflowed u64::MAX"));
+        assert!(journal.events().is_empty());
     }
 }

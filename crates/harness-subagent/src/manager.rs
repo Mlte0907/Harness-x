@@ -434,6 +434,7 @@ impl SubagentRuntime {
             root_id,
             ancestors,
             child_depth,
+            child_runtime_depth,
             child_cwd,
             reservation,
             path,
@@ -492,6 +493,15 @@ impl SubagentRuntime {
                 parent.runtime_depth,
                 spec.max_depth,
             )?;
+            let child_runtime_depth = i64::try_from(child_depth).map_err(|_| {
+                SubagentError::new(
+                    SubagentErrorCode::InvalidDepth,
+                    "child_depth representable as non-negative i64",
+                    format!("child_depth {child_depth} overflows i64::MAX"),
+                    location,
+                    "keep delegation depth within i64::MAX",
+                )
+            })?;
 
             let needs_catalog =
                 provider.continuable() || spec.delivery == SubagentDeliveryPolicy::Parent;
@@ -551,6 +561,7 @@ impl SubagentRuntime {
                 parent.root_id,
                 ancestors,
                 child_depth,
+                child_runtime_depth,
                 child_cwd,
                 reservation,
                 path,
@@ -673,7 +684,7 @@ impl SubagentRuntime {
                         ancestors: ancestors.clone(),
                         path: path.clone(),
                         header_depth: child_depth,
-                        runtime_depth: Some(child_depth as i64),
+                        runtime_depth: Some(child_runtime_depth),
                         cwd: child_cwd,
                         is_running: true,
                         model_selection: None,
@@ -930,8 +941,9 @@ impl SubagentRuntime {
         };
 
         // External backends stop their single execution on interrupt (`manager.ts:233-236`).
+        // A2: propagate teardown errors instead of silently discarding them.
         if external_to_dispose {
-            let _ = self.dispose_activation(target_session_id);
+            self.dispose_activation(target_session_id)?;
         }
         Ok(())
     }
@@ -1509,5 +1521,129 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(draining_err.code, SubagentErrorCode::Draining);
+    }
+
+    #[test]
+    fn a2_child_depth_i64_overflow_fails_closed() {
+        let rt = SubagentRuntime::new(SubagentRuntimeConfig::default()).unwrap();
+        let root_id = SessionId::new("root-overflow").unwrap();
+        rt.register_root(root_id.clone(), "/workspace", None).unwrap();
+        let _reg = rt
+            .register_provider(Arc::new(MockLocalProvider {
+                name: "spawn".to_owned(),
+                caps: SubagentCapabilities {
+                    agent_options: true,
+                    agent_preset: true,
+                    depth_limit: true,
+                },
+                inherits: false,
+            }))
+            .unwrap();
+
+        // Simulate a persisted header depth at i64::MAX so child_depth = i64::MAX + 1 overflows i64.
+        rt.inner
+            .lock()
+            .unwrap()
+            .live_agents
+            .get_mut(&root_id)
+            .unwrap()
+            .header_depth = i64::MAX as u64;
+
+        let err = rt
+            .start_activation(SubagentActivationSpec {
+                provider: "spawn".to_owned(),
+                label: "overflow child".to_owned(),
+                name: Some("deep".to_owned()),
+                child_id: None,
+                delivery: SubagentDeliveryPolicy::Parent,
+                cwd: None,
+                agent_preset: None,
+                prompt: vec!["hi".to_owned()],
+                parent_id: root_id.clone(),
+                agent_options: None,
+                max_depth: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.code, SubagentErrorCode::InvalidDepth);
+        assert!(err.found.contains("overflows i64::MAX"));
+        assert_eq!(rt.capacity_of(&root_id).unwrap().running, 0);
+        assert!(rt.catalog_children(&root_id).unwrap().is_empty());
+    }
+
+    struct FailingDisposeRun {
+        id: SessionId,
+    }
+
+    impl SubagentRunHandle for FailingDisposeRun {
+        fn id(&self) -> &SessionId {
+            &self.id
+        }
+        fn result(&self) -> Result<SubagentResult, SubagentError> {
+            Ok(SubagentResult::completed(Vec::new()))
+        }
+        fn dispose(&self) -> Result<(), SubagentError> {
+            Err(SubagentError::new(
+                SubagentErrorCode::ActivationTeardownFailed,
+                "clean external handle disposal",
+                "simulated external dispose failure",
+                "test::FailingDisposeRun::dispose",
+                "retry disposal",
+            ))
+        }
+    }
+
+    struct FailingDisposeExternalProvider;
+
+    impl SubagentProvider for FailingDisposeExternalProvider {
+        fn name(&self) -> &str {
+            "failing-ext"
+        }
+        fn capabilities(&self) -> SubagentCapabilities {
+            SubagentCapabilities::default()
+        }
+        fn inherits_parent_context(&self) -> bool {
+            false
+        }
+        fn start(
+            &self,
+            _req: &ResolvedSubagentStartRequest,
+        ) -> Result<Box<dyn SubagentRunHandle>, SubagentError> {
+            Ok(Box::new(FailingDisposeRun {
+                id: SessionId::new("ext-fail-1").unwrap(),
+            }))
+        }
+    }
+
+    #[test]
+    fn a2_interrupt_propagates_external_dispose_error() {
+        let rt = SubagentRuntime::new(SubagentRuntimeConfig::default()).unwrap();
+        let root_id = SessionId::new("root-ext-err").unwrap();
+        rt.register_root(root_id.clone(), "/workspace", None).unwrap();
+        let _reg = rt
+            .register_provider(Arc::new(FailingDisposeExternalProvider))
+            .unwrap();
+
+        let act = rt
+            .start_activation(SubagentActivationSpec {
+                provider: "failing-ext".to_owned(),
+                label: "external task".to_owned(),
+                name: None,
+                child_id: None,
+                delivery: SubagentDeliveryPolicy::Parent,
+                cwd: None,
+                agent_preset: None,
+                prompt: vec!["work".to_owned()],
+                parent_id: root_id,
+                agent_options: None,
+                max_depth: None,
+            })
+            .unwrap();
+        let (child_id, _, _) = act.detach();
+
+        let err = rt
+            .interrupt(&child_id, &SubagentInterruptAuthority::User)
+            .unwrap_err();
+        assert_eq!(err.code, SubagentErrorCode::ActivationTeardownFailed);
+        assert!(err.found.contains("simulated external dispose failure"));
     }
 }

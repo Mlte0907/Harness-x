@@ -167,7 +167,13 @@ impl AssigneeResolver for SubagentAssigneeResolver {
 
 /// Thread-safe shared Team task board backed by an append-only [`TeamJournal`]
 /// (`task-board.ts` + `agent-team/src/index.ts`).
+///
+/// # Lock Ordering
+/// `self.resolver` callbacks MUST NEVER be invoked while holding `self.journal` lock.
+/// Callers validate membership or resolve assignees outside the journal mutex, then
+/// acquire/re-acquire `self.journal` and re-verify revision/readiness invariants before commit.
 pub struct TeamTaskBoard {
+    root_id: SessionId,
     config: TeamConfig,
     journal: Mutex<TeamJournal>,
     resolver: Arc<dyn AssigneeResolver>,
@@ -199,13 +205,14 @@ impl TeamTaskBoard {
         durability: Arc<dyn TeamDurabilityHook>,
     ) -> Result<Self, TeamError> {
         config.validate()?;
-        let mut journal = TeamJournal::with_durability(root_id, 0, durability);
+        let mut journal = TeamJournal::with_durability(root_id.clone(), 0, durability);
         if config.default_enabled {
             let mut tx = journal.begin_transaction();
             tx.stage_mode(true);
             tx.commit()?;
         }
         Ok(Self {
+            root_id,
             config,
             journal: Mutex::new(journal),
             resolver,
@@ -235,14 +242,43 @@ impl TeamTaskBoard {
         tx.commit()
     }
 
-    /// Create one unowned pending task at revision 1 (`task-board.ts:55-82`).
+    /// Create one unowned pending task at revision 1 (`task-board.ts:55-82`, `index.ts:126-128`).
+    ///
+    /// Caller membership is validated against `self.resolver` OUTSIDE `self.journal` lock so
+    /// non-member or spoofed-lead callers are rejected fail-closed without risking lock inversion.
     pub fn create(
         &self,
-        _caller: &TeamCaller,
+        caller: &TeamCaller,
         request: CreateTeamTaskRequest,
     ) -> Result<TeamTaskView, TeamError> {
         let location =
             "harness-team::task_board::TeamTaskBoard::create (upstream: packages/team/agent-team/src/task-board.ts:55-82)";
+        if caller.is_lead && caller.id != self.root_id {
+            return Err(TeamError::new(
+                TeamErrorCode::TeamTaskUnauthorized,
+                format!("root Team Lead \"{}\"", self.root_id),
+                format!(
+                    "caller \"{}\" claimed Lead role for foreign Team root \"{}\"",
+                    caller.id, self.root_id
+                ),
+                location,
+                "create tasks only from the Team Lead or a continuable descendant of this root",
+            ));
+        }
+        self.resolver
+            .resolve_assignee(&self.root_id, &caller.id)
+            .map_err(|_| {
+                TeamError::new(
+                    TeamErrorCode::TeamTaskUnauthorized,
+                    format!("Team member belonging to root \"{}\"", self.root_id),
+                    format!(
+                        "caller \"{}\" is not a member of Team root \"{}\"",
+                        caller.id, self.root_id
+                    ),
+                    location,
+                    "create tasks only from the Team Lead or a continuable descendant of this root",
+                )
+            })?;
         let mut g = self.lock_journal()?;
         let (task, pre_tasks) = {
             let state = require_enabled_state(&g)?;
@@ -325,6 +361,11 @@ impl TeamTaskBoard {
     }
 
     /// Compare-and-set one authorized task state transition (`task-board.ts:118-235`).
+    ///
+    /// For `TeamTaskAction::Reassign` with an explicit target owner, assignee resolution via
+    /// `self.resolver` runs OUTSIDE `self.journal` lock after preflight checks; the journal lock
+    /// is then re-acquired and `expected_revision` + readiness invariants are re-verified before
+    /// committing so concurrent/reentrant mutations cannot race or deadlock.
     pub fn update(
         &self,
         caller: &TeamCaller,
@@ -332,8 +373,92 @@ impl TeamTaskBoard {
     ) -> Result<TeamTaskView, TeamError> {
         let location =
             "harness-team::task_board::TeamTaskBoard::update (upstream: packages/team/agent-team/src/task-board.ts:118-235)";
+
+        // Phase 1 (optional, Reassign with Some(target)): preflight under brief lock, then resolve
+        // assignee OUTSIDE `self.journal` lock.
+        let resolved_reassign_owner: Option<(SessionId, Option<String>)> =
+            if request.action == TeamTaskAction::Reassign {
+                if let Some(ref target_id) = request.owner {
+                    {
+                        let g = self.lock_journal()?;
+                        let state = require_enabled_state(&g)?;
+                        let current = state
+                            .tasks
+                            .iter()
+                            .find(|t| t.id == request.task_id)
+                            .ok_or_else(|| {
+                                TeamError::new(
+                                    TeamErrorCode::TeamTaskNotFound,
+                                    format!("existing team task \"{}\"", request.task_id),
+                                    format!("team task \"{}\" not found", request.task_id),
+                                    location,
+                                    "check task_id with team_task_list",
+                                )
+                            })?;
+                        if current.revision != request.expected_revision {
+                            return Err(TeamError::new(
+                                TeamErrorCode::TeamTaskStaleRevision,
+                                format!("expected_revision == {}", current.revision),
+                                format!(
+                                    "stale team task \"{}\" revision {}; current revision is {}",
+                                    current.id, request.expected_revision, current.revision
+                                ),
+                                location,
+                                "read the latest task revision via team_task_get and retry",
+                            ));
+                        }
+                        if current.status == TeamTaskStatus::Deleted {
+                            return Err(TeamError::new(
+                                TeamErrorCode::TeamTaskDeleted,
+                                "non-deleted team task",
+                                format!("team task \"{}\" is deleted", current.id),
+                                location,
+                                "deleted tasks are immutable tombstones",
+                            ));
+                        }
+                        let is_lead = caller.is_lead && caller.id == self.root_id;
+                        if !is_lead {
+                            return Err(TeamError::new(
+                                TeamErrorCode::TeamLeadRequired,
+                                "Team Lead caller for reassign",
+                                "only the Team Lead can reassign tasks",
+                                location,
+                                "have teammates claim tasks themselves or ask the Team Lead to reassign",
+                            ));
+                        }
+                        if !matches!(
+                            current.status,
+                            TeamTaskStatus::Pending | TeamTaskStatus::InProgress
+                        ) {
+                            return Err(TeamError::new(
+                                TeamErrorCode::TeamTaskInvalidTransition,
+                                "pending or in_progress status for reassign",
+                                "only a pending or in-progress task can be reassigned",
+                                location,
+                                "reopen a completed task before reassigning",
+                            ));
+                        }
+                        if !task_ready(&state.tasks, current) {
+                            return Err(TeamError::new(
+                                TeamErrorCode::TeamTaskBlocked,
+                                "ready task with completed blockers",
+                                format!("team task \"{}\" is blocked", current.id),
+                                location,
+                                "complete blockers before assigning an active owner",
+                            ));
+                        }
+                    }
+                    // Journal mutex is dropped here before invoking external resolver callback.
+                    Some(self.resolver.resolve_assignee(&self.root_id, target_id)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
         let mut g = self.lock_journal()?;
-        let root_id = g.root_id().clone();
+        let root_id = self.root_id.clone();
         let (next_task, pre_tasks) = {
             let state = require_enabled_state(&g)?;
             let current = state
@@ -540,7 +665,7 @@ impl TeamTaskBoard {
                             next.owner_id = None;
                             next.owner_name = None;
                         }
-                        Some(target_id) => {
+                        Some(_target_id) => {
                             if !task_ready(&state.tasks, current) {
                                 return Err(TeamError::new(
                                     TeamErrorCode::TeamTaskBlocked,
@@ -550,8 +675,9 @@ impl TeamTaskBoard {
                                     "complete blockers before assigning an active owner",
                                 ));
                             }
-                            let (owner_id, owner_name) =
-                                self.resolver.resolve_assignee(&root_id, target_id)?;
+                            let (owner_id, owner_name) = resolved_reassign_owner
+                                .clone()
+                                .expect("reassign target resolved outside journal lock");
                             next.status = TeamTaskStatus::InProgress;
                             next.owner_id = Some(owner_id);
                             next.owner_name = owner_name;
@@ -978,5 +1104,242 @@ mod tests {
             board.incremental_projection_state().unwrap(),
             board.replay_projection_state().unwrap()
         );
+    }
+
+    #[test]
+    fn a4_create_rejects_non_member_and_allows_valid_teammate() {
+        let root_id = SessionId::new("lead-a4").unwrap();
+        let member_id = SessionId::new("member-1").unwrap();
+        let outsider_id = SessionId::new("outsider-1").unwrap();
+
+        let mut resolver = StaticAssigneeResolver::new();
+        resolver.add_member(member_id.clone(), Some("worker".to_owned()));
+        let board = TeamTaskBoard::new(
+            root_id.clone(),
+            TeamConfig {
+                default_enabled: true,
+                max_tasks: 8,
+            },
+            Arc::new(resolver),
+        )
+        .unwrap();
+
+        // Non-member teammate rejected
+        let outsider = TeamCaller::teammate(outsider_id.clone(), Some("outsider".to_owned()));
+        let err = board
+            .create(
+                &outsider,
+                CreateTeamTaskRequest {
+                    subject: "unauthorized".to_owned(),
+                    description: "should fail".to_owned(),
+                    blocked_by: Vec::new(),
+                    write_scopes: Vec::new(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, TeamErrorCode::TeamTaskUnauthorized);
+
+        // Spoofed lead with foreign SessionId rejected
+        let spoofed_lead = TeamCaller::lead(outsider_id);
+        assert_eq!(
+            board
+                .create(
+                    &spoofed_lead,
+                    CreateTeamTaskRequest {
+                        subject: "spoof".to_owned(),
+                        description: "should fail".to_owned(),
+                        blocked_by: Vec::new(),
+                        write_scopes: Vec::new(),
+                    },
+                )
+                .unwrap_err()
+                .code,
+            TeamErrorCode::TeamTaskUnauthorized
+        );
+
+        // Valid member succeeds
+        let member = TeamCaller::teammate(member_id, Some("worker".to_owned()));
+        let created = board
+            .create(
+                &member,
+                CreateTeamTaskRequest {
+                    subject: "valid".to_owned(),
+                    description: "allowed".to_owned(),
+                    blocked_by: Vec::new(),
+                    write_scopes: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(created.id.as_str(), "task-1");
+    }
+
+    struct ReentrantResolver {
+        board_slot: Mutex<Option<Arc<TeamTaskBoard>>>,
+        mutate_during_resolve: bool,
+        worker_id: SessionId,
+    }
+
+    impl AssigneeResolver for ReentrantResolver {
+        fn resolve_assignee(
+            &self,
+            root_id: &SessionId,
+            target_id: &SessionId,
+        ) -> Result<(SessionId, Option<String>), TeamError> {
+            if target_id == root_id {
+                return Ok((
+                    target_id.clone(),
+                    Some(harness_subagent::ROOT_AGENT_NAME.to_owned()),
+                ));
+            }
+            if target_id == &self.worker_id {
+                // Reentrantly read (and optionally mutate) the board while resolving:
+                // would deadlock immediately if `TeamTaskBoard::update` held `self.journal` lock.
+                let board = self.board_slot.lock().unwrap().clone();
+                if let Some(b) = board {
+                    let list = b.list()?;
+                    if self.mutate_during_resolve && !list.is_empty() {
+                        let task_id = list[0].id.clone();
+                        let rev = list[0].revision;
+                        let worker_caller =
+                            TeamCaller::teammate(self.worker_id.clone(), Some("w".to_owned()));
+                        let _ = b.update(
+                            &worker_caller,
+                            UpdateTeamTaskRequest {
+                                task_id,
+                                expected_revision: rev,
+                                action: TeamTaskAction::Claim,
+                                subject: None,
+                                description: None,
+                                blocked_by: None,
+                                write_scopes: None,
+                                owner: None,
+                            },
+                        )?;
+                    }
+                }
+                return Ok((target_id.clone(), Some("w".to_owned())));
+            }
+            Err(TeamError::new(
+                TeamErrorCode::TeamMemberNotFound,
+                "known member",
+                format!("unknown {target_id}"),
+                "test::ReentrantResolver",
+                "use worker_id",
+            ))
+        }
+    }
+
+    #[test]
+    fn a4_update_resolves_outside_journal_lock_and_rechecks_revision() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let root_id = SessionId::new("lead-reent").unwrap();
+            let worker_id = SessionId::new("worker-reent").unwrap();
+            let lead = TeamCaller::lead(root_id.clone());
+
+            // Case 1: reentrant read during resolve_assignee succeeds without deadlock
+            let resolver_read = Arc::new(ReentrantResolver {
+                board_slot: Mutex::new(None),
+                mutate_during_resolve: false,
+                worker_id: worker_id.clone(),
+            });
+            let board1 = Arc::new(
+                TeamTaskBoard::new(
+                    root_id.clone(),
+                    TeamConfig {
+                        default_enabled: true,
+                        max_tasks: 8,
+                    },
+                    Arc::clone(&resolver_read) as Arc<dyn AssigneeResolver>,
+                )
+                .unwrap(),
+            );
+            *resolver_read.board_slot.lock().unwrap() = Some(Arc::clone(&board1));
+            let t1 = board1
+                .create(
+                    &lead,
+                    CreateTeamTaskRequest {
+                        subject: "s1".to_owned(),
+                        description: "d1".to_owned(),
+                        blocked_by: Vec::new(),
+                        write_scopes: Vec::new(),
+                    },
+                )
+                .unwrap();
+            let reassigned = board1
+                .update(
+                    &lead,
+                    UpdateTeamTaskRequest {
+                        task_id: t1.id,
+                        expected_revision: 1,
+                        action: TeamTaskAction::Reassign,
+                        subject: None,
+                        description: None,
+                        blocked_by: None,
+                        write_scopes: None,
+                        owner: Some(worker_id.clone()),
+                    },
+                )
+                .unwrap();
+            assert_eq!(reassigned.revision, 2);
+            assert_eq!(reassigned.owner_id, Some(worker_id.clone()));
+
+            // Case 2: concurrent/interleaved mutation bumps revision during resolve_assignee;
+            // outer update MUST fail closed with TeamTaskStaleRevision on re-check!
+            let resolver_race = Arc::new(ReentrantResolver {
+                board_slot: Mutex::new(None),
+                mutate_during_resolve: true,
+                worker_id: worker_id.clone(),
+            });
+            let board2 = Arc::new(
+                TeamTaskBoard::new(
+                    root_id,
+                    TeamConfig {
+                        default_enabled: true,
+                        max_tasks: 8,
+                    },
+                    Arc::clone(&resolver_race) as Arc<dyn AssigneeResolver>,
+                )
+                .unwrap(),
+            );
+            *resolver_race.board_slot.lock().unwrap() = Some(Arc::clone(&board2));
+            let t2 = board2
+                .create(
+                    &lead,
+                    CreateTeamTaskRequest {
+                        subject: "s2".to_owned(),
+                        description: "d2".to_owned(),
+                        blocked_by: Vec::new(),
+                        write_scopes: Vec::new(),
+                    },
+                )
+                .unwrap();
+            let err = board2
+                .update(
+                    &lead,
+                    UpdateTeamTaskRequest {
+                        task_id: t2.id.clone(),
+                        expected_revision: 1,
+                        action: TeamTaskAction::Reassign,
+                        subject: None,
+                        description: None,
+                        blocked_by: None,
+                        write_scopes: None,
+                        owner: Some(worker_id),
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.code, TeamErrorCode::TeamTaskStaleRevision);
+            assert_eq!(board2.get(&t2.id).unwrap().revision, 2);
+
+            tx.send(()).unwrap();
+        });
+
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("reentrant resolver test timed out (possible deadlock)");
+        handle.join().unwrap();
     }
 }

@@ -159,6 +159,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-goal"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-core",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-jobs"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-core",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-llm"
 version = "0.1.0"
 dependencies = [
@@ -180,6 +198,15 @@ dependencies = [
  "harness-caps",
  "harness-exec",
  "harness-settings",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-schedule"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-core",
  "harness-types",
 ]
 

@@ -1,0 +1,11 @@
+[package]
+name = "harness-schedule"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std schedule domain validation, deterministic occurrence resolution, 5-field Vixie cron, and tool-schedule pure logic for HarnessX."
+
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-caps = { path = "../harness-caps" }
+harness-core = { path = "../harness-core" }

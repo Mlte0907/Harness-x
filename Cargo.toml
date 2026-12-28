@@ -19,6 +19,9 @@ members = [
     "crates/harness-web",
     "crates/harness-subagent",
     "crates/harness-team",
+    "crates/harness-jobs",
+    "crates/harness-schedule",
+    "crates/harness-goal",
     "crates/harness-cli",
 ]
 
