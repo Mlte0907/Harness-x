@@ -58,6 +58,8 @@ members = [
     "crates/harness-host-environment",
     "crates/harness-workspace",
     "crates/harness-otel",
+    "crates/harness-document",
+    "crates/harness-storage-domain",
     "crates/harness-cli",
 ]
 

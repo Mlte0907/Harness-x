@@ -1,0 +1,69 @@
+# M2 第三十批 document/storage 纯逻辑 + batch29 Advisory 处置
+batch: M2-batch30
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch29 A1 probe 优先级动态覆盖: 不采纳, 上游 probe.ts 固定优先级 gnu-bash>busybox>zsh>fish>mksh>pwsh, 动态覆盖会偏离契约"
+  - "batch29 A2 Severity 数值映射: 登记 host 批 (上游仅引用 @opentelemetry/api-logs 未定义数值, 本仓只枚举 Info/Warn/Error 不声称数值)"
+  - "batch29 A3 队列丢弃计数/可观测: 登记 host 活接线批 (reporter 队列执行体接入时)"
+  - "batch29 A4 probe 实机样本: 登记 host 批 (真实 subprocess 接入后补各 shell 实机输出回归)"
+  - "本批采纳: AGENTS.md 状态行 batch29 + batch30 同步"
+remaining_after_batch:
+  - "office-kit 引擎/queue/poppler/locate/outputs 活接线、tool-document Cordis 注册、storage-json/sqlite/domain 活接线延后 host 批; sandbox 本体仍等 Gemini 最高档"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖 (可依赖 workspace 内 harness-caps/harness-types); 新 crate forbid(unsafe_code); caps=[] 默认; 零直接 FS/Net/Process/Env/Clock IO (字节/文本/计数注入)"
+  - "路径/body/record 值不进 Debug 全文 (仅长度/计数); 错误结构化五字段或稳定 code 枚举; fail-closed"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/document/tool-document/src/{formats,error,content}.ts, upstream/dsh/packages/document/office-kit/src/{types,errors,identity,output}.ts, upstream/dsh/packages/storage/storage/src/{backend,error,registry}.ts, upstream/dsh/packages/storage/storage-domain/src/{spec,error,events}.ts, upstream/dsh/packages/storage/storage-json/src/format.ts, upstream/dsh/packages/storage/storage-sqlite/src/schema.ts, upstream/blood-guide/, crates/harness-otel/src/lib.rs (风格)"
+cards:
+  - card_id: M2-073
+    title: "harness-document 纯逻辑 (formats 家族/参数校验/错误码映射/content 文本投影/office 词表与品牌/output 字节校验)"
+    upstream_group: "packages/document (tool-document + office-kit 纯逻辑子集, 引擎/queue/poppler/Cordis 活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-document
+    priority: P2
+    invariants: [2, 3]
+    acceptance:
+      - "OfficeFamily/OfficeOperationName/OfficeToolName 词表与 as_str 往返; FAMILIES 扩展名映射 doc/docx/odt/xls/xlsx/ods/ppt/pptx/odp/pdf (formats.ts:9-20)"
+      - "CONVERSION_OUTPUTS 三家族输出表、OUTPUT_FORMATS 九值、RECALCULATION_FORMATS xlsx/ods (formats.ts:22-31)"
+      - "extensionOf: 取最后 / 或反斜杠段, dot<=0 返回空, 小写 (formats.ts:76-80); 非 ASCII/超长有界不 panic"
+      - "inputFamily: recalculate 只收 spreadsheet; convert 拒 pdf 与未知; render 收全部含 pdf; 错误消息含接受清单 (formats.ts:89-99)"
+      - "checkParameterNames: 未声明键拒绝, 他工具键名指出 owners join ' or ', 无 owner 指明工具不接受 (formats.ts:59-68); 键数上限"
+      - "checkRenderArguments: spreadsheet 拒 pages; pages 非空 distinct >=1 安全整数且数量上限; 非 spreadsheet 拒 sheet; range 需 sheet; sheet trim 非空; dpi 24..=600; poppler 只 pdf (formats.ts:107-121)"
+      - "checkConversionArguments: format 须在家族输出表; sheet 只许 csv 且 trim 非空 (formats.ts:129-137)"
+      - "OfficeKitErrorCode 十一值与 OfficeToolErrorCode 十三值词表, OFFICE_KIT_FAILURE_CODES 全映射 (office-kit/types.ts 末段, tool-document/error.ts)"
+      - "office 词表: OfficeExtension 六值/OfficeDocumentExtension 九值/OfficeWorkbookExtension 三值/OfficeImageInputExtension/OfficeConversionFormat 九值/OfficeRecalculationFormat/DocumentRenderer/OfficeKitPriority as_str 往返 (office-kit/types.ts)"
+      - "品牌类型 OfficeSourceKey/OfficeKitGeneration/OfficeKitKey: 构造校验非空有界, Debug 脱敏仅长度 (office-kit/identity.ts)"
+      - "content 文本投影: render 摘要行 (count 单复数/pageCount/dpi/renderer/fontsLine)、location Page/Sheet/range/Image、file 行 verb/pages 单复数/复制指令/fontsLine (content.ts:60-104); 计数/字体数上限, 路径不进 Debug"
+      - "output 字节校验纯函数: PDF 头 %PDF-d.d 与尾 1024 字节 trimEnd %%EOF; PNG 八字节签名; 长度>limit 判 output-too-large (output.ts:42-69); 空/截断不 panic"
+      - "边界: 空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+  - card_id: M2-074
+    title: "harness-storage-domain 纯逻辑 (UNIT_NAME 校验/descriptor/spec 校验/registry 决策/错误与事件词表/json format 序列化解析/sqlite schema 常量)"
+    upstream_group: "packages/storage (storage + storage-domain + storage-json format + storage-sqlite schema 纯逻辑子集, 后端/domain 活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-storage-domain
+    priority: P2
+    invariants: [2, 3]
+    acceptance:
+      - "UNIT_NAME_RE ^[a-z][a-z0-9_]*$ 校验纯函数 + 长度上限 (storage/backend.ts:9); per-record key [a-zA-Z0-9_-]+ 校验 (backend.ts putRecord 注释)"
+      - "KvUnitDescriptor 校验: name/tables 匹配 UNIT_NAME, version 非负安全整数, tables distinct 且数量上限, layout single/per-record, compatibleVersions 非负且 < version distinct (backend.ts:47-83, spec.ts defineDomain)"
+      - "defineDomain 校验决策: name/version/compatibleVersions/layout/invalidRecords=backup-and-skip/table 名/global schema 接受 null 拒绝 (global_accepts_null 注入 bool) (spec.ts:108-146)"
+      - "descriptorOf 投影: name/version/tables 顺序/hasGlobal/layout/compatibleVersions 可选透传 (spec.ts:153-163)"
+      - "BackendRegistry 纯决策: register 重名 duplicate-backend, get 缺失 backend-not-found 且消息列已注册名或 none, names 快照顺序, stale disposer 不删 successor (generation/id 注入) (registry.ts)"
+      - "StorageErrorCode 八值与 DomainErrorCode 五值词表 as_str 往返; InvalidRecordDetail table/key (storage/error.ts, storage-domain/error.ts)"
+      - "DomainChanged 事件: put 带 value 长度计数脱敏 / deleted 无 value, domain/table/key 全局槽空串语义校验 (events.ts)"
+      - "storage-json format: serialize 单文档 {unit:{name,version},global,tables} pretty 2 空格+尾换行 (键序插入序或登记差异); parse 校验 header name/version、version-mismatch、tables 非数组对象、缺表补空、未知表忽略 (format.ts:27-96), 复用 harness-types 有界 JSON 解析限额"
+      - "serializeRecord/parseRecord: {version,record} compact+尾换行; parseRecord 畸形/非对象/版本未接受返回 None (foreign 读作 absent) (format.ts:104-129)"
+      - "sqlite schema 纯常量: STORAGE_SQLITE_SCHEMA_VERSION=1, JournalMode wal/delete/truncate/persist 词表与 pragma 大写投影, recordTableName u_<unit>_<table> 且先校验两段 UNIT_NAME (schema.ts:18-27,113-119); user_version 决策 0 待 stamp/1 接受/其他 version-mismatch (schema.ts configureDatabase)"
+      - "边界: 空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏 (record/global 值仅长度); declared_caps=[]"
+      - "cargo test --workspace 全绿 (基线 842 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-wiring, sandbox-implementation]
+known_differences:
+  - "office-kit 引擎 (index.ts)/queue/poppler/locate/outputs 执行体、tool-document Cordis 工具注册与附件存储、storage-json atomic/per-record/single-unit 与 storage-sqlite unit/index、storage-domain domain.ts 写链/Cordis 事件活接线延后 host 批; 本批只移植纯校验/词表/投影/格式决策"
+  - "既有 harness-storage (M1.5 自研 hub/KV) 不动; 本批新 crate 对照上游 storage/storage-domain 契约, 两者合并/迁移登记 host 批"
+review_record:
+  author: "agy"
+  claude_review: "独立重跑 RUSTFLAGS=-D warnings cargo test --workspace 864 全绿 (842+22), 60 crates, 零警告; 生产零 panic/IO (unwrap 仅测试), caps=[], Debug 脱敏, 出处行号抽查属实"
+  gemini_review: "gemini-3.1-pro-preview 429, 降 gemini-3-flash-preview (非 P0/sandbox 可降档, 已标注): APPROVE 0 Blocking / 3 Advisory (host 批 schema 对齐、BTreeMap 序文档化、accepts_null 非 global 回退确认, 均登记 host 批)"
+  status: "已复审放行, 待推送 main (snapshot 批准卡)"
