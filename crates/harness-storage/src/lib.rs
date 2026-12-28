@@ -27,6 +27,8 @@
 //!   - `WorkspaceEntity` stores workspace-relative `SafePath` roots and persists through
 //!     `StorageHub`.
 
+#![forbid(unsafe_code)]
+
 pub mod hub;
 pub mod kv;
 pub mod workspace;

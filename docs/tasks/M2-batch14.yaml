@@ -1,0 +1,64 @@
+# M2 第十四批 extensions 自修改纯逻辑 + batch13-rework P1 加固建议处置
+batch: M2-batch14
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "P1-1 采纳: 9 个零 unsafe crate 补 #![forbid(unsafe_code)] (config/log/settings/storage/mcp/caps/fs/transport/core), 逐个 grep 核实零 unsafe 后加, 编译验证"
+  - "P1-2 采纳: fs/tools.rs schedule/domain.rs team/tools.rs 三处 json_escape 改复用 harness-types::json::json_escape, 删本地副本 (注意 fs/team/schedule 需确认已依赖 harness-types, 行为差异逐字核对)"
+  - "P1-3 采纳排查: harness-mcp advisory_a2 flaky ExecutableFileBusy 竞态 — 定位 spawn 的可执行文件写入/执行时序, 能修则修 (如写后 sync/重试有界/唯一路径), 不能确证则登记根因假设与复现率"
+  - "P1-4 部分采纳: poison expect 244 处全量改动面过大, 本批只清新 crate 与本批触碰文件内的 expect/panic 路径, 其余登记渐进"
+remaining_after_batch:
+  - "extensions guard/sandbox/evaluator/orchestrator/client-runner/ui-cordis/recommendations/api-catalog 生成目录 (安全面与活接线, 等 Gemini 最高档 + sandbox 批)"
+  - "fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁, 等最高档恢复)"
+  - "session-search (下一批候选)"
+  - "版本号不发 0.1.1 (攒批/阶段门再 patch+1)"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析必须有深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII 边界测试); 锁后状态复验; checked 算术"
+  - "密钥不入代码/日志/错误/Debug; 错误结构化 code+expected+found+location+fix_hint (AGENTS §6); 插件源码 hostCode/clientCode 不进 Debug/错误/日志全文"
+  - "core 零直接 IO 不变式不破: harness-core 不改逻辑 (仅加 forbid 属性)"
+  - "纯 std 零新第三方依赖; 新 crate forbid(unsafe_code); caps=[] 默认 (不变式2: 自修改默认无权限, 审批才放行)"
+  - "测试只用 mock/纯内存/注入时钟, 不联网不烧额度; 线程测试须有超时守卫"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/extensions/cordis-host-runner/src/{types,registry,lifecycle,inspect-registry,inspect-config,inspect-providers}.ts, upstream/dsh/packages/extensions/tool-cordis/src/{index,present}.ts, upstream/blood-guide/, crates/harness-cordis/src/lib.rs, crates/harness-types/src/json.rs"
+cards:
+  - card_id: M2-037
+    title: "batch13-rework P1 加固建议处置"
+    upstream_group: "packages/extensions (前置加固, 非上游移植)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: "harness-config/log/settings/storage/mcp/caps/fs/transport/core/team/schedule"
+    priority: P1
+    invariants: [2, 3]
+    acceptance:
+      - "9 crate forbid(unsafe_code) 落地且 cargo check 全绿"
+      - "三处 json_escape 副本删除改复用 harness-types, 现有测试全绿, 转义行为逐字一致或差异登记"
+      - "mcp flaky 根因定位并修复或登记; 相关测试连跑多次不 flaky"
+      - "本批触碰文件内无新增 expect/panic 路径"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "json_escape 复用后 \b/\f 替代本地副本 \u0008/\u000c (JSON.stringify 兼容), 无既有测试改动"
+      - "mcp ETXTBSY 根因确证: 并行 fork 继承写 fd; 生产 spawn 有界重试 50x10ms 仅 ExecutableFileBusy/raw26 + 测试 write_script sync_all 关闭后再 chmod; harness-exec 同类竞态登记后续加固 (agy 实测 fs search_tests 命中)"
+      - "poison expect 244 处渐进清理登记后续, 本批新代码零 unwrap/expect/panic"
+  - card_id: M2-038
+    title: "harness-extensions 纯逻辑 (cordis-host-runner registry/lifecycle/inspect + tool-cordis)"
+    upstream_group: "packages/extensions"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-extensions
+    priority: P1
+    invariants: [1, 2, 4]
+    acceptance:
+      - "types: branded id/RunStatus/HalfState/Diagnostic/Inspect manifest 与 resolution 对照 types.ts 纯逻辑移植, 状态迁移非法 fail-closed"
+      - "registry: define new/existing, 不可变 package 版本追加, current/next 指针, approvedClientPackages 与 clientVersionUpdatesApproved 审批语义, source-free reference/inspection 投影 (不泄源码), 对照 registry.ts"
+      - "lifecycle: 对照 lifecycle.ts 状态推进纯逻辑, awaiting-approval 未批不得 running (不变式2)"
+      - "inspect-registry/config/providers: provider 注册唯一性 (platform 内 id 唯一, method 唯一), list 投影, query 路由纯逻辑 (provider-missing/method-missing/invalid-input/cancelled 分辨), pending query settle 幂等/迟到拒绝, 对照 inspect-*.ts"
+      - "tool-cordis: cordis_inspect 参数校验纯逻辑 (无 query=目录, 有 query 三字段必填+platform enum), declared_caps=[] 只读说明, 对照 tool-cordis/src/index.ts"
+      - "边界: 空 name/purpose, 无 host 无 client 源码, 重复 define, 跨 session 访问拒绝, 超长输入上限, 深度/数量上限防 DoS; 公开 API 不 panic"
+      - "cargo test --workspace 全绿 (基线 523 只增不减), -D warnings 零警告"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation, code-evaluation, live-wiring]
+    known_differences:
+      - "guard/sandbox/evaluator/orchestrator/client-runner/ui-cordis/creation+plugin-recommendations/api-catalog+slot-catalog 生成目录延后: 安全面等 Gemini 最高档与 sandbox 批, 活接线 (Cordis 注册/transport/Fiber 挂载) 未接"
+      - "plugin prefix 校验 [a-z0-9-] 宽于上游 cordis_define /^[a-z]{3,6}$/ (index.ts:189), 登记; Gemini advisory B 建议异构生态时严格模式"
+      - "client-only 已批准 attempt 直接 client-pending, 上游经 starting-host 再 client-pending (index.ts:309,898), 登记; Gemini advisory A: orchestrator 接线时按 provisioning 子集处理"
+      - "JSON 载荷/schema 为文本 + 注入校验闭包, 全量 JSON Schema 校验延后; Gemini advisory C: evaluator/sandbox 接线前注入校验器须差分测试"
+review_record:
+  author: "agy (2026-12-28 15:14 CST 额度重置后非交互派发, 自报 575 测试/mcp 连跑3次全过)"
+  claude_self_check: "通过 (小修后): 对照上游 types/registry/lifecycle/inspect-*/tool-cordis/index 核语义, prefix 正则与 requires_approval 出处实证; 小修3处 (跨session错误不泄owner session id, cancel已启动attempt不伪造approval诊断, 引用行号305-306校正); 独立重跑 cargo test --workspace 575全绿 (基线523,+52), RUSTFLAGS=-D warnings check 零警告, mcp stdio 连跑3次9/9; Raised Bar v2: 深度/数量上限齐, 公开API不panic, checked算术, 源码不进Debug/错误, caps=[]"
+  gemini_rereview: "Approve 0阻塞 (gemini-3-flash-preview; 最高档 gemini-3.1-pro-preview 与 gemini-pro-latest 均429降flash并标注, 本批非P0/sandbox); advisory A-E 登记 known_differences/后续 (client-pending可观测性, prefix严格模式, 注入校验差分测试, ETXTBSY重试上限观察, poison expect渐进)"

@@ -44,6 +44,8 @@
 //!     guard, busy-safe `InboxHandle`, and consuming `AgentLoop::close(self)` (async streaming,
 //!     parallel tool batching, and Cordis waterfall hooks deferred; see `known_differences`).
 
+#![forbid(unsafe_code)]
+
 pub mod agent_loop;
 pub mod tools;
 

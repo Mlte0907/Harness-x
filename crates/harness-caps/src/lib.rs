@@ -20,6 +20,8 @@
 //!   - `CapabilityGate` runtime deny-by-default checker returning `HarnessError { code: ErrorCode::CapabilityDenied, .. }` (bridges Blood compile-time `caps`/`Grant` to Rust runtime plugin/tool enforcement per Invariant #2).
 //!   - `SimHost` thread-safe in-memory `HostCaps` combining virtual FS, controllable virtual clock, recorded/programmable process execution, and optional `CapabilityGate` enforcement.
 
+#![forbid(unsafe_code)]
+
 pub mod approval;
 pub mod gate;
 pub mod host;

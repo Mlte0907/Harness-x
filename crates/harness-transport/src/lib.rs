@@ -41,6 +41,8 @@
 //!     thinking replay signatures, Files API, images, and request extensions deferred to future
 //!     batches; recorded in `docs/tasks/M1.5-batch2.yaml` `known_differences`).
 
+#![forbid(unsafe_code)]
+
 pub mod config;
 pub mod error;
 pub mod provider;

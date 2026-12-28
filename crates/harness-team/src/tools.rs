@@ -20,7 +20,7 @@ use harness_core::{
     ToolInput,
 };
 use harness_subagent::SubagentRuntime;
-use harness_types::SessionId;
+use harness_types::{json_escape, SessionId};
 
 use crate::error::{TeamError, TeamErrorCode};
 use crate::task_board::{TeamCaller, TeamTaskBoard};
@@ -196,26 +196,6 @@ pub fn filter_and_paginate_tasks(
 // ---------------------------------------------------------------------------
 // Pure-std compact JSON rendering (`tool-agent-team/src/index.ts:69-75`)
 // ---------------------------------------------------------------------------
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
 
 fn json_string_array<I, S>(items: I) -> String
 where

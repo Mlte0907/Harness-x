@@ -51,6 +51,38 @@ use crate::deadline::Deadline;
 use crate::error::{McpError, McpLocalErrorCode, McpToolErrorCode};
 use crate::jsonrpc::JsonRpcMessage;
 
+/// Maximum bounded retries when `Command::spawn` fails with `ETXTBSY`
+/// (`io::ErrorKind::ExecutableFileBusy`), e.g. under concurrent fork/exec of a freshly written
+/// script (M2-batch14 P1-3).
+const MAX_ETXTBSY_SPAWN_ATTEMPTS: usize = 50;
+/// Sleep between `ETXTBSY` spawn retry attempts (M2-batch14 P1-3).
+const ETXTBSY_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+fn is_executable_file_busy(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::ExecutableFileBusy {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(26) {
+        return true;
+    }
+    false
+}
+
+fn spawn_with_etxtbsy_retry(cmd: &mut Command) -> io::Result<Child> {
+    let mut attempt = 0usize;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if is_executable_file_busy(&err) && attempt + 1 < MAX_ETXTBSY_SPAWN_ATTEMPTS => {
+                attempt += 1;
+                thread::sleep(ETXTBSY_RETRY_DELAY);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Default bounded `mpsc::sync_channel` capacity for incoming stdout frames (M2-batch10 A2).
 ///
 /// Once full, the stdout reader thread applies blocking backpressure until frames are consumed
@@ -213,7 +245,7 @@ impl StdioTransport {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().map_err(|err| {
+        let mut child = spawn_with_etxtbsy_retry(&mut cmd).map_err(|err| {
             McpError::transport_io(
                 format!("spawn stdio MCP server `{}`", config.server_name),
                 format!("spawn failed (io_error_kind={:?})", err.kind()),
@@ -670,5 +702,22 @@ mod tests {
             Err(FrameReadError::Oversized { max_bytes: 16 }) => {}
             other => panic!("expected Oversized(16), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn executable_file_busy_classifier_only_matches_etxtbsy() {
+        let busy = io::Error::from(io::ErrorKind::ExecutableFileBusy);
+        assert!(is_executable_file_busy(&busy));
+        #[cfg(unix)]
+        {
+            let raw_etxtbsy = io::Error::from_raw_os_error(26);
+            assert!(is_executable_file_busy(&raw_etxtbsy));
+        }
+        assert!(!is_executable_file_busy(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
+        assert!(!is_executable_file_busy(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
     }
 }

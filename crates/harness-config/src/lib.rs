@@ -32,6 +32,8 @@
 //!     the Rust static config loader; recorded in `docs/tasks/M1.5-batch1.yaml` `known_differences`).
 //!   - Deterministic `cordis:include` expansion with `SafePath` confinement and cycle detection.
 
+#![forbid(unsafe_code)]
+
 pub mod bridge;
 pub mod include;
 pub mod patch;

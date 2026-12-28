@@ -6,7 +6,8 @@
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,7 +46,16 @@ impl TempDirGuard {
 
     fn write_script(&self, name: &str, body: &str) -> PathBuf {
         let script = self.path.join(name);
-        fs::write(&script, body).expect("write mock script");
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&script)
+                .expect("create mock script");
+            file.write_all(body.as_bytes()).expect("write mock script");
+            file.sync_all().expect("sync mock script");
+        }
         let mut perms = fs::metadata(&script).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&script, perms).expect("chmod +x mock script");

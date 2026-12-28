@@ -161,6 +161,8 @@
 //!   - `harness-cli` legacy `fs_read`/`fs_write`/`fs_edit` tools remain on `HostCaps` until
 //!     the boot-wiring cutover batch.
 
+#![forbid(unsafe_code)]
+
 pub mod diff;
 pub mod editor;
 pub mod exec_host;

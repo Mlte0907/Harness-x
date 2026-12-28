@@ -41,6 +41,8 @@
 //!     `probe`, `McpGeneration` reconnect supervisor & `McpStatusCell`, on-demand `McpToolLoader`,
 //!     Ajv `outputSchema` validation, and durable `AttachmentStore` image admission.
 
+#![forbid(unsafe_code)]
+
 pub mod client;
 pub mod config;
 pub mod deadline;

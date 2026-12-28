@@ -794,23 +794,7 @@ pub fn format_schedule_local_time(
     Ok(format_local_with_offset(local, offset_sec))
 }
 
-pub(crate) fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
+pub(crate) use harness_types::json_escape;
 
 /// Render model-visible single reminder framing (`domain.ts:1166-1176`).
 pub fn render_reminder_framing(id: &ScheduleId, prompt: &str, scheduled_at: &str) -> String {

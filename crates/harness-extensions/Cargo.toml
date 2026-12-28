@@ -1,0 +1,10 @@
+[package]
+name = "harness-extensions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std dynamic Cordis plugin registry, run-attempt lifecycle state machine, inspect registry/config/providers, and cordis_inspect tool validation for HarnessX."
+
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-caps = { path = "../harness-caps" }

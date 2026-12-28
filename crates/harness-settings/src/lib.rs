@@ -31,6 +31,8 @@
 //!   - `LayeredSettings` merges explicit `default < user < workspace` layers with optimistic
 //!     revision checks (`SETTINGS_CONFLICT`) and `FsCap`-backed persistence.
 
+#![forbid(unsafe_code)]
+
 pub mod credentials;
 pub mod layers;
 pub mod redact;

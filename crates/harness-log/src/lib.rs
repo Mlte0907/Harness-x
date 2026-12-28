@@ -17,6 +17,8 @@
 //!   - `AppendOnlyLog` trait exposing only `append` / `replay` / `next_seq` (no update/delete API) plus `MemoryLog` and `JsonlLog<F: FsCap>` (pure `std` RFC-8259 JSONL codec, zero external dependencies, zero direct `std::fs`).
 //!   - Typestate `ActiveSession<L, C>` (`#[must_use]`, consuming `finish(self)` / `abort(self)` -> `ClosedSession<L>`, `Drop` `debug_assert!` catching silent drops in debug/test builds).
 
+#![forbid(unsafe_code)]
+
 mod codec;
 pub mod event;
 pub mod log;
