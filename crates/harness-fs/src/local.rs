@@ -169,7 +169,7 @@ impl LocalFileSystem {
 
     /// Acquire per-target locks in deterministic lexical order to prevent deadlocks
     /// across multi-target operations such as `move_file` (`fs-local/src/index.ts:109-125`).
-    fn with_locks<T>(
+    pub(crate) fn with_locks<T>(
         &self,
         keys: &[&str],
         op: impl FnOnce() -> Result<T, FsError>,
@@ -327,6 +327,16 @@ impl FileSystem for LocalFileSystem {
                 "provide a non-empty file path",
             ));
         }
+        if expanded.contains('\0') {
+            return Err(FsError::new(
+                FsErrorCode::NotFound,
+                "file_path must not contain NUL bytes",
+                "path without NUL characters",
+                "path containing NUL byte",
+                "harness-fs::local::LocalFileSystem::lstat (dsh util/file-operations/src/index.ts:619)",
+                "remove NUL bytes from the requested path",
+            ));
+        }
         let effective_cwd = opts.cwd.as_deref().unwrap_or(self.config.cwd.as_path());
         let display = build_display_path(&self.config.cwd, effective_cwd, &expanded);
         let info = probe_metadata(Path::new(&display), false)?;
@@ -341,6 +351,13 @@ impl FileSystem for LocalFileSystem {
         decode_text_bytes(&bytes, "read", &target.display_path)
     }
 
+    /// Stream the regular UTF-8 text file as decoded chunks.
+    ///
+    /// **Abort snapshot semantics**: because the trait signature takes a borrowed
+    /// `Option<&AtomicBool>`, this method snapshots `abort` once when constructing the
+    /// boxed [`TextChunkStream`] (detecting pre-existing aborts at creation time only).
+    /// Callers that need live mid-stream cancellation across chunk pulls must call
+    /// [`LocalFileSystem::stream_text_with_abort`] with a shared `Arc<AtomicBool>`.
     fn stream_text(
         &self,
         target: &FsTarget,

@@ -70,6 +70,13 @@ pub trait FileSystem: Send + Sync {
 
     /// Stream the whole regular UTF-8 text file as decoded text chunks with cross-chunk
     /// UTF-8 validation and leading-sample NUL rejection.
+    ///
+    /// **Abort snapshot semantics**: because this trait method borrows `Option<&AtomicBool>`
+    /// rather than owning an `Arc<AtomicBool>`, providers snapshot the abort flag when
+    /// constructing the returned boxed [`TextChunkStream`] (detecting aborts already set at
+    /// stream-creation time). For live mid-stream cancellation checked on every chunk pull,
+    /// call `stream_text_with_abort` on [`crate::LocalFileSystem`] or
+    /// [`crate::ExecHostFileSystem`] with a shared `Arc<AtomicBool>`.
     fn stream_text(
         &self,
         target: &FsTarget,

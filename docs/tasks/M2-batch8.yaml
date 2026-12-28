@@ -1,0 +1,95 @@
+# M2 第八批 terminal/PTY + batch7 Advisory 采纳修复
+batch: M2-batch8
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "A1 采纳: LocalExecHostFileRunner 变更分支走 LocalFileSystem 路径锁, 防进程内 TOCTOU"
+  - "A2 采纳: read_byte_range 客户端校验 bytes.len() <= range.length, 超长 FS_TOO_LARGE fail-closed"
+  - "A3 采纳: Lstat 入口补 NUL 检查统一 FS_NOT_FOUND"
+  - "A4 采纳: stream_text 补 abort 快照语义文档注释"
+  - "A5 采纳: 本卡与 M2-batch7.yaml 含冒号列表项加引号, yaml.safe_load 通过"
+remaining_after_batch:
+  - "fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁, 等最高档恢复)"
+  - "pwsh/Windows terminal, mcp/compaction/context/skill/web 按 M2 顺序"
+  - "版本号不发 0.1.1 (攒批/阶段门再 patch+1)"
+hard_constraints:
+  - "密钥不入代码/日志/错误; 错误结构化 code+expected+found+location+fix_hint (AGENTS §6)"
+  - "core 零直接 IO 不变式不破: harness-core 不改"
+  - "纯 std 零新第三方依赖; PTY 用 std + extern C (posix_openpt 等, 对照已有 extern kill 先例), 无 unsafe 失控: unsafe 块最小化并注释 SAFETY"
+  - "测试只用本地进程/临时目录, 不联网不烧额度; PTY 测试须有超时守卫防挂起"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: upstream/dsh/packages/terminal/terminal/src/{types,error,index}.ts, terminal-bash/src/{config,sanitize,session,index}.ts, upstream/blood-guide/, crates/harness-exec/src/{lib,local,subprocess,shell}.rs, crates/harness-fs/src/{exec_host,local}.rs"
+cards:
+  - card_id: M2-017
+    title: "batch7 Advisory A1-A5 修复"
+    upstream_group: "packages/fs/fs-exec-host"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-fs
+    priority: P1
+    invariants: [2, 3]
+    acceptance:
+      - "A1: LocalFileSystem 暴露 pub(crate) with_locks, LocalExecHostFileRunner Write/Edit/Store/Delete/Move 在锁内执行 (Move 双路径排序锁), 并发写测试或锁覆盖证明"
+      - "A2: read_byte_range 超长返回结构化 FS_TOO_LARGE, 假 runner 测试覆盖"
+      - "A3: Lstat 含 NUL 返回 FS_NOT_FOUND, 测试覆盖"
+      - "A4: stream_text 文档注释说明 abort 快照与 stream_text_with_abort 实时取消"
+      - "A5: M2-batch7.yaml 与 M2-batch8.yaml yaml.safe_load 通过"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "A1-A5 均为对 M2-batch7 本地/路由层实现与任务卡 YAML 的自研加固修复, 不引入新上游 API 或行为分叉: LocalExecHostFileRunner 的 Write/Edit/Store/Delete/Move 复用 LocalFileSystem::with_locks 串行化路径锁 (Move 双路径按 BTreeSet 字典序上锁防死锁), 客户端 read_byte_range 二次校验 bytes.len() <= range.length (超长 fail-closed 返回 FS_TOO_LARGE), LocalFileSystem::lstat 与 LocalExecHostFileRunner Lstat 入口统一 NUL 字节检查返回 FS_NOT_FOUND, stream_text 文档明确 abort 快照语义与 stream_text_with_abort 实时取消差异"
+  - card_id: M2-018
+    title: "terminal seam + registry (对照 terminal/src/{types,error,index}.ts)"
+    upstream_group: "packages/terminal/terminal"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-exec
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "TerminalSessionId/WaitReason/Signal/Status/Control/Send/Read 类型逐项对照 types.ts, 封闭枚举"
+      - "TerminalError 错误码对照 error.ts, 结构化五字段"
+      - "owner-scoped registry: backend 注册/注销, spawn/send/read/signal/close, owner 隔离 (他人会话不可见), close(self) 消费终结"
+      - "同步 API own-design 标注 (替代 Promise/AbortSignal)"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "同步纯 std API (own-design): 以同步 blocking/polling TerminalSendOperation (wait / wait_timeout / try_result / is_settled / read_output / cancel) 与 Option<Arc<AtomicBool>> 替代 DSH 的 Promise / AbortSignal; 活跃 send 槽位通过 is_settled() 判定并在下一次 start_send 或后台结算时自动释放"
+      - "owner 标识解耦 Cordis Agent (own-design): harness-exec 不依赖 Cordis AgentRegistry, 以 branded TerminalOwnerId + register_owner / dispose_owner 替代 DSH 的 Agent 对象引用与 owner.ctx.effect 自动清理; owner 隔离、重复 name 保留、未发布 spawn 回滚与 CLEANUP_FAILED 留存语义与 terminal/src/index.ts 对齐"
+      - "TerminalErrorKind 封闭枚举 (own-design, Blood style.txt:36-46): TerminalErrorCode 严格保持与 terminal/src/error.ts:16-31 完全一致的 15 个上游错误码, 另通过 TerminalErrorKind 统一封装 Subprocess(SubprocessErrorCode) / Aborted / InvalidInput / IoError, 使所有 Rust Result 失败均携带 code+expected+found+location+fix_hint 五字段且不自创上游不存在的 TerminalErrorCode"
+      - "backend 注册注销返回不透明 TerminalBackendToken (own-design): unregister_backend(token) 按 registration_id 精确移除对应贡献, 避免 Drop 误注销与覆盖他人注册; TerminalSessionService 与 LocalPtySession 均带 #[must_use] 与消费型 close(self) (Blood 不变式 4) 并配防御性 Drop 兜底防进程泄漏"
+  - card_id: M2-019
+    title: "terminal-bash Unix PTY backend (对照 terminal-bash/src/{session,sanitize,config}.ts)"
+    upstream_group: "packages/terminal/terminal-bash"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-exec
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "Unix PTY 真实分配 (posix_openpt/grantpt/unlockpt + setsid + 控制终端), bash 会话 spawn/send(submit)/read scrollback/signal/close 实测"
+      - "bounded scrollback + truncated 标记对照 session.ts BoundedTextBuffer"
+      - "sanitize 对照 sanitize.ts (控制序列/回显处理按上游语义, 差异登记)"
+      - "env scrub 复用既有敏感变量剥离; 非 Unix 返回结构化未支持错误"
+      - "cargo test --workspace 全绿 (基线 323 只增不减), -D warnings 零警告"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "纯 std 零新第三方依赖 (own-design): 以最小化 extern C FFI (posix_openpt / grantpt / unlockpt / ptsname_r 或互斥保护 ptsname / setsid / ioctl TIOCSCTTY & TIOCSWINSZ & TIOCGPGRP / fcntl FD_CLOEXEC / poll / kill, 均附 SAFETY 注释与 OwnedFd RAII) 替代 node-pty; 非 Unix 平台与 ShellDialect::Pwsh 返回五字段结构化 SUBPROCESS_PTY_UNAVAILABLE (pwsh/Windows 延后至后续批)"
+      - "未集成 @xterm/headless 协议回复器: DSH session.ts:242-254 仅用 @xterm/headless 回应终端协议查询 (输出文本仍由 TerminalSanitizer 与 BoundedTextBuffer 拥有); 本批零第三方依赖且默认 TERM=dumb, 不启用 headless 协议回复, 延后按需补齐"
+      - "本批不实现 sandbox confinement (forbidden: sandbox-implementation): 省略 DSH terminal-bash/src/index.ts 中的 ctx.sandbox.confine 与 ensureSandboxModeFence, 留待 P0 sandbox 批接入"
+      - "回显与控制序列清理对齐 sanitize.ts: 保留交互式 PTY 的标准行回显与 133;D; + dsh> 提示符检测/PS1 自愈语义; 短双字节 ESC 序列跳过后按完整 UTF-8 字符步进以防切分多字节字符 (Blood traps.txt)"
+      - "Linux 进程树清理与存活探针: close_session 通过 SIGTERM -> dispose_grace_ms -> SIGKILL 覆盖 shell 进程组、TIOCGPGRP 前台进程组及 Linux /proc/<pid>/stat 中同 session 非僵尸成员, 避免容器 PID 1 不回收僵尸导致挂起"
+review_record:
+  agy: |
+    自测通过 (2026-12-28):
+    - RUSTFLAGS='-D warnings' cargo check --workspace --all-targets: 0 warnings, 0 errors
+    - cargo test --workspace: 339 passed, 0 failed, 0 ignored (基线 323 + 新增 16: harness-fs/exec_host_tests +3, harness-exec unit +2, harness-exec/terminal_tests +11)
+    - yaml.safe_load 校验: docs/tasks/M2-batch7.yaml 与 docs/tasks/M2-batch8.yaml 均解析通过且所有列表项均为字符串
+    - harness-core 未改, 版本号未改 (0.1.0), 零新增第三方依赖, 未实现 sandbox 本体, AGENTS.md 未改, 未执行 git commit/push
+    - 变更/新增文件清单与行数:
+      - crates/harness-fs/src/local.rs (修改, 1904 lines: A1 暴露 pub(crate) with_locks, A3 lstat 入口 NUL 检查返回 FS_NOT_FOUND, A4 stream_text abort 快照文档注释)
+      - crates/harness-fs/src/seam.rs (修改, 201 lines: A4 FileSystem::stream_text abort 快照与 stream_text_with_abort 实时取消文档注释)
+      - crates/harness-fs/src/exec_host.rs (修改, 2614 lines: A1 LocalExecHostFileRunner Write/Edit/Store/Delete/Move 加锁含 Move 双路径排序锁, A2 read_byte_range 客户端 bytes.len() <= range.length 校验超长返回 FS_TOO_LARGE, A3 Lstat 入口 NUL 检查返回 FS_NOT_FOUND, A4 stream_text 文档注释)
+      - crates/harness-fs/tests/exec_host_tests.rs (修改, 2235 lines, 11 tests (+3): advisory_a1_local_exec_host_runner_locks_mutations_and_dual_path_moves, advisory_a2_read_byte_range_enforces_client_length_bound_fail_closed, advisory_a3_lstat_rejects_nul_byte_with_fs_not_found)
+      - crates/harness-exec/src/lib.rs (修改, 132 lines: 导出 terminal 与 terminal_bash 模块及公共符号, 补全 DSH terminal/terminal-bash + Blood guide Provenance)
+      - crates/harness-exec/src/terminal.rs (新增, 1879 lines: M2-018 terminal seam 全部封闭类型, 15 码 TerminalErrorCode + TerminalErrorKind + 五字段 TerminalError/cleanup_failed, owner-scoped TerminalSessionService 注册/注销/spawn/start_send/read/signal/kill/list/dispose_owner/消费型 close(self))
+      - crates/harness-exec/src/terminal_bash.rs (新增, 2724 lines, 2 unit tests: M2-019 TerminalBashConfig 解析校验, TerminalSanitizer, BoundedTextBuffer/utf8_tail, Utf8StreamDecoder, bash_terminal_env 复用 child_env 剥离敏感变量, 纯 std Unix PTY 分配 posix_openpt/grantpt/unlockpt/setsid/TIOCSCTTY/TIOCSWINSZ/TIOCGPGRP, LocalPtySession 分级就绪判定与消费型 close(self), BashTerminalBackend + 非 Unix 结构化 SUBPROCESS_PTY_UNAVAILABLE)
+      - crates/harness-exec/tests/terminal_tests.rs (新增, 1362 lines, 11 tests: M2-018 契约与 owner 隔离/并发 kill/回滚/CLEANUP_FAILED 4 项, M2-019 config/sanitize/buffer/env+非 Unix 4 项, 真实 Unix PTY bash 带 15s 超时守卫 3 项覆盖 spawn/send/PS1 自愈/scrollback/SIGINT/TERM 忽略子进程 SIGKILL 升级/截断/exit 7)
+      - docs/tasks/M2-batch7.yaml (修改, 104 lines: A5 hard_constraints 含冒号项加引号)
+      - docs/tasks/M2-batch8.yaml (修改: 填写 M2-017/018/019 known_differences 与 review_record.agy)
+  claude_review: "独立重跑 cargo test --workspace 339 passed (323+16), -D warnings 零警告; A1-A5 落点抽查通过, unsafe 15 处均有 SAFETY 注释, 通过"
+  gemini_rereview: "最高两档 429, 降 gemini-3-flash-preview Approve 无阻塞 (标注档位; sandbox 批须最高档)"

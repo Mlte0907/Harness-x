@@ -31,6 +31,18 @@
 //!     `RESERVED_BASH_ENV_KEYS`, `SHELL_ENV_CONTRIBUTION_INVALID`, `register`, `collect`, `list`)
 //!   - `upstream/dsh/packages/shell/tool-bash/src/{index,background,render}.ts` (`bash` tool
 //!     validation, foreground rendering with spill path notice, background handle semantics)
+//!   - `upstream/dsh/packages/terminal/terminal/src/{types,error,index}.ts`
+//!     (`TerminalSessionId`, `TerminalWaitReason`, `TerminalSignal`, `TerminalSessionStatus`,
+//!     `TerminalSessionControl`, `TerminalSpawnRequest`, `TerminalBackendSpawnSpec`,
+//!     `TerminalSendRequest`, `TerminalSendRead`, `TerminalSendResult`, `TerminalSendOperation`,
+//!     `TerminalReadRequest`, `TerminalReadResult`, `TerminalSignalResult`,
+//!     `TerminalSessionSnapshot`, `TerminalSpawnResult`, `TerminalBackendSession`,
+//!     `TerminalBackend`, `TERMINAL_ERROR_CODES`, `TerminalErrorCode`, `TerminalError`,
+//!     `TerminalSessionService`)
+//!   - `upstream/dsh/packages/terminal/terminal-bash/src/{config,sanitize,session,index}.ts`
+//!     (`TerminalBashConfig`, `ResolvedTerminalBashConfig`, `TerminalSanitizer`,
+//!     `normalize_terminal_text`, `BoundedTextBuffer`, `utf8_tail`, `LocalPtySession`,
+//!     `BashTerminalBackend`, `bash_terminal_env`)
 //!   - `upstream/dsh/packages/util/timeout/src/index.ts:24` (`MAX_TIMER_DELAY_MS`)
 //!   - `upstream/dsh/packages/util/home-paths/src/index.ts:10-137` (`DSH_HOME_ENV`, `resolveDshHome`)
 //! - **Blood discipline** (`blood 0.0.23`):
@@ -53,9 +65,11 @@
 //!     `setsid` are outside observation range; non-Unix targets fall back to `child.kill()`).
 //!   - `control` fd 7 constants (`SUBPROCESS_CONTROL_FD`, `SUBPROCESS_CONTROL_ENV`) are registered
 //!     only; inherited fd 7 transport (Node-child protocol) is not implemented.
-//!   - Terminal/PTY (`spawnTerminal`, `tool-bash-persistent`), proxy child env overlay
-//!     (`proxyEnvironmentForChild`), and Windows/`pwsh` execution (`ShellDialect::Pwsh` is enum
-//!     placeholder only) are deferred to subsequent M2 batches.
+//!   - Persistent terminal/PTY (`terminal`, `terminal_bash`) provides the owner-scoped
+//!     registry and pure-`std` Unix bash PTY backend (`posix_openpt`/`grantpt`/`unlockpt`/
+//!     `setsid`/`TIOCSCTTY`); model-facing `tool-bash-persistent`, `@xterm/headless` protocol
+//!     replies, proxy child env overlay (`proxyEnvironmentForChild`), and Windows/`pwsh`
+//!     execution (`ShellDialect::Pwsh`) remain deferred to subsequent M2 batches.
 //!   - `SandboxExecutionPolicy` / `ShellSandboxInfo` are type placeholders only (`harness-sandbox`
 //!     belongs to the next batch; `LocalBashExecutor` does not claim sandboxing).
 //!   - `ShellEnvRegistry` built-ins populate `DSH_HOME`, `DSH_SHELL=1`, and optional `DSH_SESSION_ID`
@@ -70,6 +84,8 @@ pub mod local;
 pub mod shell;
 pub mod shell_env;
 pub mod subprocess;
+pub mod terminal;
+pub mod terminal_bash;
 
 pub use bash_tool::{
     bash_kill_tool, bash_output_tool, bash_tool, bash_tools, render_shell_result, BashEnvSource,
@@ -99,4 +115,18 @@ pub use subprocess::{
     SubprocessSpillConfig, SubprocessStdio, SubprocessStdinMode, DSH_ENV_PREFIX,
     MAX_TIMER_DELAY_MS, SENSITIVE_ENV_SUBSTRINGS, SUBPROCESS_CONTROL_ENV, SUBPROCESS_CONTROL_FD,
     SUBPROCESS_ERROR_CODES,
+};
+pub use terminal::{
+    TerminalBackend, TerminalBackendSession, TerminalBackendSpawnSpec, TerminalBackendToken,
+    TerminalError, TerminalErrorCode, TerminalErrorKind, TerminalOwnerId, TerminalReadRequest,
+    TerminalReadResult, TerminalSendOperation, TerminalSendRead, TerminalSendRequest,
+    TerminalSendResult, TerminalSessionControl, TerminalSessionId, TerminalSessionService,
+    TerminalSessionSnapshot, TerminalSessionStatus, TerminalSignal, TerminalSignalResult,
+    TerminalSpawnRequest, TerminalSpawnResult, TerminalWaitReason, TERMINAL_ERROR_CODES,
+};
+pub use terminal_bash::{
+    bash_terminal_env, normalize_terminal_text, unsupported_platform_pty_error, utf8_tail,
+    BashTerminalBackend, BoundedTextBuffer, LocalPtySession, ResolvedTerminalBashConfig,
+    SanitizedChunk, TerminalBashConfig, TerminalSanitizer, CONTROLLED_PROMPT, DEFAULT_BASH_ARGS,
+    DEFAULT_BASH_SHELL, DEFAULT_PWSH_ARGS, PROMPT_MARKER_PREFIX,
 };

@@ -1695,6 +1695,13 @@ impl FileSystem for ExecHostFileSystem {
         }
     }
 
+    /// Stream the regular UTF-8 text file lazily via bounded `read_byte_range` pulls.
+    ///
+    /// **Abort snapshot semantics**: because [`FileSystem::stream_text`] borrows
+    /// `Option<&AtomicBool>`, this method snapshots `abort` once when constructing the
+    /// boxed [`TextChunkStream`] (catching pre-existing aborts only). For live mid-stream
+    /// cancellation checked before every remote `read_byte_range` pull, call
+    /// [`ExecHostFileSystem::stream_text_with_abort`] with a shared `Arc<AtomicBool>`.
     fn stream_text(
         &self,
         target: &FsTarget,
@@ -1757,7 +1764,24 @@ impl FileSystem for ExecHostFileSystem {
             .run_request(&req, None, abort)
             .map_err(ExecHostFsError::into_fs_error)?;
         match res {
-            FileOperationResult::ByteRange(bytes) => Ok(bytes),
+            FileOperationResult::ByteRange(bytes) => {
+                if bytes.len() > range.length {
+                    return Err(FsError::new(
+                        FsErrorCode::TooLarge,
+                        format!(
+                            "cannot read \"{}\": {} bytes exceeds the {}-byte requested range",
+                            target.display_path,
+                            bytes.len(),
+                            range.length
+                        ),
+                        format!("byte range payload <= {} bytes", range.length),
+                        format!("{} bytes returned by runner", bytes.len()),
+                        "harness-fs::exec_host::ExecHostFileSystem::read_byte_range (dsh fs-exec-host/src/index.ts:216)",
+                        "ensure the execution-host runner obeys range.length or request a smaller range",
+                    ));
+                }
+                Ok(bytes)
+            }
             _ => unreachable!("run_request verified op match"),
         }
     }
@@ -2088,8 +2112,28 @@ impl LocalExecHostFileRunner {
                         "provide a non-empty file path",
                     ));
                 }
+                if path.contains('\0') {
+                    return Err(FsError::new(
+                        FsErrorCode::NotFound,
+                        "file_path must not contain NUL bytes",
+                        "path without NUL characters",
+                        "path containing NUL byte",
+                        "harness-fs::exec_host::LocalExecHostFileRunner::lstat (dsh util/file-operations/src/index.ts:619)",
+                        "remove NUL bytes from the requested path",
+                    ));
+                }
                 let effective_cwd = cwd.as_deref().map(Path::new).unwrap_or(base_cwd.as_path());
                 let display = build_display_path(base_cwd, effective_cwd, path);
+                if display.contains('\0') {
+                    return Err(FsError::new(
+                        FsErrorCode::NotFound,
+                        "file_path must not contain NUL bytes",
+                        "path without NUL characters",
+                        "path containing NUL byte",
+                        "harness-fs::exec_host::LocalExecHostFileRunner::lstat (dsh util/file-operations/src/index.ts:619)",
+                        "remove NUL bytes from the requested path or cwd",
+                    ));
+                }
                 let info = probe_metadata(Path::new(&display), false)?;
                 check_aborted(abort, "lstat")?;
                 Ok(FileOperationResult::Lstat(
@@ -2325,7 +2369,7 @@ impl LocalExecHostFileRunner {
                 content,
                 expected,
                 basis_max_bytes,
-            } => {
+            } => self.local.with_locks(&[path.as_str()], || {
                 let target_path = Path::new(path);
                 check_aborted(abort, "write")?;
                 let existing = check_write_target(target_path, display, expected.as_ref())?;
@@ -2358,13 +2402,13 @@ impl LocalExecHostFileRunner {
                     version,
                     before,
                 })
-            }
+            }),
             FileOperationRequest::Edit {
                 path,
                 display,
                 edit,
                 expected,
-            } => {
+            } => self.local.with_locks(&[path.as_str()], || {
                 let target_path = Path::new(path);
                 check_aborted(abort, "edit")?;
                 let expected_ver = expected.as_ref().map(|v| FsVersion::new(v.clone()));
@@ -2394,7 +2438,7 @@ impl LocalExecHostFileRunner {
                     before,
                     after,
                 })
-            }
+            }),
             FileOperationRequest::Load {
                 path,
                 display,
@@ -2432,7 +2476,7 @@ impl LocalExecHostFileRunner {
                 content,
                 crlf,
                 version,
-            } => {
+            } => self.local.with_locks(&[path.as_str()], || {
                 let target_path = Path::new(path);
                 check_aborted(abort, verb)?;
                 let expected_ver = FsVersion::new(version.clone());
@@ -2451,13 +2495,13 @@ impl LocalExecHostFileRunner {
                 Ok(FileOperationResult::Store {
                     version: new_version,
                 })
-            }
+            }),
             FileOperationRequest::Delete {
                 path,
                 display,
                 expected,
                 basis_max_bytes,
-            } => {
+            } => self.local.with_locks(&[path.as_str()], || {
                 let target_path = Path::new(path);
                 check_aborted(abort, "delete")?;
                 let expected_ver = expected.as_ref().map(|v| FsVersion::new(v.clone()));
@@ -2476,7 +2520,7 @@ impl LocalExecHostFileRunner {
                     ));
                 }
                 Ok(FileOperationResult::Delete { before })
-            }
+            }),
             FileOperationRequest::Move {
                 source,
                 source_display,
@@ -2498,45 +2542,56 @@ impl LocalExecHostFileRunner {
                         "choose a different destination path",
                     ));
                 }
-                let src_path = Path::new(source);
-                let dst_path = Path::new(destination);
-                check_aborted(abort, "move")?;
-                let src_ver = FsVersion::new(source_version.clone());
-                let src_info =
-                    require_regular_file(src_path, source_display, "move", Some(&src_ver))?;
-                let dst_existing =
-                    check_write_target(dst_path, destination_display, expected.as_ref())?;
-                let stored = restore_line_endings(content, *crlf);
-                let before = if dst_existing.is_some() && stored.len() < *basis_max_bytes {
-                    read_diff_basis(dst_path, *basis_max_bytes, abort)?
-                } else {
-                    None
-                };
-                check_aborted(abort, "move")?;
-                // After this checkpoint both effects complete and are reported even if abort
-                // arrives (`util/file-operations/src/index.ts:832-835`).
-                let create_if_absent = matches!(expected, Some(FsWriteIntent::CreateIfAbsent));
-                publish_atomic(
-                    dst_path,
-                    destination_display,
-                    stored.as_bytes(),
-                    file_mode_bits(&src_info),
-                    create_if_absent,
-                    None,
-                )?;
-                let operation = if dst_existing.is_none() {
-                    FsWriteOperation::Create
-                } else {
-                    FsWriteOperation::Update
-                };
-                let version = version_after(dst_path)?.as_str().to_owned();
-                let source_failure = remove_regular_file(src_path, source_display);
-                Ok(FileOperationResult::Move {
-                    operation,
-                    version,
-                    before,
-                    source_failure,
-                })
+                self.local
+                    .with_locks(&[source.as_str(), destination.as_str()], || {
+                        let src_path = Path::new(source);
+                        let dst_path = Path::new(destination);
+                        check_aborted(abort, "move")?;
+                        let src_ver = FsVersion::new(source_version.clone());
+                        let src_info = require_regular_file(
+                            src_path,
+                            source_display,
+                            "move",
+                            Some(&src_ver),
+                        )?;
+                        let dst_existing = check_write_target(
+                            dst_path,
+                            destination_display,
+                            expected.as_ref(),
+                        )?;
+                        let stored = restore_line_endings(content, *crlf);
+                        let before = if dst_existing.is_some() && stored.len() < *basis_max_bytes {
+                            read_diff_basis(dst_path, *basis_max_bytes, abort)?
+                        } else {
+                            None
+                        };
+                        check_aborted(abort, "move")?;
+                        // After this checkpoint both effects complete and are reported even if abort
+                        // arrives (`util/file-operations/src/index.ts:832-835`).
+                        let create_if_absent =
+                            matches!(expected, Some(FsWriteIntent::CreateIfAbsent));
+                        publish_atomic(
+                            dst_path,
+                            destination_display,
+                            stored.as_bytes(),
+                            file_mode_bits(&src_info),
+                            create_if_absent,
+                            None,
+                        )?;
+                        let operation = if dst_existing.is_none() {
+                            FsWriteOperation::Create
+                        } else {
+                            FsWriteOperation::Update
+                        };
+                        let version = version_after(dst_path)?.as_str().to_owned();
+                        let source_failure = remove_regular_file(src_path, source_display);
+                        Ok(FileOperationResult::Move {
+                            operation,
+                            version,
+                            before,
+                            source_failure,
+                        })
+                    })
             }
         }
     }

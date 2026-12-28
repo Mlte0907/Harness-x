@@ -22,15 +22,12 @@ remaining_after_batch:
   - 版本号不发 0.1.1 (攒批/阶段门再 patch+1)
 
 hard_constraints:
-  - 密钥不入代码/日志/错误; 错误结构化 code+expected+found+location+fix_hint (AGENTS §6)
-  - core 零直接 IO 不变式不破: harness-core 不改
-  - 纯 std 零新第三方依赖 (不用 serde/zod 等价物; 结果校验由 Rust 类型构造保证)
-  - 测试只用本地临时目录/本地进程, 不联网不烧额度
-  - 模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回
-  - 动手前必读: upstream/dsh/packages/fs/fs-exec-host/src/index.ts 全文,
-    tests/exec-host.spec.ts, tests/edit-cases.spec.ts, upstream/blood-guide/,
-    crates/harness-fs/src/{seam,local,types,lib}.rs,
-    crates/harness-exec/src/{lib,subprocess,shell}.rs (SandboxExecutionPolicy 占位)
+  - "密钥不入代码/日志/错误; 错误结构化 code+expected+found+location+fix_hint (AGENTS §6)"
+  - "core 零直接 IO 不变式不破: harness-core 不改"
+  - "纯 std 零新第三方依赖 (不用 serde/zod 等价物; 结果校验由 Rust 类型构造保证)"
+  - "测试只用本地临时目录/本地进程, 不联网不烧额度"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: upstream/dsh/packages/fs/fs-exec-host/src/index.ts 全文, tests/exec-host.spec.ts, tests/edit-cases.spec.ts, upstream/blood-guide/, crates/harness-fs/src/{seam,local,types,lib}.rs, crates/harness-exec/src/{lib,subprocess,shell}.rs (SandboxExecutionPolicy 占位)"
 
 cards:
   - card_id: M2-014

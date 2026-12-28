@@ -2052,3 +2052,184 @@ fn move_reports_retained_source_failure_when_unlink_fails() {
     assert!(failure.message.contains("cannot delete"));
     assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "a");
 }
+
+#[test]
+fn advisory_a1_local_exec_host_runner_locks_mutations_and_dual_path_moves() {
+    use std::sync::Barrier;
+    use std::thread;
+    use std::time::Duration;
+
+    let dir = TempDirGuard::new("advisory-a1-locks");
+    let runner = Arc::new(
+        LocalExecHostFileRunner::new(dir.path(), ExecHostLimits::new(TEST_MAX_MESSAGE_BYTES))
+            .unwrap(),
+    );
+    let factory = ExecHostFiles::new(runner);
+    let files = factory.files(ExecHostHandle::new("lock-host").unwrap());
+
+    // 1. Concurrent guarded edits on the same file through LocalExecHostFileRunner serialize
+    //    under LocalFileSystem's per-path lock: exactly one succeeds per version, others see
+    //    FS_STALE_VERSION without corrupting file contents.
+    let target = files
+        .resolve("shared.txt", &FsResolveOptions::with_cwd(dir.path()))
+        .unwrap();
+    let initial = files.write_text(&target, "v0\n", None, None).unwrap();
+
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for worker in 0..4 {
+        let f = files.clone();
+        let t = target.clone();
+        let v = initial.version.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            f.edit_text(
+                &t,
+                &FsEditRequest {
+                    old_string: "v0".to_owned(),
+                    new_string: format!("v1-{worker}"),
+                    replace_all: false,
+                },
+                Some(&v),
+                None,
+            )
+        }));
+    }
+    let mut succeeded = 0usize;
+    let mut stale = 0usize;
+    for h in handles {
+        match h.join().unwrap() {
+            Ok(_) => succeeded += 1,
+            Err(err) => {
+                assert_eq!(err.code, FsErrorCode::StaleVersion);
+                stale += 1;
+            }
+        }
+    }
+    assert_eq!(succeeded, 1);
+    assert_eq!(stale, 3);
+    let after = fs::read_to_string(dir.join("shared.txt")).unwrap();
+    assert!(after.starts_with("v1-") && after.ends_with('\n'));
+
+    // 2. Concurrent opposing-direction moves (a -> b and b -> a) acquire dual-path sorted
+    //    locks and complete promptly without deadlock.
+    let a = files
+        .resolve("a.txt", &FsResolveOptions::with_cwd(dir.path()))
+        .unwrap();
+    let b = files
+        .resolve("b.txt", &FsResolveOptions::with_cwd(dir.path()))
+        .unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let files_bg = files.clone();
+    let a_bg = a.clone();
+    let b_bg = b.clone();
+    thread::spawn(move || {
+        for round in 0..10 {
+            let _ = files_bg.write_text(&a_bg, &format!("a-{round}"), None, None);
+            let _ = files_bg.write_text(&b_bg, &format!("b-{round}"), None, None);
+            let bar = Arc::new(Barrier::new(2));
+            let f1 = files_bg.clone();
+            let a1 = a_bg.clone();
+            let b1 = b_bg.clone();
+            let bar1 = Arc::clone(&bar);
+            let t1 = thread::spawn(move || {
+                bar1.wait();
+                let _ = f1.move_file(&a1, &b1, &FsMoveOptions::default(), None);
+            });
+            let f2 = files_bg.clone();
+            let a2 = a_bg.clone();
+            let b2 = b_bg.clone();
+            let bar2 = Arc::clone(&bar);
+            let t2 = thread::spawn(move || {
+                bar2.wait();
+                let _ = f2.move_file(&b2, &a2, &FsMoveOptions::default(), None);
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        }
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("opposing dual-path moves must not deadlock");
+}
+
+#[test]
+fn advisory_a2_read_byte_range_enforces_client_length_bound_fail_closed() {
+    let stub = Arc::new(StubRunner {
+        limits: ExecHostLimits::new(TEST_MAX_MESSAGE_BYTES),
+        calls: Arc::new(AtomicUsize::new(0)),
+        handler: Box::new(|_, req, _| match req {
+            FileOperationRequest::Resolve { path, .. } => Ok(FileOperationResult::Resolve {
+                display: path.clone(),
+                real: path.clone(),
+            }),
+            FileOperationRequest::ByteRange { .. } => {
+                // Malicious/buggy remote returns more bytes than requested range.length.
+                Ok(FileOperationResult::ByteRange(b"0123456789abcdef".to_vec()))
+            }
+            other => Err(ExecHostRunError::coded(
+                "EXEC_HOST_UNREACHABLE",
+                format!("unexpected {:?}", other.op()),
+            )),
+        }),
+    });
+    let files = ExecHostFiles::new(stub).files(ExecHostHandle::new("stub-host").unwrap());
+    let target = files
+        .resolve("/data.bin", &FsResolveOptions::default())
+        .unwrap();
+
+    let err = files
+        .read_byte_range(
+            &target,
+            FsByteRange {
+                offset: 0,
+                length: 4,
+            },
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::TooLarge);
+    assert!(err.message.contains("16 bytes exceeds the 4-byte requested range"));
+    assert!(!err.expected.is_empty());
+    assert!(!err.found.is_empty());
+    assert!(!err.location.is_empty());
+    assert!(!err.fix_hint.is_empty());
+
+    // Zero-length range receiving non-empty bytes also fails closed with FS_TOO_LARGE.
+    let err_zero = files
+        .read_byte_range(
+            &target,
+            FsByteRange {
+                offset: 0,
+                length: 0,
+            },
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(err_zero.code, FsErrorCode::TooLarge);
+}
+
+#[test]
+fn advisory_a3_lstat_rejects_nul_byte_with_fs_not_found() {
+    let dir = TempDirGuard::new("advisory-a3-lstat-nul");
+    let local = LocalFileSystem::new(LocalFileSystemConfig::new(dir.path())).unwrap();
+    let remote = local_exec_fs(dir.path(), TEST_MAX_MESSAGE_BYTES, "lstat-host");
+
+    let local_err = local
+        .lstat("bad\0name.txt", &FsResolveOptions::with_cwd(dir.path()))
+        .unwrap_err();
+    assert_eq!(local_err.code, FsErrorCode::NotFound);
+    assert!(local_err.message.contains("NUL"));
+    assert!(!local_err.expected.is_empty());
+    assert!(!local_err.found.is_empty());
+    assert!(!local_err.location.is_empty());
+    assert!(!local_err.fix_hint.is_empty());
+
+    let remote_err = remote
+        .lstat("bad\0name.txt", &FsResolveOptions::with_cwd(dir.path()))
+        .unwrap_err();
+    assert_eq!(remote_err.code, FsErrorCode::NotFound);
+    assert!(remote_err.message.contains("NUL"));
+}
