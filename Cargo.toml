@@ -55,6 +55,8 @@ members = [
     "crates/harness-system-prompt",
     "crates/harness-feedback",
     "crates/harness-anonymous-user-id",
+    "crates/harness-host-environment",
+    "crates/harness-workspace",
     "crates/harness-cli",
 ]
 

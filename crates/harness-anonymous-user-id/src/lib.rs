@@ -29,7 +29,7 @@
 //!   - `upstream/blood-guide/traps.txt:19-28` (input byte cap before scanning,
 //!     zero panics on public APIs, structured five-field error per `AGENTS.md` §6)
 //!   - Full UUID value never enters `Debug` (length only) or error fields.
-//! - **Known differences** (`docs/tasks/M2-batch27.yaml`):
+//! - **Known differences** (`docs/tasks/M2-batch27.yaml`, `docs/tasks/M2-batch28.yaml`):
 //!   - Filesystem I/O (`mkdirSync`/`readFileSync`/`writeFileSync` with `wx`),
 //!     `DSH_HOME` env lookup, `crypto.randomUUID`, and process-lifetime memo
 //!     caching are deferred to the host wiring batch.
@@ -39,6 +39,11 @@
 //!   - Persisted input longer than [`MAX_PERSISTED_INPUT_BYTES`] fails closed
 //!     as invalid (`None`) without scanning (Bar v2); JS `trim` and Rust
 //!     `str::trim` differ on a few rare Unicode whitespace code points.
+//!   - Batch27 A1 disposition (`docs/tasks/M2-batch28.yaml`): [`is_valid_uuid`]
+//!     is intentionally NOT tightened to check RFC 4122/9562 version/variant
+//!     nibbles so persisted ids accepted by upstream `UUID_PATTERN` (`index.ts:20`)
+//!     are never rejected; pure diagnostic queries [`uuid_version`] and
+//!     [`uuid_variant`] are provided for host-batch inspection.
 
 #![forbid(unsafe_code)]
 
@@ -171,6 +176,10 @@ impl std::error::Error for AnonymousUserIdError {}
 
 /// Validate an exact 8-4-4-4-12 ASCII hex UUID (case-insensitive), matching
 /// `UUID_PATTERN` (`index.ts:20`).
+///
+/// Intentionally does not restrict RFC 4122/9562 version or variant nibbles
+/// so ids accepted by upstream remain accepted; use [`uuid_version`] and
+/// [`uuid_variant`] for pure diagnostic inspection (batch27 A1).
 pub fn is_valid_uuid(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     if bytes.len() != UUID_LEN {
@@ -187,6 +196,77 @@ pub fn is_valid_uuid(raw: &str) -> bool {
         }
     }
     true
+}
+
+fn decode_ascii_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// RFC 4122 / RFC 9562 UUID variant classification decoded from the variant
+/// nibble (byte index 19 of an 8-4-4-4-12 UUID string; batch27 A1 diagnostic
+/// query).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UuidVariant {
+    /// `0xxx` (`0x0..=0x7`): NCS backward compatibility.
+    Ncs,
+    /// `10xx` (`0x8..=0xB`): RFC 4122 / RFC 9562 standard variant.
+    Rfc4122,
+    /// `110x` (`0xC..=0xD`): Microsoft COM/DCOM backward compatibility.
+    Microsoft,
+    /// `111x` (`0xE..=0xF`): Reserved for future definition.
+    Future,
+}
+
+impl UuidVariant {
+    /// Stable lowercase diagnostic label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ncs => "ncs",
+            Self::Rfc4122 => "rfc4122",
+            Self::Microsoft => "microsoft",
+            Self::Future => "future",
+        }
+    }
+}
+
+/// Pure diagnostic query: extract the 4-bit version nibble (`0..=15`) from
+/// byte index 14 of a valid 8-4-4-4-12 hex UUID string (batch27 A1).
+///
+/// Returns `None` if `raw` does not satisfy [`is_valid_uuid`]. Does not alter
+/// [`is_valid_uuid`] admission semantics.
+pub fn uuid_version(raw: &str) -> Option<u8> {
+    if !is_valid_uuid(raw) {
+        return None;
+    }
+    raw.as_bytes().get(14).copied().and_then(decode_ascii_hex_nibble)
+}
+
+/// Pure diagnostic query: classify the RFC 4122/9562 variant from the 4-bit
+/// variant nibble at byte index 19 of a valid 8-4-4-4-12 hex UUID string
+/// (batch27 A1).
+///
+/// Returns `None` if `raw` does not satisfy [`is_valid_uuid`]. Does not alter
+/// [`is_valid_uuid`] admission semantics.
+pub fn uuid_variant(raw: &str) -> Option<UuidVariant> {
+    if !is_valid_uuid(raw) {
+        return None;
+    }
+    let nibble = raw.as_bytes().get(19).copied().and_then(decode_ascii_hex_nibble)?;
+    let variant = if (nibble & 0b1000) == 0 {
+        UuidVariant::Ncs
+    } else if (nibble & 0b1100) == 0b1000 {
+        UuidVariant::Rfc4122
+    } else if (nibble & 0b1110) == 0b1100 {
+        UuidVariant::Microsoft
+    } else {
+        UuidVariant::Future
+    };
+    Some(variant)
 }
 
 /// Validated harness-home-scoped anonymous user id (`index.ts:15`).
@@ -557,5 +637,89 @@ mod tests {
             assert_eq!(AnonymousUserIdErrorCode::parse(code.as_str()), Some(code));
         }
         assert_eq!(AnonymousUserIdErrorCode::parse("UNKNOWN"), None);
+    }
+
+    #[test]
+    fn uuid_version_and_variant_pure_queries_without_tightening_validation() {
+        // Non-RFC4122 / nil / max UUIDs remain accepted by is_valid_uuid (upstream UUID_PATTERN).
+        let nil_uuid = "00000000-0000-0000-0000-000000000000";
+        let max_uuid = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+        let v7_rfc = "018f4b2a-9c3d-7abc-b123-456789abcdef";
+        let v1_ms = "12345678-1234-1abc-Cdef-0123456789ab";
+        let v0_future = "12345678-1234-0abc-Edef-0123456789ab";
+
+        for id in [nil_uuid, max_uuid, v7_rfc, v1_ms, v0_future, LOWER_UUID, UPPER_UUID] {
+            assert!(is_valid_uuid(id), "is_valid_uuid must stay permissive for {id}");
+        }
+
+        assert_eq!(uuid_version(LOWER_UUID), Some(4));
+        assert_eq!(uuid_variant(LOWER_UUID), Some(UuidVariant::Rfc4122));
+        assert_eq!(uuid_version(UPPER_UUID), Some(4));
+        assert_eq!(uuid_variant(UPPER_UUID), Some(UuidVariant::Rfc4122));
+
+        assert_eq!(uuid_version(nil_uuid), Some(0));
+        assert_eq!(uuid_variant(nil_uuid), Some(UuidVariant::Ncs));
+        assert_eq!(uuid_version(max_uuid), Some(0xF));
+        assert_eq!(uuid_variant(max_uuid), Some(UuidVariant::Future));
+
+        assert_eq!(uuid_version(v7_rfc), Some(7));
+        assert_eq!(uuid_variant(v7_rfc), Some(UuidVariant::Rfc4122));
+        assert_eq!(uuid_version(v1_ms), Some(1));
+        assert_eq!(uuid_variant(v1_ms), Some(UuidVariant::Microsoft));
+        assert_eq!(uuid_version(v0_future), Some(0));
+        assert_eq!(uuid_variant(v0_future), Some(UuidVariant::Future));
+
+        // Exhaustively verify all 16 hex digits for both version and variant nibbles (lower + upper).
+        for (nibble, ch_lower, ch_upper) in [
+            (0u8, '0', '0'),
+            (1, '1', '1'),
+            (2, '2', '2'),
+            (3, '3', '3'),
+            (4, '4', '4'),
+            (5, '5', '5'),
+            (6, '6', '6'),
+            (7, '7', '7'),
+            (8, '8', '8'),
+            (9, '9', '9'),
+            (10, 'a', 'A'),
+            (11, 'b', 'B'),
+            (12, 'c', 'C'),
+            (13, 'd', 'D'),
+            (14, 'e', 'E'),
+            (15, 'f', 'F'),
+        ] {
+            let expected_variant = match nibble {
+                0..=7 => UuidVariant::Ncs,
+                8..=11 => UuidVariant::Rfc4122,
+                12..=13 => UuidVariant::Microsoft,
+                _ => UuidVariant::Future,
+            };
+            for ch in [ch_lower, ch_upper] {
+                let s = format!("01234567-89ab-{ch}cde-{ch}f01-23456789abcd");
+                assert!(is_valid_uuid(&s));
+                assert_eq!(uuid_version(&s), Some(nibble));
+                assert_eq!(uuid_variant(&s), Some(expected_variant));
+            }
+        }
+
+        assert_eq!(UuidVariant::Ncs.as_str(), "ncs");
+        assert_eq!(UuidVariant::Rfc4122.as_str(), "rfc4122");
+        assert_eq!(UuidVariant::Microsoft.as_str(), "microsoft");
+        assert_eq!(UuidVariant::Future.as_str(), "future");
+
+        // Invalid / boundary inputs return None and never panic.
+        let huge = "0".repeat(MAX_PERSISTED_INPUT_BYTES + 16);
+        for bad in [
+            "",
+            "short",
+            "01234567-89ab-4cde-8f01-23456789abc",
+            "01234567-89ab-4cde-8f01-23456789abcde",
+            "01234567-89ab-gcde-8f01-23456789abcd",
+            "你好世界你好世界你好世界",
+            huge.as_str(),
+        ] {
+            assert_eq!(uuid_version(bad), None);
+            assert_eq!(uuid_variant(bad), None);
+        }
     }
 }

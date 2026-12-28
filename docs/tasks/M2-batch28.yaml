@@ -1,0 +1,59 @@
+# M2 第二十八批 telemetry/host-environment + workspace 纯逻辑 + batch27 Advisory 处置
+batch: M2-batch28
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch27 A1 UUID version/variant nibble: 上游 UUID_PATTERN (identity/anonymous-user-id/src/index.ts:20) 只验 8-4-4-4-12 hex, 不验 version/variant; 本批不收紧 is_valid_uuid (会拒上游接受的持久化 id, 语义漂移), 改新增 uuid_version/uuid_variant 纯查询供 host 批诊断, 登记差异"
+  - "batch27 A2 活接线集成风险: feedback/identity/host-environment/workspace 的 Cordis/Remote/FS/命令活接线统一延后 host 批, 本批纯逻辑不接线"
+  - "本批采纳: AGENTS.md 状态行 batch27 标已复审放行 (APPROVE 0 Blocking/2 Advisory) + batch28"
+remaining_after_batch:
+  - "telemetry otel (event-log/transport/probe/session-log) 与 host-environment 命令执行活接线延后 host 批"
+  - "workspace registry/entity/environments 活接线 (storage domain/realpath/Cordis) 延后 host 批"
+  - "extensions guard/sandbox/evaluator + fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁, 最高档 429 期间不开)"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖 (可依赖 workspace 内 harness-caps/harness-types); 新 crate forbid(unsafe_code); caps=[] 默认; 零直接 FS/Net/Process/Env/Clock IO (平台/命令输出/时间注入)"
+  - "路径/cpu_model 等文本不进 Debug 全文 (仅长度或脱敏); 错误结构化; fail-closed"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/telemetry/host-environment/src/*.ts, upstream/dsh/packages/workspace/workspace/src/{paths,deletion,spec,types}.ts, upstream/blood-guide/, crates/harness-feedback/src/lib.rs (风格)"
+cards:
+  - card_id: M2-070
+    title: "harness-host-environment 纯逻辑 (platformName/read 校验/windows+mac 解析/telemetry flatten)"
+    upstream_group: "packages/telemetry/host-environment (纯逻辑子集, 命令执行 queryEnvironment 活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-host-environment
+    priority: P2
+    invariants: [2, 3]
+    acceptance:
+      - "platformName: darwin->macos, win32->windows, 其他原样 (environment.ts:52-56)"
+      - "read 校验: 空串/undefined/非安全整数/<=0 数值 -> missing unavailable, 其余字段独立不连坐 (environment.ts:72-82)"
+      - "Windows version JSON 解析 (注入文本, 有界 JSON): major/minor/revision 非负整数 nullable, build 纯数字串 nullable; 全齐 os_version_full=major.minor.build.revision 且覆盖 os_version 并清其 missing; build null -> os_build unavailable; 任一 null -> os_version_full unavailable; 畸形 -> invalid-value (environment.ts:32-36,118-132)"
+      - "Windows cpu JSON 解析: 数组>=1, cores 正整数 nullable 全齐才 checked 求和 (溢出 fail-closed), 任一 null -> unavailable; architecture 全等且在 {0:ia32,5:arm,9:x64,12:arm64} 才 os_arch, 否则 unavailable; 畸形 -> invalid-value (environment.ts:37,133-145)"
+      - "macOS sw_vers lines 解析: ProductVersion ^\\d+(\\.\\d+){1,2}( \\([a-z]\\))?$ 与 ProductVersionExtra 一致性, BuildVersion ^\\d+[A-Za-z]\\d+[a-z]?$, 不符 invalid-value (environment.ts:154-166)"
+      - "macOS sysctl lines 解析: hw.physicalcpu 纯数字安全正整数, hw.optional.arm64 1->arm64/0或缺失->x64/其他 invalid-value (environment.ts:168-179)"
+      - "不支持平台四字段 unsupported; QueryResult/MissingReason 六值与上游一致 (environment-query.ts:5-8); environmentTelemetryFields 按 TELEMETRY_FIELDS 顺序只出有值字段 (environment.ts:188-206)"
+      - "边界: 空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+  - card_id: M2-071
+    title: "harness-workspace 纯逻辑 (paths/deletion/spec records/domain state)"
+    upstream_group: "packages/workspace/workspace (paths+deletion+spec+types 纯逻辑子集, registry/entity/environments/storage 活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-workspace
+    priority: P2
+    invariants: [2]
+    acceptance:
+      - "fullyQualifiedWorkspacePath: 非 win32 用 posix isAbsolute; win32 须 isAbsolute 且 root 不是 \\\\ 或 / (paths.ts:17-24, 注入 platform)"
+      - "defaultWorkspaceTitle: basename 非空取之, 否则 root 原拼写 (paths.ts:33-40, posix+win32 两套分隔符/盘符/UNC 语义)"
+      - "collectDeletionSet: root 首位, 只沿 origin=subagent|side 的 parentSession 边 BFS, 普通 fork/rewind 不入集, 重复 id 无害, 结果去重保序 (deletion.ts:17-33), 输入数量上限防 DoS"
+      - "spec records 校验: environmentRecord resources>=1 且每项 kind=dir, workspaceRecord/directoryWorkspaceRecord 字段齐全, stored union 先试 current 后 v2 (spec.ts:27-84)"
+      - "workspaceDomainState: archived/pinned 缺省 [], pendingMutation create|delete 判别; domain spec 常量 name=workspace version=3 compatible=[2] initial initialized=false 空表 (spec.ts:91-142)"
+      - "边界: 空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏 (路径仅长度); declared_caps=[]"
+      - "cargo test --workspace 全绿 (基线 807 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-wiring, sandbox-implementation]
+known_differences:
+  - "queryEnvironment 命令执行/realpath/storage domain/Cordis 注册活接线延后 host 批"
+  - "batch27 A1: is_valid_uuid 不收紧 version/variant (上游口径), 仅新增查询函数"
+review_record:
+  author: "agy"
+  claude_review: "独立重跑 RUSTFLAGS=-D warnings cargo test --workspace 823 全绿 (基线 807, +16: host-environment 8/workspace 7/anonymous-user-id +1), 57 crates, 零警告; 生产代码零 unwrap/expect/panic (unwrap 仅测试), 零直接 IO, caps=[], Debug 脱敏"
+  gemini_review: "gemini-3.1-pro-preview 429, 降 gemini-3-flash-preview (非 P0/sandbox 可降档, 已标注): APPROVE, 0 Blocking, 3 Advisory (BFS 深度上限、UUID 宽松校验监控、mac 解析容错, 已登记)"
+  status: "已复审放行, 待推送 main (snapshot 批准卡)"
