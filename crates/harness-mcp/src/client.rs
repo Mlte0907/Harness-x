@@ -50,7 +50,7 @@ use crate::tools::{
     ensure_unique_public_names, parse_tool_list_page, McpCallToolResult, McpToolDescriptor,
     McpToolListPage,
 };
-use crate::transport::{McpCloseResult, StdioTransport};
+use crate::transport::{McpCloseResult, StdioTransport, DEFAULT_TRANSPORT_CHANNEL_CAPACITY};
 
 /// Client `clientInfo.name` matching `upstream/dsh/packages/mcp/mcp-client/src/connection.ts:374`.
 pub const DEFAULT_CLIENT_NAME: &str = "dsh-mcp-client";
@@ -72,6 +72,9 @@ pub const NOTIFICATION_TOOLS_LIST_CHANGED: &str = "notifications/tools/list_chan
 
 /// Default bounded FIFO capacity for buffered incoming server notifications.
 pub const DEFAULT_MAX_NOTIFICATION_BUFFER: usize = 256;
+
+/// Default bounded FIFO capacity for recorded server-to-client requests (M2-batch10 A2).
+pub const DEFAULT_MAX_SERVER_REQUEST_BUFFER: usize = 256;
 
 /// Upper bound on pages fetched by [`StdioMcpClient::list_tools`] to prevent infinite cursor loops.
 pub const MAX_TOOLS_LIST_PAGES: usize = 1_000;
@@ -175,8 +178,12 @@ pub struct ServerRequestEvent {
 pub struct StdioClientOptions {
     /// Maximum incoming NDJSON frame size in bytes (default 4 MiB).
     pub max_frame_bytes: usize,
+    /// Bounded `sync_channel` capacity for unread stdout frames (default 256, clamped to `>= 1`).
+    pub transport_channel_capacity: usize,
     /// Maximum number of incoming server notifications retained in the FIFO buffer (default 256).
     pub max_notification_buffer: usize,
+    /// Maximum number of handled server-to-client request audit records retained in FIFO order (default 256).
+    pub max_server_request_buffer: usize,
     /// Protocol version proposed in `initialize` (default [`MCP_PROTOCOL_VERSION`]).
     pub protocol_version: String,
     /// `clientInfo.name` (default [`DEFAULT_CLIENT_NAME`]).
@@ -189,7 +196,9 @@ impl Default for StdioClientOptions {
     fn default() -> Self {
         Self {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            transport_channel_capacity: DEFAULT_TRANSPORT_CHANNEL_CAPACITY,
             max_notification_buffer: DEFAULT_MAX_NOTIFICATION_BUFFER,
+            max_server_request_buffer: DEFAULT_MAX_SERVER_REQUEST_BUFFER,
             protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
             client_name: DEFAULT_CLIENT_NAME.to_owned(),
             client_version: DEFAULT_CLIENT_VERSION.to_owned(),
@@ -217,7 +226,9 @@ pub struct StdioMcpClient {
     dropped_notifications: u64,
     tools_list_changed: bool,
     notification_handler: Option<NotificationCallback>,
-    server_requests: Vec<ServerRequestEvent>,
+    server_requests: VecDeque<ServerRequestEvent>,
+    max_server_request_buffer: usize,
+    dropped_server_requests: u64,
 }
 
 impl StdioMcpClient {
@@ -236,7 +247,11 @@ impl StdioMcpClient {
         options: StdioClientOptions,
     ) -> Result<Self, McpError> {
         let max_frame_bytes = options.max_frame_bytes.max(64);
-        let transport = StdioTransport::spawn(&config, max_frame_bytes)?;
+        let transport = StdioTransport::spawn_with_capacity(
+            &config,
+            max_frame_bytes,
+            options.transport_channel_capacity,
+        )?;
 
         let mut client = Self {
             config,
@@ -260,7 +275,9 @@ impl StdioMcpClient {
             dropped_notifications: 0,
             tools_list_changed: false,
             notification_handler: None,
-            server_requests: Vec::new(),
+            server_requests: VecDeque::new(),
+            max_server_request_buffer: options.max_server_request_buffer,
+            dropped_server_requests: 0,
         };
 
         let init_timeout_ms = client
@@ -403,9 +420,19 @@ impl StdioMcpClient {
         changed
     }
 
-    /// Inspect recorded server-to-client requests handled by this client (method + disposition only).
-    pub fn server_requests(&self) -> &[ServerRequestEvent] {
+    /// Inspect recorded server-to-client requests handled by this client (bounded FIFO, method + disposition only).
+    pub fn server_requests(&self) -> &VecDeque<ServerRequestEvent> {
         &self.server_requests
+    }
+
+    /// Drain all buffered server-to-client request audit records in arrival order.
+    pub fn drain_server_requests(&mut self) -> Vec<ServerRequestEvent> {
+        self.server_requests.drain(..).collect()
+    }
+
+    /// Number of oldest server-to-client request records evicted because the buffer reached capacity.
+    pub const fn dropped_server_request_count(&self) -> u64 {
+        self.dropped_server_requests
     }
 
     /// Send an MCP `ping` request and verify the server replies with a JSON object result.
@@ -615,11 +642,19 @@ impl StdioMcpClient {
         };
 
         self.transport.send(&JsonRpcMessage::Response(reply))?;
-        self.server_requests.push(ServerRequestEvent {
-            id: req.id,
-            method: req.method,
-            disposition,
-        });
+        if self.max_server_request_buffer > 0 {
+            if self.server_requests.len() >= self.max_server_request_buffer {
+                self.server_requests.pop_front();
+                self.dropped_server_requests = self.dropped_server_requests.saturating_add(1);
+            }
+            self.server_requests.push_back(ServerRequestEvent {
+                id: req.id,
+                method: req.method,
+                disposition,
+            });
+        } else {
+            self.dropped_server_requests = self.dropped_server_requests.saturating_add(1);
+        }
         Ok(())
     }
 

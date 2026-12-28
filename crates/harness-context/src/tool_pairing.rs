@@ -67,19 +67,28 @@ impl SurfaceNodeKind {
         }
     }
 
-    /// Return how one surface node changes the in-progress tool-call count.
+    /// Return how one surface node changes the in-progress tool-call count, failing closed if
+    /// `tool_call_count` exceeds `isize::MAX` instead of silently wrapping (M2-batch10 Advisory A3).
     ///
     /// Mirrors `eventDelta` (`upstream/dsh/packages/compaction/compaction/src/tool-pairing.ts:29-38`).
-    pub const fn tool_call_delta(self) -> isize {
+    pub fn tool_call_delta(self) -> Result<isize, HarnessError> {
         match self {
             Self::AssistantMessage {
                 tool_call_count, ..
-            } => tool_call_count as isize,
-            Self::ToolResult => -1,
+            } => isize::try_from(tool_call_count).map_err(|_| {
+                HarnessError::new(
+                    ErrorCode::InvalidState,
+                    format!("assistant tool_call_count <= {}", isize::MAX),
+                    format!("tool_call_count {tool_call_count} exceeds isize::MAX"),
+                    "harness-context::tool_pairing::SurfaceNodeKind::tool_call_delta (upstream: packages/compaction/compaction/src/tool-pairing.ts:29-38)",
+                    "ensure assistant tool_call_count fits within isize::MAX",
+                )
+            }),
+            Self::ToolResult => Ok(-1),
             Self::SystemMessage
             | Self::DeveloperMessage
             | Self::UserMessage { .. }
-            | Self::Other => 0,
+            | Self::Other => Ok(0),
         }
     }
 }
@@ -172,7 +181,18 @@ impl ToolPairingBalance {
         let processed = self.processed_len();
         let mut pending_cuts = Vec::with_capacity(tail.len());
         let mut pending_indices = HashMap::with_capacity(tail.len());
-        let mut in_progress = self.in_progress_tool_calls as isize;
+        let mut in_progress = isize::try_from(self.in_progress_tool_calls).map_err(|_| {
+            HarnessError::new(
+                ErrorCode::InvalidState,
+                format!("in_progress_tool_calls <= {}", isize::MAX),
+                format!(
+                    "in_progress_tool_calls {} exceeds isize::MAX",
+                    self.in_progress_tool_calls
+                ),
+                "harness-context::tool_pairing::ToolPairingBalance::extend",
+                "ensure in-progress tool-call balance fits within isize::MAX",
+            )
+        })?;
 
         for (offset, node) in tail.iter().enumerate() {
             if self.index_by_seq.contains_key(&node.seq) || pending_indices.contains_key(&node.seq)
@@ -185,7 +205,10 @@ impl ToolPairingBalance {
                     "ensure every node on the current session surface carries a distinct SessionSeq",
                 ));
             }
-            let delta = node.kind.tool_call_delta();
+            let delta = node.kind.tool_call_delta().map_err(|mut err| {
+                err.found = format!("{} at surface seq {}", err.found, node.seq);
+                err
+            })?;
             in_progress = in_progress.checked_add(delta).ok_or_else(|| {
                 HarnessError::new(
                     ErrorCode::InvalidState,
@@ -489,5 +512,43 @@ mod tests {
             SurfaceNodeKind::from_message(&tool_res, Some(&MessageSource::tool())),
             SurfaceNodeKind::ToolResult
         );
+    }
+
+    #[test]
+    fn advisory_a3_tool_call_count_exceeding_isize_max_errors_without_wrapping() {
+        let just_over = (isize::MAX as usize) + 1;
+        for bad_count in [just_over, usize::MAX] {
+            let kind = SurfaceNodeKind::AssistantMessage {
+                tool_call_count: bad_count,
+                is_reply: true,
+            };
+            let err = kind.tool_call_delta().unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidState);
+            assert!(err.found.contains("exceeds isize::MAX"));
+        }
+
+        // Verify transactional rollback when an overflowing assistant node follows a valid prefix.
+        let mut balance = ToolPairingBalance::build(&[SurfaceNode::new(
+            s(1),
+            SurfaceNodeKind::AssistantMessage {
+                tool_call_count: 1,
+                is_reply: true,
+            },
+        )])
+        .unwrap();
+        let overflow_tail = vec![SurfaceNode::new(
+            s(2),
+            SurfaceNodeKind::AssistantMessage {
+                tool_call_count: usize::MAX,
+                is_reply: true,
+            },
+        )];
+        let err = balance.extend(&overflow_tail).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidState);
+        assert!(err.found.contains("exceeds isize::MAX"));
+        assert!(err.found.contains("seq 2"));
+        // State untouched: must NOT have wrapped usize::MAX to -1 and closed the open call!
+        assert_eq!(balance.processed_len(), 1);
+        assert_eq!(balance.in_progress_tool_calls(), 1);
     }
 }

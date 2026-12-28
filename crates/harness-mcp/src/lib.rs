@@ -53,8 +53,8 @@ pub use client::{
     InitializeResult, NotificationCallback, ServerCapabilities, ServerInfo,
     ServerRequestDisposition, ServerRequestEvent, StdioClientOptions, StdioMcpClient,
     DEFAULT_CLIENT_NAME, DEFAULT_CLIENT_VERSION, DEFAULT_MAX_NOTIFICATION_BUFFER,
-    MAX_TOOLS_LIST_PAGES, MCP_PROTOCOL_VERSION, NOTIFICATION_INITIALIZED,
-    NOTIFICATION_TOOLS_LIST_CHANGED,
+    DEFAULT_MAX_SERVER_REQUEST_BUFFER, MAX_TOOLS_LIST_PAGES, MCP_PROTOCOL_VERSION,
+    NOTIFICATION_INITIALIZED, NOTIFICATION_TOOLS_LIST_CHANGED,
 };
 pub use config::{
     is_valid_server_name, validate_server_name, McpTransportKind, StdioConfig, StdioConfigInput,
@@ -77,4 +77,7 @@ pub use tools::{
     McpCallToolResult, McpContentBlock, McpToolDescriptor, McpToolListPage,
     ProjectedContentBlock, HASH_LENGTH, MAX_PUBLIC_NAME_LENGTH,
 };
-pub use transport::{build_child_env, build_child_env_from, McpCloseResult, StdioTransport};
+pub use transport::{
+    build_child_env, build_child_env_from, McpCloseResult, StdioTransport,
+    DEFAULT_TRANSPORT_CHANNEL_CAPACITY,
+};

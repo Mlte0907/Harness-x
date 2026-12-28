@@ -20,6 +20,7 @@
 //!     and `close_timeout_ms` so zero/overflow timeouts cannot silently pass validation.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 
 use harness_exec::MAX_TIMER_DELAY_MS;
@@ -87,7 +88,10 @@ pub fn validate_server_name(server_name: &str) -> Result<(), McpError> {
 
 /// Unvalidated stdio server configuration input before defaults and bounds checking
 /// (`upstream/dsh/packages/mcp/mcp-client/src/config.ts:29-31`, `StdioConfigInput`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Hand-written [`fmt::Debug`] redacts `env` values (printing only entry count and key names)
+/// per `AGENTS.md` §5 and M2-batch10 Advisory A1.
+#[derive(Clone, PartialEq, Eq)]
 pub struct StdioConfigInput {
     /// Must be `"stdio"`.
     pub transport: String,
@@ -129,9 +133,42 @@ impl StdioConfigInput {
     }
 }
 
+struct RedactedEnv<'a>(&'a BTreeMap<String, String>);
+
+impl fmt::Debug for RedactedEnv<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.0.keys().map(String::as_str).collect();
+        f.debug_struct("RedactedEnv")
+            .field("count", &self.0.len())
+            .field("keys", &keys)
+            .finish()
+    }
+}
+
+impl fmt::Debug for StdioConfigInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_env = self.env.as_ref().map(RedactedEnv);
+        f.debug_struct("StdioConfigInput")
+            .field("transport", &self.transport)
+            .field("server_name", &self.server_name)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &redacted_env)
+            .field("cwd", &self.cwd)
+            .field("tool_call_timeout_ms", &self.tool_call_timeout_ms)
+            .field("startup_timeout_ms", &self.startup_timeout_ms)
+            .field("close_timeout_ms", &self.close_timeout_ms)
+            .field("max_instruction_bytes", &self.max_instruction_bytes)
+            .finish()
+    }
+}
+
 /// Validated, resolved stdio MCP server configuration
 /// (`upstream/dsh/packages/mcp/mcp-client/src/index.ts:52-87`, `StdioConfig`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Hand-written [`fmt::Debug`] redacts `env` values (printing only entry count and key names)
+/// per `AGENTS.md` §5 and M2-batch10 Advisory A1.
+#[derive(Clone, PartialEq, Eq)]
 pub struct StdioConfig {
     /// Always [`McpTransportKind::Stdio`].
     pub transport: McpTransportKind,
@@ -153,6 +190,23 @@ pub struct StdioConfig {
     pub close_timeout_ms: u64,
     /// Maximum UTF-8 bytes allowed for attributed server instructions (`>= 1`, default `32_768`).
     pub max_instruction_bytes: usize,
+}
+
+impl fmt::Debug for StdioConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StdioConfig")
+            .field("transport", &self.transport)
+            .field("server_name", &self.server_name)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &RedactedEnv(&self.env))
+            .field("cwd", &self.cwd)
+            .field("tool_call_timeout_ms", &self.tool_call_timeout_ms)
+            .field("startup_timeout_ms", &self.startup_timeout_ms)
+            .field("close_timeout_ms", &self.close_timeout_ms)
+            .field("max_instruction_bytes", &self.max_instruction_bytes)
+            .finish()
+    }
 }
 
 impl StdioConfig {
@@ -579,5 +633,35 @@ mod tests {
         let err = StdioConfig::resolve(input).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
         assert!(!err.to_string().contains("synthetic-marker-should-not-appear"));
+    }
+
+    #[test]
+    fn advisory_a1_debug_redacts_env_values_on_input_and_resolved_config() {
+        let mut input = StdioConfigInput::new("srv_secret", "/bin/true");
+        let mut env = BTreeMap::new();
+        env.insert("API_TOKEN".to_owned(), "fake-secret-value-alpha-999".to_owned());
+        env.insert("DB_PASS".to_owned(), "fake-secret-value-beta-888".to_owned());
+        input.env = Some(env);
+
+        let input_dbg = format!("{input:?}");
+        let input_pretty = format!("{input:#?}");
+        for rendered in [&input_dbg, &input_pretty] {
+            assert!(rendered.contains("API_TOKEN"));
+            assert!(rendered.contains("DB_PASS"));
+            assert!(rendered.contains("count: 2") || rendered.contains("count: 2,"));
+            assert!(!rendered.contains("fake-secret-value-alpha-999"));
+            assert!(!rendered.contains("fake-secret-value-beta-888"));
+        }
+
+        let cfg = StdioConfig::resolve(input).expect("resolve config");
+        let cfg_dbg = format!("{cfg:?}");
+        let cfg_pretty = format!("{cfg:#?}");
+        for rendered in [&cfg_dbg, &cfg_pretty] {
+            assert!(rendered.contains("API_TOKEN"));
+            assert!(rendered.contains("DB_PASS"));
+            assert!(rendered.contains("count: 2") || rendered.contains("count: 2,"));
+            assert!(!rendered.contains("fake-secret-value-alpha-999"));
+            assert!(!rendered.contains("fake-secret-value-beta-888"));
+        }
     }
 }

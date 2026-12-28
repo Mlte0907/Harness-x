@@ -192,6 +192,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-skill"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-core",
+ "harness-fs",
+ "harness-settings",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-storage"
 version = "0.1.0"
 dependencies = [
@@ -215,6 +226,16 @@ dependencies = [
 [[package]]
 name = "harness-types"
 version = "0.1.0"
+
+[[package]]
+name = "harness-web"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-core",
+ "harness-settings",
+ "harness-types",
+]
 
 [[package]]
 name = "hashbrown"

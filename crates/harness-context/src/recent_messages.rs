@@ -106,6 +106,22 @@ fn tool_call_id_of(message: &Message) -> Option<&ToolCallId> {
     })
 }
 
+fn tool_result_is_error(message: &Message, call_id: &ToolCallId) -> bool {
+    if message.is_error {
+        return true;
+    }
+    message.content.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::ToolResult {
+                tool_call_id,
+                is_error: true,
+                ..
+            } if tool_call_id == call_id
+        )
+    })
+}
+
 fn message_entries(
     item: &RecentMessageItem,
     limits: ToolResultLimits,
@@ -149,7 +165,7 @@ fn message_entries(
                     continue;
                 };
                 let result = results.get(id).copied();
-                let failed = result.is_some_and(|r| r.is_error);
+                let failed = result.is_some_and(|r| tool_result_is_error(r, id));
                 if failed && !failed_tool_calls {
                     continue;
                 }
@@ -439,6 +455,51 @@ mod tests {
         assert_eq!(
             rendered,
             "[Tool call] old_tool({})\n\n[Tool call] new_tool({})\n[Tool result] new-output"
+        );
+    }
+
+    #[test]
+    fn advisory_a4_content_block_tool_result_is_error_marks_call_failed() {
+        let call = cid("block-err-call");
+        // Construct a Role::Tool message where top-level `message.is_error` is false,
+        // while the embedded `ContentBlock::ToolResult` carries `is_error: true`.
+        let block_err_msg = Message {
+            id: mid("t-block-err"),
+            role: Role::Tool,
+            content: vec![ContentBlock::tool_result(
+                call.clone(),
+                "inner block failure",
+                true,
+            )],
+            tool_call_id: Some(call.clone()),
+            is_error: false,
+            provider: None,
+            model: None,
+        };
+        let items = vec![
+            RecentMessageItem::new(
+                Message::assistant(
+                    mid("a-block"),
+                    vec![ContentBlock::tool_use(call, "probe", "{}")],
+                    "p",
+                    "m",
+                ),
+                MessageSource::model(),
+            ),
+            RecentMessageItem::new(block_err_msg, MessageSource::tool()),
+        ];
+
+        // When failed_tool_calls = false, the call must be omitted as failed.
+        assert_eq!(
+            recent_messages(&items, 10_000, char_price, default_limits(), false),
+            None
+        );
+
+        // When failed_tool_calls = true, it must be included and labeled `[Tool error]`.
+        let rendered = recent_messages(&items, 10_000, char_price, default_limits(), true).unwrap();
+        assert_eq!(
+            rendered,
+            "[Tool call] probe({})\n[Tool error] inner block failure"
         );
     }
 }

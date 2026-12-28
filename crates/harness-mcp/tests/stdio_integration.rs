@@ -608,3 +608,116 @@ done
     assert_eq!(close_res.cleanup_error, None);
 }
 
+#[test]
+fn advisory_a2_bounded_channel_close_never_blocks_under_notification_flood() {
+    let tmp = TempDirGuard::new("a2-flood-close");
+    // Server replies to initialize, then immediately floods 200 notifications (well above
+    // transport_channel_capacity=4) while client never drains rx before calling close().
+    let script = tmp.write_script(
+        "flood_server.sh",
+        r#"#!/bin/sh
+IFS= read -r _init
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"flood","version":"0.1.0"}}}'
+IFS= read -r _inited
+i=0
+while [ "$i" -lt 200 ]; do
+  printf '{"jsonrpc":"2.0","method":"notifications/noise","params":{"n":%d}}\n' "$i"
+  i=$((i + 1))
+done
+exec sleep 30
+"#,
+    );
+
+    let mut opts = StdioClientOptions::default();
+    opts.transport_channel_capacity = 4;
+    let client = StdioMcpClient::connect_with_options(config_for_script("flood_srv", &script), opts)
+        .expect("connect flood server");
+    let pid = client.child_pid();
+
+    // Give the child a moment to saturate the capacity-4 sync_channel so the stdout reader thread
+    // blocks in SyncSender::send().
+    std::thread::sleep(Duration::from_millis(80));
+
+    let start = Instant::now();
+    let close_res = client.close();
+    let elapsed = start.elapsed();
+
+    assert!(close_res.close_confirmed, "child must be reaped");
+    assert_eq!(
+        close_res.cleanup_error, None,
+        "close must unblock backpressured stdout reader cleanly"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "close must not block waiting for full close_timeout_ms, took {elapsed:?}"
+    );
+    assert_pid_reaped(pid);
+}
+
+#[test]
+fn advisory_a2_bounded_notifications_and_server_requests_evict_oldest_preserving_rpc() {
+    let tmp = TempDirGuard::new("a2-bounded-buffers");
+    let script = tmp.write_script(
+        "burst_and_reqs.sh",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"bounded","version":"0.1.0"}}}'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"ping"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      # Emit 12 notifications (> transport_channel_capacity=4 and > max_notification_buffer=5)
+      i=1
+      while [ "$i" -le 12 ]; do
+        printf '{"jsonrpc":"2.0","method":"notifications/n%d"}\n' "$i"
+        i=$((i + 1))
+      done
+      # Emit 6 server->client requests (> max_server_request_buffer=3)
+      j=1
+      while [ "$j" -le 6 ]; do
+        printf '{"jsonrpc":"2.0","id":%d,"method":"ping"}\n' $((100 + j))
+        IFS= read -r _reply
+        j=$((j + 1))
+      done
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+    );
+
+    let mut opts = StdioClientOptions::default();
+    opts.transport_channel_capacity = 4;
+    opts.max_notification_buffer = 5;
+    opts.max_server_request_buffer = 3;
+    let mut client =
+        StdioMcpClient::connect_with_options(config_for_script("bounded_srv", &script), opts)
+            .expect("connect bounded server");
+
+    client
+        .ping(Some(3_000))
+        .expect("ping succeeds under bounded channel + bounded buffers");
+
+    // Notifications bounded to 5 (newest 8..=12 retained, 7 dropped).
+    assert_eq!(client.notifications().len(), 5);
+    assert_eq!(client.dropped_notification_count(), 7);
+    assert_eq!(client.notifications()[0].method, "notifications/n8");
+    assert_eq!(client.notifications()[4].method, "notifications/n12");
+
+    // Server requests bounded to 3 (newest ids 104..=106 retained, 3 dropped).
+    assert_eq!(client.server_requests().len(), 3);
+    assert_eq!(client.dropped_server_request_count(), 3);
+    let drained = client.drain_server_requests();
+    assert_eq!(drained.len(), 3);
+    assert!(client.server_requests().is_empty());
+    assert_eq!(drained[0].id.safe_summary(), "int(104)");
+    assert_eq!(drained[2].id.safe_summary(), "int(106)");
+
+    let close_res = client.close();
+    assert!(close_res.close_confirmed);
+    assert_eq!(close_res.cleanup_error, None);
+}
+

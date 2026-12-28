@@ -16,15 +16,22 @@
 //!   - `AGENTS.md` §5, §6 (env values and frame payloads never enter errors or logs)
 //! - **Own design (`own-design`)**:
 //!   - Pure-`std` zero-`unsafe` stdio transport: a dedicated reader thread reads bounded NDJSON
-//!     lines from child stdout into an `mpsc::channel` so client requests wait via exact
+//!     lines from child stdout into a bounded `mpsc::sync_channel` (default capacity
+//!     [`DEFAULT_TRANSPORT_CHANNEL_CAPACITY`]) so client requests wait via exact
 //!     `recv_timeout(remaining)` deadlines without busy-polling or unbounded buffering.
+//!   - Overflow policy (M2-batch10 Advisory A2): once the bounded `sync_channel` reaches capacity,
+//!     the stdout reader thread applies **blocking backpressure** (`SyncSender::send`), capping
+//!     in-process unread frames without silently discarding JSON-RPC responses. Both
+//!     [`StdioTransport::close`] and `Drop` explicitly drop the receiver (`rx.take()`) **before**
+//!     joining the reader thread so a stalled `send()` unblocks immediately with `SendError` and
+//!     teardown never hangs.
 //!   - A lightweight stderr drain thread prevents child deadlock when a server writes verbose
 //!     diagnostics to stderr, recording only byte count (never logging unredacted stderr text).
-//!   - `close(self)` drops stdin (EOF), polls `try_wait()` for a short grace slice, escalates to
-//!     `child.kill()` + bounded `try_wait()` within `close_timeout_ms`, and waits for I/O threads
-//!     within the remaining budget.
-//!   - `Drop` fallback is strictly non-blocking (`stdin` drop + best-effort `child.kill()` +
-//!     `child.try_wait()`, never blocking on `wait()` or `thread.join()`).
+//!   - `close(self)` drops stdin (EOF) and `rx` (unblocking backpressured reader), polls
+//!     `try_wait()` for a short grace slice, escalates to `child.kill()` + bounded `try_wait()`
+//!     within `close_timeout_ms`, and waits for I/O threads within the remaining budget.
+//!   - `Drop` fallback is strictly non-blocking (`stdin` + `rx` drop + best-effort `child.kill()`
+//!     + `child.try_wait()`, never blocking on `wait()` or `thread.join()`).
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -43,6 +50,12 @@ use crate::config::StdioConfig;
 use crate::deadline::Deadline;
 use crate::error::{McpError, McpLocalErrorCode, McpToolErrorCode};
 use crate::jsonrpc::JsonRpcMessage;
+
+/// Default bounded `mpsc::sync_channel` capacity for incoming stdout frames (M2-batch10 A2).
+///
+/// Once full, the stdout reader thread applies blocking backpressure until frames are consumed
+/// or the transport is closed (dropping the receiver to unblock `send()` immediately).
+pub const DEFAULT_TRANSPORT_CHANNEL_CAPACITY: usize = 256;
 
 /// Transport closure and local cleanup result reported independently
 /// (`upstream/dsh/packages/mcp/mcp-client/src/types.ts:19-24`).
@@ -158,21 +171,33 @@ pub struct StdioTransport {
     child: Option<Child>,
     pid: u32,
     stdin: Option<ChildStdin>,
-    rx: mpsc::Receiver<ReaderEvent>,
+    rx: Option<mpsc::Receiver<ReaderEvent>>,
     stdout_done: Arc<(Mutex<bool>, Condvar)>,
     stderr_done: Arc<(Mutex<bool>, Condvar)>,
     stdout_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<()>>,
     stderr_bytes: Arc<AtomicU64>,
     max_frame_bytes: usize,
+    channel_capacity: usize,
     close_timeout_ms: u64,
     closed: bool,
 }
 
 impl StdioTransport {
-    /// Spawn a child process configured by `config` with scrubbed parent environment and piped
-    /// stdin/stdout/stderr (`upstream/dsh/packages/mcp/mcp-client/src/transport.ts:34-41`).
+    /// Spawn a child process configured by `config` with scrubbed parent environment, piped
+    /// stdin/stdout/stderr, and [`DEFAULT_TRANSPORT_CHANNEL_CAPACITY`] bounded channel capacity
+    /// (`upstream/dsh/packages/mcp/mcp-client/src/transport.ts:34-41`).
     pub fn spawn(config: &StdioConfig, max_frame_bytes: usize) -> Result<Self, McpError> {
+        Self::spawn_with_capacity(config, max_frame_bytes, DEFAULT_TRANSPORT_CHANNEL_CAPACITY)
+    }
+
+    /// Spawn a child process with an explicit bounded `sync_channel` capacity (clamped to `>= 1`).
+    pub fn spawn_with_capacity(
+        config: &StdioConfig,
+        max_frame_bytes: usize,
+        channel_capacity: usize,
+    ) -> Result<Self, McpError> {
+        let channel_capacity = channel_capacity.max(1);
         let location =
             "harness-mcp::transport::StdioTransport::spawn (upstream: packages/mcp/mcp-client/src/transport.ts:34-41)";
         let env = build_child_env(&config.env);
@@ -225,7 +250,7 @@ impl StdioTransport {
         };
         let stderr = child.stderr.take();
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(channel_capacity);
         let stdout_done = Arc::new((Mutex::new(false), Condvar::new()));
         let stdout_done_clone = Arc::clone(&stdout_done);
         let stdout_thread = match thread::Builder::new()
@@ -300,13 +325,14 @@ impl StdioTransport {
             child: Some(child),
             pid,
             stdin: Some(stdin),
-            rx,
+            rx: Some(rx),
             stdout_done,
             stderr_done,
             stdout_thread: Some(stdout_thread),
             stderr_thread,
             stderr_bytes,
             max_frame_bytes,
+            channel_capacity,
             close_timeout_ms: config.close_timeout_ms,
             closed: false,
         })
@@ -315,6 +341,11 @@ impl StdioTransport {
     /// OS process id of the spawned child process.
     pub const fn child_pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Bounded `sync_channel` capacity configured for incoming stdout frames.
+    pub const fn channel_capacity(&self) -> usize {
+        self.channel_capacity
     }
 
     /// Total bytes drained from child stderr (content is never logged or put in errors).
@@ -365,7 +396,16 @@ impl StdioTransport {
         let Some(remaining) = deadline.remaining() else {
             return Err(deadline.timeout_error(operation, location));
         };
-        match self.rx.recv_timeout(remaining) {
+        let Some(rx) = self.rx.as_ref() else {
+            return Err(McpError::local(
+                McpLocalErrorCode::McpConnectionClosed,
+                format!("JSON-RPC frame for `{operation}`"),
+                "MCP stdout reader channel closed",
+                location,
+                "reconnect the MCP client before receiving further responses",
+            ));
+        };
+        match rx.recv_timeout(remaining) {
             Ok(event) => self.decode_event(event, location),
             Err(RecvTimeoutError::Timeout) => Err(deadline.timeout_error(operation, location)),
             Err(RecvTimeoutError::Disconnected) => Err(McpError::local(
@@ -381,7 +421,10 @@ impl StdioTransport {
     /// Non-blocking poll for any already-buffered incoming frame (used to drain notifications).
     pub fn try_recv(&mut self) -> Result<Option<JsonRpcMessage>, McpError> {
         let location = "harness-mcp::transport::StdioTransport::try_recv";
-        match self.rx.try_recv() {
+        let Some(rx) = self.rx.as_ref() else {
+            return Ok(None);
+        };
+        match rx.try_recv() {
             Ok(event) => self.decode_event(event, location).map(Some),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Ok(None),
@@ -433,8 +476,11 @@ impl StdioTransport {
         self.closed = true;
         let deadline = Deadline::from_timeout_ms(self.close_timeout_ms);
 
-        // Step 1: Close stdin to signal clean shutdown.
+        // Step 1: Close stdin to signal clean shutdown AND drop rx immediately so a stdout reader
+        // thread backpressured in `sync_channel::send` wakes with `SendError` and never blocks
+        // teardown (M2-batch10 Advisory A2).
         let _ = self.stdin.take();
+        let _ = self.rx.take();
 
         let mut close_confirmed = true;
         let mut cleanup_error: Option<String> = None;
@@ -516,6 +562,7 @@ impl Drop for StdioTransport {
         }
         self.closed = true;
         let _ = self.stdin.take();
+        let _ = self.rx.take();
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.try_wait();

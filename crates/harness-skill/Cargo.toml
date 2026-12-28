@@ -1,0 +1,13 @@
+[package]
+name = "harness-skill"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std skill registry seam, filesystem discovery and YAML frontmatter parser, and model-facing skill catalog/loader tool pure logic for HarnessX."
+
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-caps = { path = "../harness-caps" }
+harness-core = { path = "../harness-core" }
+harness-fs = { path = "../harness-fs" }
+harness-settings = { path = "../harness-settings" }

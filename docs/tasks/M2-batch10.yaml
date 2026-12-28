@@ -1,0 +1,101 @@
+# M2 第十批 skill/web + batch9 Advisory 采纳修复
+batch: M2-batch10
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "A1 采纳: harness-mcp StdioConfigInput/StdioConfig 手写 Debug 脱敏 env 值 (只输出 key 名/条目数)"
+  - "A2 采纳: harness-mcp transport 有界 sync_channel + server_requests 有界 VecDeque, close 防阻塞"
+  - "A3 采纳: harness-context tool_pairing isize::try_from 溢出显式报错"
+  - "A4 采纳: harness-context recent_messages 同步检查 ContentBlock::ToolResult is_error"
+remaining_after_batch:
+  - "fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁, 等最高档恢复)"
+  - "skill-office/tool-workspace-dependencies/watcher, web-deepseek-api/web-search-deepseek/live 网络 provider 按后续批次"
+  - "版本号不发 0.1.1 (攒批/阶段门再 patch+1)"
+hard_constraints:
+  - "密钥不入代码/日志/错误/Debug; 错误结构化 code+expected+found+location+fix_hint (AGENTS §6)"
+  - "core 零直接 IO 不变式不破: harness-core 不改"
+  - "纯 std 零新第三方依赖; unsafe 最小化并注释 SAFETY, 新 crate 优先 forbid(unsafe_code)"
+  - "测试只用临时目录/mock/纯内存, 不联网不烧额度; 子进程/线程测试须有超时守卫防挂起"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/skill/skill/src/{index,error}.ts, skill-filesystem/src/{discover,index}.ts, tool-skill/src/index.ts, upstream/dsh/packages/web/web/src/{index,types}.ts, web-fetch-http/src/{index,policy,provider,transport-failure}.ts, tool-web/src/{index,fetch,search,readiness,trust}.ts, upstream/blood-guide/, crates/harness-mcp/src/{config,transport,client}.rs, crates/harness-context/src/{tool_pairing,recent_messages}.rs, crates/harness-fs/src/, crates/harness-core/src/ (工具注册表契约)"
+cards:
+  - card_id: M2-023
+    title: "batch9 Advisory A1-A4 修复"
+    upstream_group: "packages/mcp + packages/compaction"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: "harness-mcp + harness-context"
+    priority: P1
+    invariants: [2, 4]
+    acceptance:
+      - "A1: StdioConfigInput/StdioConfig Debug 不含 env 值明文, 测试断言假密钥不出现"
+      - "A2: transport 有界通道 (高噪声通知不无界积压, 溢出策略明确) + server_requests 有界, close 不阻塞, 测试覆盖"
+      - "A3: tool_call_count 超 isize::MAX 显式结构化报错不回绕, 测试覆盖"
+      - "A4: ContentBlock::ToolResult is_error=true 被判失败调用, 测试覆盖"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "A1 (own-design, AGENTS §5): StdioConfigInput 与 StdioConfig 移除 #[derive(Debug)] 改写手写 fmt::Debug, 通过私有 RedactedEnv 仅输出 env 条目数与 key 列表 (不输出 env 值明文); 外部配置校验语义不变"
+      - "A2 (own-design): StdioTransport stdout 通道由无界 mpsc::channel 改为有界 mpsc::sync_channel (默认 DEFAULT_TRANSPORT_CHANNEL_CAPACITY=256, 可通过 StdioTransport::spawn_with_capacity / StdioClientOptions::transport_channel_capacity 配置, 下限 1), 溢出策略为阻塞背压 (SyncSender::send) 以在不静默丢弃 JSON-RPC 响应的前提下限制进程内帧积压; close(self) 与 Drop 均在等待/结束读线程前显式 drop receiver (rx.take()), 立刻以 SendError 唤醒被背压阻塞的读线程防止 teardown 阻塞; StdioMcpClient::server_requests 改为有界 VecDeque (默认 DEFAULT_MAX_SERVER_REQUEST_BUFFER=256, 溢出丢弃最旧并累计 dropped_server_request_count)"
+      - "A3 (own-design, 对照 compaction/src/tool-pairing.ts:29-38): SurfaceNodeKind::tool_call_delta 返回 Result<isize, HarnessError>, 用 isize::try_from 显式检测 tool_call_count > isize::MAX 与 in_progress_tool_calls > isize::MAX 报结构化 ErrorCode::InvalidState (不再用 as isize 静默回绕), 保持 extend 事务回滚语义"
+      - "A4 (own-design, 对照 compaction-basic/src/recent-messages.ts:139): recent_messages 新增 tool_result_is_error 同时检查 Message::is_error 与匹配 tool_call_id 的 ContentBlock::ToolResult { is_error: true, .. }, 防止手动构造的块级错误被漏判"
+  - card_id: M2-024
+    title: "harness-skill 注册表 + filesystem 发现/解析 + tool-skill 纯逻辑"
+    upstream_group: "packages/skill"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-skill
+    priority: P1
+    invariants: [1, 2, 3]
+    acceptance:
+      - "skill seam 类型/注册表/错误对照 skill/src/{index,error}.ts, 重名/未找到/禁用语义对齐"
+      - "filesystem discover: SKILL.md frontmatter 解析 (name/description 等对照 discover.ts), 目录扫描/优先级/畸形 fail-closed, 临时目录集成测试"
+      - "tool-skill 目录列举/加载工具纯逻辑对照 tool-skill/src/index.ts, declared_caps 默认空或最小声明并说明"
+      - "延后登记: skill-office, tool-workspace-dependencies, watcher 热更新, exec-host 远程发现"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "延后项 (明确不实现): skill-office (packages/skill/skill-office), tool-workspace-dependencies, chokidar/watchFile 热更新监控 (SkillWatchManager / resolveRootWatchMode / observeHostMutation), Cordis 服务宿主/事件总线接线 (skills/change, fs/observed, agent/pre-step waterfall 注入与 Session surface 历史回放 catalogHistory), 以及 exec-host 远程发现 (discoverExecHostRoots / execHostHomeRoots, 当前传入 lookup.host 时 fail-closed 返回 incomplete 并记录告警)"
+      - "纯 std 同步 seam 与显式 scope 链 (own-design, 对照 skill/src/index.ts:356-683): 以 Send+Sync 同步 SkillProvider trait + Mutex 保护 SkillRegistry + 显式 SkillScopeId/create_scope 替代 Cordis Service/ScopedLayers/WeakMap/Promise; 保留完整同层 (rank, provider_order, local_order) 优先级、跨层近层覆盖全局、保留 provider 名 runtime 拒绝、重名 provider 拒绝、runtime 同层 first-wins、失败/incomplete 不入缓存及 remote 绕过缓存语义; SkillLocator 采用强类型枚举 (File/Runtime/Opaque) 替代 JS unknown"
+      - "纯 std YAML frontmatter 子集解析器 (own-design, 对照 skill-filesystem/src/index.ts:1066-1155): 零新增第三方 YAML 依赖, 实现 fail-closed YAML mapping 子集 (键值映射/注释/单双引号转义/折行与字面块标量 >/>-/|/|+/|-/嵌套 metadata 映射/块序列与行内流式集合), 完整拒绝旧 camelCase 键 (disableModelInvocation/modelInvocable/userInvocable)、非法布尔值、Tab 缩进、未闭合引号、重复键、非映射根节点及不支持的 YAML anchor/alias/tag"
+      - "filesystem 发现经由 harness-fs FileSystem 注入 (Blood 不变式 3, 对照 discover.ts:1-305 与 skill-filesystem/src/index.ts:46-337): harness-skill 内部零直接 std::fs 调用, 全部 .git 向上寻根、目录扫描、user-dsh .system 跳过、SKILL.md 与顶层 .md 识别、二进制 FS_NOT_TEXT 告警及 max_message_bytes 预算控制均经由注入的 Arc<dyn harness_fs::FileSystem> 执行"
+      - "tool-skill declared_caps 说明 (Blood 不变式 2, 对照 tool-skill/src/index.ts:134-213): skill_tool 默认 declared_caps = [] (纯内存注册表查询零宿主副作用), 当宿主接线 FileSystemSkillProvider 时可通过 SkillToolContext::with_declared_caps([Cap::Fs]) 显式声明最小文件权限并受 CapabilityGate 门禁; 内置纯 std SHA-256 实现 digest_catalog_entries 对齐上游 createHash('sha256')"
+  - card_id: M2-025
+    title: "harness-web seam + fetch-http policy + tool-web 纯逻辑"
+    upstream_group: "packages/web"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-web
+    priority: P1
+    invariants: [1, 2, 3]
+    acceptance:
+      - "web seam 类型对照 web/src/{index,types}.ts (search/fetch 请求结果/错误)"
+      - "fetch-http policy 对照 policy.ts/provider.ts/transport-failure.ts: URL 校验/私网与重定向策略/内容类型与大小上限/错误分类, 纯函数+mock transport, 不真联网"
+      - "tool-web fetch/search 参数校验与结果渲染/截断/spill 纯逻辑对照 tool-web/src/{fetch,search,readiness,trust}.ts, declared_caps 说明"
+      - "cargo test --workspace 全绿 (基线 399 只增不减), -D warnings 零警告"
+      - "延后登记: web-deepseek-api, web-search-deepseek, live HTTP/TLS provider 接线, HTML->Markdown turndown 全量"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "延后项 (明确不实现): web-deepseek-api, web-search-deepseek, live HTTP/TLS transport 接线 (undici/ureq 与 DNS 解析后连接 IP pinning), HTML->Markdown turndown + @joplin/turndown-plugin-gfm 全量转换, Cordis AgentToolRegistry/systemPrompt/credentials 事件监听接线, 以及磁盘 spill 持久化写入"
+      - "纯 std URL 解析与私网地址策略 (own-design, 对照 web-fetch-http/src/policy.ts:1-125 与 provider.ts:39): 零新增 url/encoding 第三方依赖, 实现纯 std RFC 3986 HTTP(S) URL 解析/相对重定向解析/same-origin 归一化; URL 内嵌凭据一律报 WEB_BLOCKED_URL 且不回显凭据文本; 新增显式 PrivateAddressPolicy::{Allow, Block} (默认 Allow 对齐 DSH web-fetch-http 允许内网/本机语义, 可选 Block fail-closed 拦截 localhost/*.local/loopback/RFC1918/link-local/CGNAT/ULA/IPv4-mapped IPv6)"
+      - "字符集解码子集 (own-design, 对照 policy.ts:107-125 & provider.ts:145-154): 纯 std 支持 UTF-8 (标准与逗号/空白畸形声明的 fatal UTF-8 恢复含字节截断尾缀容错)、US-ASCII、ISO-8859-1/Latin-1 与 Windows-1252; 其余编码 fail-closed 报 WEB_UNSUPPORTED_CONTENT_TYPE"
+      - "mockable HttpTransport 与纯逻辑 HTML 净化/spill 决策 (own-design, 对照 web-fetch-http/src/provider.ts & tool-web/src/{fetch,search,readiness,trust}.ts): HttpFetchProvider<T: HttpTransport> 完整覆盖同源重定向计数、Content-Length 快速拒绝 WEB_FETCH_TOO_LARGE、分块字节上限精确截断、字符上限与双栈传输错误分类 (全部纯内存 mock 测试零联网); HTML 渲染保留 MAX_CONVERSION_DEPTH=512 词法栈守卫与固定省略文案, 用最小纯 std html_to_readable_text 剥离 script/style/iframe 等不可见节点并解码基础实体; 另提供纯函数 evaluate_web_output_spill 与 RouteReadinessTracker 纯状态机"
+      - "tool-web declared_caps 说明 (Blood 不变式 2): web_fetch_tool 与 web_search_tool 均显式声明 declared_caps = [Cap::Net], 默认 deny-all CapabilityGate 下必被 CapabilityDenied 拦截, 仅在显式 Grant(Cap::Net) 批准后放行; WebRuntime 零隐式 std::env 读取, 配置通过 WebRuntimeConfig 显式注入"
+review_record:
+  agy: |
+    M2-023 自测通过 (2026-12-28):
+    - RUSTFLAGS='-D warnings' cargo check --workspace --all-targets: 0 warnings, 0 errors
+    - cargo test -p harness-mcp: 26 passed (unit 17 + stdio_integration 9), 0 failed, 0 ignored (+3: A1 unit +1, A2 integration +2)
+    - cargo test -p harness-context: 34 passed, 0 failed, 0 ignored (+2: A3 unit +1, A4 unit +1)
+    - 落点:
+      - A1: crates/harness-mcp/src/config.rs (RedactedEnv + StdioConfigInput/StdioConfig 手写 Debug) + advisory_a1_debug_redacts_env_values_on_input_and_resolved_config
+      - A2: crates/harness-mcp/src/transport.rs (DEFAULT_TRANSPORT_CHANNEL_CAPACITY=256, sync_channel 有界背压, spawn_with_capacity, close/Drop 先 rx.take() 防阻塞) + crates/harness-mcp/src/client.rs (DEFAULT_MAX_SERVER_REQUEST_BUFFER=256, server_requests 有界 VecDeque + drain/dropped_count) + crates/harness-mcp/src/lib.rs + crates/harness-mcp/tests/stdio_integration.rs (advisory_a2_bounded_channel_close_never_blocks_under_notification_flood, advisory_a2_bounded_notifications_and_server_requests_evict_oldest_preserving_rpc)
+      - A3: crates/harness-context/src/tool_pairing.rs (SurfaceNodeKind::tool_call_delta -> Result<isize, HarnessError> + isize::try_from) + advisory_a3_tool_call_count_exceeding_isize_max_errors_without_wrapping
+      - A4: crates/harness-context/src/recent_messages.rs (tool_result_is_error 同步检查 ContentBlock::ToolResult { is_error: true, .. }) + advisory_a4_content_block_tool_result_is_error_marks_call_failed
+    M2-024 自测通过 (2026-12-28):
+    - RUSTFLAGS='-D warnings' cargo check -p harness-skill --all-targets: 0 warnings, 0 errors
+    - cargo test -p harness-skill: 13 passed (unit 11 + filesystem_integration 2), 0 failed, 0 ignored
+    - 落点: Cargo.toml (members 加入 crates/harness-skill) + crates/harness-skill/{Cargo.toml,src/{lib,error,seam,frontmatter,filesystem,tool}.rs,tests/filesystem_integration.rs}
+    - 约束核对: 纯 std 零新第三方依赖, #![forbid(unsafe_code)] 零 unsafe, 零直接 std::fs (全走 harness-fs FileSystem 注入), 临时目录集成测试覆盖 .git 寻根/6 级优先级+runtime/跳过 .system/畸形与旧键 fail-closed/二进制告警/预算上限/Capabilities 门禁
+    M2-025 自测通过 (2026-12-28):
+    - RUSTFLAGS='-D warnings' cargo check --workspace --all-targets: 0 warnings, 0 errors
+    - cargo test -p harness-web: 11 passed (unit 11, 纯内存+mock transport 零联网), 0 failed, 0 ignored
+    - cargo test --workspace: 428 passed, 0 failed, 0 ignored (基线 399 + M2-023 5 + M2-024 13 + M2-025 11 = 428)
+    - 落点: Cargo.toml (members 加入 crates/harness-web) + crates/harness-web/{Cargo.toml,src/{lib,types,seam,policy,transport_failure,fetch_http,tool_web}.rs}
+    - 约束核对: harness-core 未改, 版本号未改 (0.1.0), 纯 std 零新第三方依赖, #![forbid(unsafe_code)] 零 unsafe, 未实现 sandbox, 不联网测试, 未改 upstream/, 未执行 git commit/push
+  claude_review: "独立重跑 cargo test --workspace 428 passed (399+29), -D warnings 零警告; A1-A4 落点与新 crate 依赖/unsafe/出处抽查通过"
+  gemini_rereview: "最高档 429, 降 gemini-3-flash-preview Approve 无阻塞 (标注档位; sandbox 批须最高档)"
