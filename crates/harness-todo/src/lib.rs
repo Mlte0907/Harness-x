@@ -26,6 +26,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use harness_caps::Cap;
+pub use harness_types::json_escape;
 use harness_core::tools::{
     ToolDefinition, ToolErrorInfo, ToolExecutionRequest, ToolExecutionSuccess, ToolFailure,
     ToolInput,
@@ -379,9 +380,16 @@ impl TodoReminderState {
 }
 
 /// Render one reminder, truncating around the first unfinished item when it
-/// exceeds `max_chars` (`reminder.ts:66-100`). Caller must pass
-/// `max_chars >= min_reminder_chars()` (config validation enforces it).
+/// exceeds `max_chars` (`reminder.ts:66-100`). Total function (batch13 B3):
+/// empty lists and budgets below [`min_reminder_chars`] return the fixed
+/// frame truncated to `max_chars` instead of panicking; config validation
+/// still enforces the minimum for the live path.
 pub fn render_reminder(todos: &[TodoItem], max_chars: usize) -> String {
+    if todos.is_empty() || max_chars < min_reminder_chars() {
+        let frame = [reminder_prefix(), TRUNCATION_NOTICE.to_owned(), REMINDER_SUFFIX.to_owned()]
+            .join("\n");
+        return frame.chars().take(max_chars).collect();
+    }
     let prefix = reminder_prefix();
     let lines: Vec<String> = todos
         .iter()
@@ -438,27 +446,6 @@ pub fn render_reminder(todos: &[TodoItem], max_chars: usize) -> String {
     [vec![prefix], kept, vec![TRUNCATION_NOTICE.to_owned(), REMINDER_SUFFIX.to_owned()]]
         .concat()
         .join("\n")
-}
-
-/// RFC 8259 JSON string escaping (quoted), matching `JSON.stringify`.
-pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// In-memory todo store: projection + reminder fold + append-only write log
@@ -778,5 +765,18 @@ mod tests {
             out.as_failure().unwrap().error.info.as_ref().unwrap().code,
             "TOOL_CONTEXT_UNAVAILABLE"
         );
+    }
+
+    #[test]
+    fn render_reminder_empty_and_tiny_budget_do_not_panic() {
+        // B3 regression: previously lines[first_unfinished] panicked.
+        assert_eq!(render_reminder(&[], 0), "");
+        let frame = render_reminder(&[], DEFAULT_MAX_REMINDER_CHARS);
+        assert!(frame.contains("Current todo list:"));
+        let todos = to_todo_list(&raw(&[("a", "pending")]), false).unwrap();
+        for cap in [0, 1, min_reminder_chars() - 1] {
+            let out = render_reminder(&todos, cap);
+            assert!(out.chars().count() <= cap, "cap {cap}: {}", out.chars().count());
+        }
     }
 }

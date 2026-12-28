@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use harness_caps::Cap;
+pub use harness_types::json_escape;
 use harness_core::tools::{
     ToolDefinition, ToolErrorInfo, ToolExecutionRequest, ToolExecutionSuccess, ToolFailure,
     ToolInput,
@@ -436,29 +437,6 @@ impl GoalStore {
             }
         }
     }
-}
-
-/// RFC 8259 JSON string escaping (quoted): `\"`, `\\`, `\b`, `\f`, `\n`,
-/// `\r`, `\t`, and `\u00XX` for other C0 controls. Non-ASCII passes through
-/// unescaped, matching `JSON.stringify`.
-pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// Tool context; `declared_caps = []` by default (invariant #2).

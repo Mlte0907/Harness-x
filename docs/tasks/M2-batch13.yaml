@@ -89,3 +89,16 @@ review_record:
   claude_self_check: "cargo test --workspace 519 passed (基线 490+29: goal+3/jobs+3/schedule+1/todo 7/plan 8/guard 7), RUSTFLAGS='-D warnings' cargo check --workspace --all-targets 零警告; harness-core 未改; 纯 std 零新第三方依赖 (新 crate 仅 path 依赖 harness-types/caps/core); 未 git 提交/推送"
   flaky_note: "复跑中 harness-mcp 既有集成测试 advisory_a2_bounded_channel_close_never_blocks_under_notification_flood 偶发 ExecutableFileBusy spawn 失败 (本批未改 harness-mcp; 多数复跑 519/0 全绿), 登记待后续批次处理"
   gemini_rereview: "待复核 (本批非 P0 安全模块; sandbox 批仍等 Gemini 最高档恢复)"
+rework_record:
+  review: "Gemini 复审 REJECT 3 Blocking / 4 Advisory (Raised Crate Acceptance Bar v2)"
+  verified: "B1/B2/B3 逐条核实属实 (guard 递归无深度上限; plan disposed bool 按值拷贝且 relock 未复验 logged_active; todo render_reminder 空列表/小预算越界 panic)"
+  author: "agy Gemini 额度 0% (2026-12-28 15:14 CST 重置), 按降级表 Muse 补写"
+  fixes:
+    - "B1 harness-guard MAX_JSON_DEPTH=128, 超限 None 走 raw fallback, 10k 深嵌套单测"
+    - "B2 harness-plan disposed 改 Arc<AtomicBool> + mark_disposed, relock 后复验 logged_active fail-closed, 双单测"
+    - "B3 harness-todo render_reminder 空列表/预算不足返回截断固定框, 单测"
+    - "A1 plan expect(checked present) 清除; jobs/schedule poison 结构化登记延后"
+    - "A2 guard normalize_number 非有限返回 null (JSON.stringify parity)"
+    - "A3 json_escape 收敛 harness-types::json 单一真源, guard/todo/goal re-export; fs/team/schedule 副本登记延后"
+    - "A4 live seam 项登记延后 (todo JSON 数组 schema, plan 先落盘后可见)"
+  tests: "cargo test --workspace 523 passed (519+4), -D warnings 零警告"

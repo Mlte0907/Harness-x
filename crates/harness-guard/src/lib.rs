@@ -24,6 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use harness_caps::Cap;
+pub use harness_types::json_escape;
 use harness_core::tools::{ToolErrorInfo, ToolFailure};
 
 /// Guards hold no host capabilities (Invariant #2): they observe and enrich
@@ -235,9 +236,14 @@ pub enum JsonValue {
     Object(Vec<(String, JsonValue)>),
 }
 
+/// Maximum JSON nesting depth (batch13 B1): deeper input returns `None`
+/// and takes the raw-string fallback instead of overflowing the stack.
+pub const MAX_JSON_DEPTH: usize = 128;
+
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 impl<'a> JsonParser<'a> {
     fn ws(&mut self) {
@@ -249,6 +255,9 @@ impl<'a> JsonParser<'a> {
         self.bytes.get(self.pos).copied()
     }
     fn value(&mut self) -> Option<JsonValue> {
+        if self.depth > MAX_JSON_DEPTH {
+            return None;
+        }
         self.ws();
         match self.peek()? {
             b'{' => {
@@ -267,7 +276,10 @@ impl<'a> JsonParser<'a> {
                         return None;
                     }
                     self.pos += 1;
-                    let value = self.value()?;
+                    self.depth += 1;
+                    let value = self.value();
+                    self.depth -= 1;
+                    let value = value?;
                     entries.push((key, value));
                     self.ws();
                     match self.peek()? {
@@ -289,7 +301,10 @@ impl<'a> JsonParser<'a> {
                     return Some(JsonValue::Array(items));
                 }
                 loop {
-                    items.push(self.value()?);
+                    self.depth += 1;
+                    let item = self.value();
+                    self.depth -= 1;
+                    items.push(item?);
                     self.ws();
                     match self.peek()? {
                         b',' => self.pos += 1,
@@ -429,7 +444,7 @@ impl<'a> JsonParser<'a> {
 /// Parse a JSON document; `None` on malformed input (the upstream raw-string
 /// fallback case, `index.ts:96-102`).
 pub fn parse_json(raw: &str) -> Option<JsonValue> {
-    let mut parser = JsonParser { bytes: raw.as_bytes(), pos: 0 };
+    let mut parser = JsonParser { bytes: raw.as_bytes(), pos: 0, depth: 0 };
     let value = parser.value()?;
     parser.ws();
     if parser.pos == raw.len() {
@@ -463,6 +478,10 @@ fn normalize_number(raw: &str) -> String {
         return int.to_string();
     }
     if let Ok(float) = raw.parse::<f64>() {
+        if !float.is_finite() {
+            // JSON.stringify(Infinity) === "null" (batch13 A2).
+            return "null".to_owned();
+        }
         if float == 0.0 {
             return "0".to_owned();
         }
@@ -503,27 +522,6 @@ pub fn canonicalize_arguments(raw: &str) -> String {
         Some(value) => stringify_json(&sort_json_value(&value)),
         None => json_escape(raw),
     }
-}
-
-/// RFC 8259 JSON string escaping (quoted), matching `JSON.stringify`.
-pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// One emitted reminder (`index.ts:219-224`): model-visible text plus the
@@ -911,5 +909,19 @@ mod tests {
             evaluate_timeout_at(Some(1), u64::MAX, 0),
             TimeoutDecision::ReplaceWithTimeout(_)
         ), "overflow arming fails closed");
+    }
+
+    #[test]
+    fn deep_nesting_falls_back_without_stack_overflow() {
+        // B1: 10k-deep nesting must return None (raw fallback), not crash.
+        let deep = "[".repeat(10_000) + &"]".repeat(10_000);
+        assert_eq!(parse_json(&deep), None);
+        assert_eq!(canonicalize_arguments(&deep), json_escape(&deep));
+        // Within the cap still parses.
+        let ok = "[".repeat(64) + "1" + &"]".repeat(64);
+        assert!(parse_json(&ok).is_some());
+        // A2: overflowing exponent stringifies as null, never inf.
+        assert_eq!(canonicalize_arguments("1e309"), "null");
+        assert_eq!(canonicalize_arguments("-1e309"), "null");
     }
 }

@@ -18,9 +18,11 @@
 //!   - `SafePath` validated relative-path newtype (lifts DSH `workspace-path` checks into a construction-validated Rust type for `FsCap` safety).
 
 pub mod error;
+pub mod json;
 pub mod id;
 pub mod path;
 
 pub use error::{ErrorCode, HarnessError};
+pub use json::json_escape;
 pub use id::{MessageId, SessionId, ToolCallId};
 pub use path::SafePath;

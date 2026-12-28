@@ -25,6 +25,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use harness_caps::Cap;
@@ -203,7 +204,7 @@ impl PlanUnitState {
                 if self.running.as_ref().map(|r| &r.command_id) != Some(command_id) {
                     return;
                 }
-                let running = self.running.take().expect("checked present");
+                let Some(running) = self.running.take() else { return };
                 self.wanted = if *success && running.wanted != self.active {
                     Some(running.wanted)
                 } else {
@@ -571,8 +572,10 @@ pub struct ExitPlanToolContext {
     pub controller: Arc<Mutex<PlanController>>,
     pub reviewer: Option<PlanReviewer>,
     pub has_agent: bool,
-    /// Service reloaded during review (`index.ts:368-374`).
-    pub disposed: bool,
+    /// Service reloaded during review (`index.ts:368-374`). Shared flag
+    /// (batch13 B2): the host flips it while review runs and the tool
+    /// closure observes the update, unlike a by-value bool copy.
+    pub disposed: Arc<AtomicBool>,
     pub declared_caps: Vec<Cap>,
 }
 impl ExitPlanToolContext {
@@ -581,9 +584,13 @@ impl ExitPlanToolContext {
             controller,
             reviewer: Some(reviewer),
             has_agent: true,
-            disposed: false,
+            disposed: Arc::new(AtomicBool::new(false)),
             declared_caps: Vec::new(),
         }
+    }
+    /// Host hook: mark the service reloaded; visible to in-flight reviews.
+    pub fn mark_disposed(&self) {
+        self.disposed.store(true, Ordering::SeqCst);
     }
     pub fn with_declared_caps(mut self, caps: impl IntoIterator<Item = Cap>) -> Self {
         self.declared_caps = caps.into_iter().collect();
@@ -663,7 +670,7 @@ pub fn exit_plan_mode_tool(ctx: ExitPlanToolContext) -> ToolDefinition {
                 });
             }
         };
-        if ctx.disposed {
+        if ctx.disposed.load(Ordering::SeqCst) {
             return Err(fail_plan(PlanModeError::new(
                 PlanModeErrorCode::PlanReviewInterrupted,
                 "the plan-mode service was reloaded while the plan was under review; present the plan again",
@@ -682,6 +689,16 @@ pub fn exit_plan_mode_tool(ctx: ExitPlanToolContext) -> ToolDefinition {
                 "restart the session",
             ))
         })?;
+        // B2: revalidate invariants after the unlocked review callback.
+        if !controller.logged_active().map_err(fail_plan)? {
+            return Err(fail_plan(PlanModeError::new(
+                PlanModeErrorCode::PlanNotActive,
+                format!("{EXIT_PLAN_MODE} is only available in plan mode"),
+                "active plan mode",
+                "plan mode exited during review",
+                "work without the exit tool",
+            )));
+        }
         controller.queue_approved_exit();
         Ok(ToolExecutionSuccess {
             value: "{\"approved\":true}".to_owned(),
@@ -955,6 +972,62 @@ mod tests {
         assert_eq!(
             out.as_failure().unwrap().error.info.as_ref().unwrap().code,
             "INVALID_ARGS"
+        );
+    }
+
+    #[test]
+    fn exit_tool_disposed_and_inactive_during_review_fail_closed() {
+        use harness_caps::{CapabilityGate, Grant};
+        use harness_core::{MemoryToolSink, ToolLogSink, ToolRegistry, ToolsService};
+        use harness_types::ToolCallId;
+        let gate = CapabilityGate::from_grants("test", [Grant::direct([])]);
+        let run = |ctx: ExitPlanToolContext, id: &str| {
+            let svc = ToolsService::new(Arc::new(MemoryToolSink::new()) as Arc<dyn ToolLogSink>);
+            let _d = svc.register(exit_plan_mode_tool(ctx)).unwrap();
+            svc.dispatch(
+                &ToolExecutionRequest::new(
+                    ToolCallId::new(id).unwrap(),
+                    EXIT_PLAN_MODE,
+                    ToolInput::map([("plan", "# Plan\nsteps")]),
+                ),
+                &gate,
+            )
+            .unwrap()
+        };
+        let approve = || {
+            vec![ReviewAnswerItem {
+                id: REVIEW_ID.to_owned(),
+                selected: vec![APPROVE_LABEL.to_owned()],
+                custom: None,
+            }]
+        };
+        // B2a: disposed flipped *during* review is observed via shared flag.
+        let shared = Arc::new(Mutex::new(controller()));
+        shared.lock().unwrap().set(true, false).unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag2 = Arc::clone(&flag);
+        let reviewer: PlanReviewer = Arc::new(move |_| {
+            flag2.store(true, Ordering::SeqCst);
+            Ok(approve())
+        });
+        let mut ctx = ExitPlanToolContext::new(Arc::clone(&shared), reviewer);
+        ctx.disposed = Arc::clone(&flag);
+        let out = run(ctx, "d1");
+        assert_eq!(
+            out.as_failure().unwrap().error.info.as_ref().unwrap().code,
+            "PLAN_REVIEW_INTERRUPTED"
+        );
+        assert!(shared.lock().unwrap().logged_active().unwrap(), "no exit queued");
+        // B2b: plan mode exited during review -> relock revalidation rejects.
+        let shared2 = Arc::clone(&shared);
+        let reviewer2: PlanReviewer = Arc::new(move |_| {
+            shared2.lock().unwrap().set(false, false).unwrap();
+            Ok(approve())
+        });
+        let out = run(ExitPlanToolContext::new(Arc::clone(&shared), reviewer2), "d2");
+        assert_eq!(
+            out.as_failure().unwrap().error.info.as_ref().unwrap().code,
+            "PLAN_NOT_ACTIVE"
         );
     }
 }
