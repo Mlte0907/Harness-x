@@ -106,8 +106,8 @@ impl ParsedHttpUrl {
         }
 
         // Scheme-relative URL (`//host/path`)
-        if let Some(rest) = loc.strip_prefix("//") {
-            return parse_fetch_url(&format!("{}:{rest}", self.scheme));
+        if loc.starts_with("//") {
+            return parse_fetch_url(&format!("{}:{loc}", self.scheme));
         }
 
         // Absolute URL with scheme (`scheme:...`)
@@ -611,21 +611,30 @@ fn parse_optional_port(rest: &str, location: &'static str) -> Result<Option<u16>
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(WebError::new(
             WEB_INVALID_URL,
-            "numeric port in 0..=65535",
+            "numeric port in 1..=65535",
             "non-numeric port in URL",
             location,
-            "use a valid numeric TCP port",
+            "use a valid numeric TCP port in 1..=65535",
         ));
     }
     let port = digits.parse::<u16>().map_err(|_| {
         WebError::new(
             WEB_INVALID_URL,
-            "port <= 65535",
+            "port in 1..=65535",
             "port out of range",
             location,
             "use a port number in 1..=65535",
         )
     })?;
+    if port == 0 {
+        return Err(WebError::new(
+            WEB_INVALID_URL,
+            "port in 1..=65535",
+            "port 0 is not allowed in HTTP(S) URLs",
+            location,
+            "use a non-zero TCP port in 1..=65535",
+        ));
+    }
     Ok(Some(port))
 }
 
@@ -688,6 +697,45 @@ mod tests {
         let rel = base.resolve_redirect("../v2/guide.html?x=1").unwrap();
         assert_eq!(rel.to_string(), "https://example.com/docs/v2/guide.html?x=1");
         assert!(is_same_origin(&base, &rel));
+    }
+
+    #[test]
+    fn advisory_a2_resolve_redirect_handles_scheme_relative_urls() {
+        let https_base = validate_fetch_url("https://example.com/a/b").unwrap();
+        let resolved_https = https_base
+            .resolve_redirect("//cdn.example.com/assets/app.js?v=2#top")
+            .unwrap();
+        assert_eq!(
+            resolved_https.to_string(),
+            "https://cdn.example.com/assets/app.js?v=2#top"
+        );
+        assert_eq!(resolved_https.scheme, "https");
+        assert_eq!(resolved_https.host, "cdn.example.com");
+
+        let http_base = validate_fetch_url("http://example.com/start").unwrap();
+        let resolved_http = http_base
+            .resolve_redirect("//example.com/next")
+            .unwrap();
+        assert_eq!(resolved_http.to_string(), "http://example.com/next");
+        assert!(is_same_origin(&http_base, &resolved_http));
+
+        // Embedded credentials in scheme-relative redirect stay blocked without leaking secrets
+        let cred_err = https_base
+            .resolve_redirect("//bob:secret-pw@evil.example/p")
+            .unwrap_err();
+        assert_eq!(cred_err.web_code(), WEB_BLOCKED_URL);
+        assert!(!cred_err.to_string().contains("secret-pw"));
+    }
+
+    #[test]
+    fn advisory_a4_policy_rejects_port_zero() {
+        let err = validate_fetch_url("http://example.com:0/path").unwrap_err();
+        assert_eq!(err.web_code(), WEB_INVALID_URL);
+        assert!(err.found.contains("port 0"));
+
+        let err_v6 = validate_fetch_url("https://[::1]:0/").unwrap_err();
+        assert_eq!(err_v6.web_code(), WEB_INVALID_URL);
+        assert!(err_v6.found.contains("port 0"));
     }
 
     #[test]

@@ -1,0 +1,12 @@
+[package]
+name = "harness-team"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std Agent Teams task-board, DAG validation, append-only journal & projection, and tool-agent-team pure logic for HarnessX."
+
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-caps = { path = "../harness-caps" }
+harness-core = { path = "../harness-core" }
+harness-subagent = { path = "../harness-subagent" }

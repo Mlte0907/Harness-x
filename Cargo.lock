@@ -211,6 +211,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-subagent"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-core",
+ "harness-settings",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-team"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-core",
+ "harness-subagent",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-transport"
 version = "0.1.0"
 dependencies = [

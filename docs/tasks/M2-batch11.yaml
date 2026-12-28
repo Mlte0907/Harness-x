@@ -1,0 +1,96 @@
+# M2 第十一批 subagent/team + batch10 Advisory 采纳修复
+batch: M2-batch11
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "A1 采纳: harness-skill frontmatter \\u 转义非 ASCII 切片 panic, 字节级 ASCII hex 校验"
+  - "A2 采纳: harness-web resolve_redirect 协议相对 //host 漏拼 // 恒报错"
+  - "A3 采纳: harness-web embed void+non-visible 丢弃后续正文, void/自闭合跳过 continue"
+  - "A4 部分采纳: frontmatter 嵌套深度上限+inline flow map 重复键拒绝, policy 拒绝 :0 端口; DNS 解析后 IP 复检登记延后至 live transport 接线批 (本批无 live 网络)"
+remaining_after_batch:
+  - "fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁, 等最高档恢复)"
+  - "subagent 真实 provider (acp/claude-code/codex/dsh-sdk/fork/spawn-in-process) 与 agent loop 活接线按后续批次"
+  - "版本号不发 0.1.1 (攒批/阶段门再 patch+1)"
+hard_constraints:
+  - "密钥不入代码/日志/错误/Debug; 错误结构化 code+expected+found+location+fix_hint (AGENTS §6)"
+  - "core 零直接 IO 不变式不破: harness-core 不改"
+  - "纯 std 零新第三方依赖; 新 crate forbid(unsafe_code)"
+  - "测试只用 mock/纯内存, 不联网不烧额度不真起子 agent 进程; 线程测试须有超时守卫"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/subagent/subagent/src/{types,error,depth,names,catalog,descriptor,control-types,control,list-children,model-selection,lifecycle,manager,index}.ts, tool-subagent/src/{index,model-selection,preset-selection,list-models}.ts, tool-subagent-control/src/{index,list-agents,wait-agent}.ts, upstream/dsh/packages/team/agent-team/src/{types,error,validation,task-board,task-graph,task-view,journal,projection,index}.ts, tool-agent-team/src/index.ts, upstream/blood-guide/, crates/harness-core/src/ (工具注册表契约), crates/harness-skill/src/frontmatter.rs, crates/harness-web/src/{policy,tool_web}.rs"
+cards:
+  - card_id: M2-026
+    title: "batch10 Advisory A1-A4 修复"
+    upstream_group: "packages/skill + packages/web"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: "harness-skill + harness-web"
+    priority: P1
+    invariants: [2, 3]
+    acceptance:
+      - "A1: frontmatter 双引号 \\u 后跟非 ASCII (如 \\u你好) 返回结构化错误不 panic, 测试覆盖"
+      - "A2: resolve_redirect //host/path 正确解析为同 scheme 绝对 URL, 测试覆盖"
+      - "A3: html_to_readable_text 中 <embed> 后正文保留, void/自闭合 non-visible 标签不吞后续, 测试覆盖"
+      - "A4: frontmatter YAML 嵌套超上限 fail-closed + inline flow map 重复键拒绝 + policy :0 端口拒绝, 测试覆盖; DNS IP 复检登记延后"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "A1 (own-design, crates/harness-skill/src/frontmatter.rs): parse_quoted_string 双引号 \\u 转义改为字节级 bytes.get(i..i+4) + is_ascii_hexdigit 校验，再转换 ASCII hex，消除对非 ASCII 序列 (如 \\u你好 / \\u00é) 切片引发的 UTF-8 边界 panic，返回结构化 SKILL_INVALID_DEFINITION"
+      - "A2 (对照 packages/web/web-fetch-http/src/provider.ts:237-244, crates/harness-web/src/policy.rs): ParsedHttpUrl::resolve_redirect 修复协议相对 URL (//host/path) 漏拼 // 的 bug，现保留 // 拼为 \"{scheme}:{loc}\" 交给 parse_fetch_url 校验（同时延续内嵌凭据阻断与脱敏）"
+      - "A3 (own-design, crates/harness-web/src/tool_web.rs): html_to_readable_text 区分 void 标签 (如 <embed>) 与自闭合 non-visible 标签 (如 <iframe /> / <script />)，直接跳过该标签继续扫描而非搜索闭合标签失败后 break 吞掉后续正文，同时用 find_raw_text_end 匹配闭合标签边界"
+      - "A4 部分采纳 + 延后项登记: frontmatter 增加 MAX_YAML_NESTING_DEPTH=32 限制块级映射/序列与行内流式集合递归深度（超限 fail-closed 报 SKILL_INVALID_DEFINITION），parse_flow_object 拒绝 inline flow map 重复键；policy parse_optional_port 显式拒绝 :0 端口报 WEB_INVALID_URL；DNS 解析后 IP 复检明确延后至 live transport 接线批（本批无 live 网络）"
+  - card_id: M2-027
+    title: "harness-subagent seam + manager/catalog/control 纯逻辑 + tool-subagent/control 纯逻辑"
+    upstream_group: "packages/subagent"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-subagent
+    priority: P1
+    invariants: [1, 2, 4]
+    acceptance:
+      - "seam 类型/错误/容量/命名规则对照 subagent/src/{types,error,names,depth}.ts (name 1-32 小写字母数字连字符首字母非 lead, agent-N 自动选名, 深度上限语义)"
+      - "manager/catalog/control 纯逻辑对照 {manager,catalog,descriptor,control,list-children,lifecycle}.ts: provider 注册表重名拒绝, 子代目录增删查, 容量 running/limit, 生命周期状态机非法迁移 fail-closed, mock provider 集成测试"
+      - "tool-subagent/tool-subagent-control 参数校验与结果渲染纯逻辑对照 tool-subagent/src/index.ts 与 tool-subagent-control/src/{list-agents,wait-agent}.ts, declared_caps 说明 (默认最小)"
+      - "延后登记: acp/claude-code/codex/dsh-sdk/fork/spawn-in-process 真实 provider, agent loop 活接线, archive/projection 全量"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "延后项 (明确不实现): acp/claude-code/codex/dsh-sdk/fork/spawn-in-process 真实 provider 实现，AgentLoop/Cordis 事件总线与 session persistence/query/working-directory 活接线，以及 subagentTiming/subagentIdentity/archive-admission 全量持久化投影与真实跨进程取消/等待调度"
+      - "纯 std 同步 seam 与显式线性资源句柄 (own-design, 对照 subagent/src/{types,error,depth,names,catalog,descriptor,control-types,control,list-children,model-selection,lifecycle,activation,manager,index}.ts): 零新第三方依赖且 #![forbid(unsafe_code)]；以 Send+Sync 同步 SubagentProvider/SubagentRunHandle trait 与 Mutex 保护 SubagentRuntime 替代 Cordis Service/Promise/AbortSignal；引入显式 ActivationState (Starting->Running->Stopping->Settled / Starting->RolledBack) 状态机非法迁移 fail-closed；SiblingNameReservation/CapacitySlot/ProviderRegistration/ManagedActivation 采用 #[must_use] 消费型 API (Blood 不变式 4)"
+      - "tool-subagent 与 tool-subagent-control 纯逻辑及 declared_caps 说明 (Blood 不变式 2, 对照 tool-subagent/src/{index,model-selection,preset-selection,list-models}.ts 与 tool-subagent-control/src/{index,list-agents,wait-agent}.ts): 工具参数经 harness-core ToolInput::Map 传入；subagent/list_agents/send_message/interrupt_agent/wait_agent 默认 declared_caps = []（纯内存运行时协调零宿主副作用），宿主若挂载外部进程或网络 provider 可通过 SubagentToolContext::with_declared_caps 声明最小权限受 CapabilityGate 门禁；wait_agent 为非阻塞纯逻辑探针+每调用 ReportedInput 去重（不 sleep）"
+  - card_id: M2-028
+    title: "harness-team task-board/graph/journal 纯逻辑 + tool-agent-team 纯逻辑"
+    upstream_group: "packages/team"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-team
+    priority: P1
+    invariants: [1, 2, 4]
+    acceptance:
+      - "team 类型/错误/校验对照 agent-team/src/{types,error,validation}.ts"
+      - "task-board/task-graph 纯逻辑对照 {task-board,task-graph,task-view}.ts: 任务增删改查/依赖环检测/就绪集/状态迁移 fail-closed, 测试覆盖"
+      - "journal/projection 纯逻辑对照 {journal,projection}.ts: append-only 事件重放投影一致性测试"
+      - "tool-agent-team 参数校验与渲染纯逻辑对照 tool-agent-team/src/index.ts, declared_caps 说明"
+      - "cargo test --workspace 全绿 (基线 428 只增不减), -D warnings 零警告"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "延后项 (明确不实现): Cordis AgentToolRegistry 按 agent 动态挂载/卸载 syncAll、Session 磁盘持久化/checkpoint 恢复（仅纯内存 TeamJournal + mockable TeamDurabilityHook）以及历史 team/member 与 team/message mailbox 迁移兼容"
+      - "纯 std append-only Journal/Projection 与消费型事务 (own-design, 对照 agent-team/src/{types,error,validation,task-board,task-graph,task-view,journal,projection,index}.ts): 零新第三方依赖且 #![forbid(unsafe_code)]；TeamJournal 维护单调 seq 事件日志与增量 TeamProjectionState，并提供 replay() 全量重放验证一致性 (Blood 不变式 1)；#[must_use] TeamTransaction 提供显式 commit(self)/abort(self) (Blood 不变式 4)；TeamDurabilityHook 允许单测注入 flush 失败验证 TEAM_TASK_PERSISTENCE_UNCONFIRMED"
+      - "tool-agent-team 纯逻辑与 declared_caps 说明 (Blood 不变式 2, 对照 tool-agent-team/src/index.ts): team_task_create/team_task_list/team_task_get/team_task_update 均采用纯 std 紧凑 JSON 渲染与 ToolInput::Map 参数解析（列表字段 blocked_by/write_scopes 以逗号分隔传入），默认 declared_caps = []（纯内存 Lead 任务板协调零宿主副作用，可通过 TeamToolContext::with_declared_caps 扩展）"
+review_record:
+  agy: |
+    M2-026 自测通过 (2026-12-28):
+    - RUSTFLAGS='-D warnings' cargo test -p harness-skill -p harness-web: harness-skill 15 passed (unit 13 + integration 2, +2), harness-web 14 passed (unit 14, +3), 0 failed, 0 warnings
+    - 落点:
+      - A1: crates/harness-skill/src/frontmatter.rs (bytes.get(i..i+4) + is_ascii_hexdigit 防非 ASCII \\u 切片 panic) + advisory_a1_unicode_escape_non_ascii_returns_structured_error_without_panic
+      - A2: crates/harness-web/src/policy.rs (resolve_redirect 保留 // 拼接 scheme) + advisory_a2_resolve_redirect_handles_scheme_relative_urls
+      - A3: crates/harness-web/src/tool_web.rs (html_to_readable_text 跳过 void/自闭合 non-visible 标签并保留后续正文) + advisory_a3_void_and_self_closing_non_visible_tags_preserve_following_text
+      - A4: crates/harness-skill/src/frontmatter.rs (MAX_YAML_NESTING_DEPTH=32 + parse_flow_object 重复键拒绝) + advisory_a4_frontmatter_nesting_depth_and_flow_map_duplicate_keys_fail_closed; crates/harness-web/src/policy.rs (parse_optional_port 拒绝 :0) + advisory_a4_policy_rejects_port_zero; DNS IP 复检登记延后
+    M2-027 自测通过 (2026-12-28):
+    - RUSTFLAGS='-D warnings' cargo test -p harness-subagent: 18 passed (unit 16 + mock_provider_integration 2), 0 failed, 0 warnings
+    - 落点: Cargo.toml (加入 crates/harness-subagent) + crates/harness-subagent/{Cargo.toml,src/{lib,error,types,depth,names,descriptor,catalog,lifecycle,control,manager,tools}.rs,tests/mock_provider_integration.rs}
+    - 覆盖: 39 项结构化错误码、name 正则/禁用 lead/agent-N 自动选名/并发预留、单调深度与溢出/超限拒绝、v3 descriptor 校验/首事件折叠/模型恢复、v0-v3 catalog 投影与前序后代遍历/坏分支诊断/路径解析、ActivationState 非法迁移 fail-closed、CapacityPool 限容与显式 release、mock provider 启动失败回滚/拆卸失败上报/5s 超时守卫并发压测、tool-subagent & tool-subagent-control 纯逻辑接入 harness-core ToolsService
+    M2-028 自测通过 (2026-12-28):
+    - RUSTFLAGS='-D warnings' cargo test -p harness-team: 10 passed (unit 8 + team_subagent_integration 2), 0 failed, 0 warnings
+    - 落点: Cargo.toml (加入 crates/harness-team) + crates/harness-team/{Cargo.toml,src/{lib,error,types,validation,task_graph,task_view,projection,journal,task_board,tools}.rs,tests/team_subagent_integration.rs}
+    - 覆盖: 18 项结构化错误码、required_text/write_scope 规范化校验、DAG 自环/多跳环/重复/缺失依赖检测、就绪集与路径组件前缀写作用域重叠告警、append-only TeamJournal 消费型事务与重放投影一致性、8 种任务 CAS 状态迁移与权限/版本/依赖保护、与 SubagentRuntime 跨 crate 联动 reassign、5s 超时守卫并发 CAS 竞争单胜者测试、4 个 team_task_* 工具纯逻辑接入 harness-core ToolsService
+    全工作区验收 (2026-12-28):
+    - RUSTFLAGS='-D warnings' cargo check --workspace --all-targets: 0 warnings, 0 errors (19 crates)
+    - cargo test --workspace: 461 passed, 0 failed, 0 ignored (基线 428 + M2-026 5 + M2-027 18 + M2-028 10 = 461)
+    - 硬约束核对: harness-core 未改, 版本号未改 (0.1.0), 纯 std 零新第三方依赖, 两新 crate 均 #![forbid(unsafe_code)] 零 unsafe, 未实现 sandbox, 全部纯内存/mock 测试不联网且线程测试含 5s 超时守卫, 密钥不入日志/错误, 未执行 git commit/push
+  claude_review: "独立重跑 cargo test --workspace 461 passed (428+33), -D warnings 零警告; A1-A4 落点与新 crate 依赖/unsafe/出处抽查通过"
+  gemini_rereview: "最高档与 gemini-3-flash-preview 均 429, 降 gemini-flash-lite-latest Approve 无阻塞 2 Advisory (标注档位; sandbox 批须最高档)"

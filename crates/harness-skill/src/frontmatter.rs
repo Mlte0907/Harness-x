@@ -221,6 +221,8 @@ fn string_field(data: &BTreeMap<String, SettingValue>, key: &str) -> Option<Stri
 // Minimal pure-std fail-closed YAML frontmatter mapping parser
 // ---------------------------------------------------------------------------
 
+const MAX_YAML_NESTING_DEPTH: usize = 32;
+
 struct YamlLine<'a> {
     line_no: usize,
     indent: usize,
@@ -268,7 +270,7 @@ fn parse_yaml_mapping(
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect();
     let mut pos = 0usize;
-    let map = parse_mapping_block(&lines, &raw_lines, &mut pos, base_indent, location)?;
+    let map = parse_mapping_block(&lines, &raw_lines, &mut pos, base_indent, location, 0)?;
     if pos != lines.len() {
         return Err(yaml_err(
             location,
@@ -285,7 +287,16 @@ fn parse_mapping_block(
     pos: &mut usize,
     expected_indent: usize,
     location: &'static str,
+    depth: usize,
 ) -> Result<BTreeMap<String, SettingValue>, SkillError> {
+    if depth > MAX_YAML_NESTING_DEPTH {
+        let line_no = lines.get(*pos).map_or(0, |l| l.line_no);
+        return Err(yaml_err(
+            location,
+            format!("YAML nesting depth <= {MAX_YAML_NESTING_DEPTH}"),
+            format!("YAML nesting depth exceeded {MAX_YAML_NESTING_DEPTH} on line {line_no}"),
+        ));
+    }
     let mut map = BTreeMap::new();
     while *pos < lines.len() {
         let line = &lines[*pos];
@@ -335,6 +346,7 @@ fn parse_mapping_block(
                         pos,
                         child_indent,
                         location,
+                        depth + 1,
                     )?)
                 } else {
                     SettingValue::Object(parse_mapping_block(
@@ -343,6 +355,7 @@ fn parse_mapping_block(
                         pos,
                         child_indent,
                         location,
+                        depth + 1,
                     )?)
                 }
             } else {
@@ -360,7 +373,7 @@ fn parse_mapping_block(
             )?;
             SettingValue::String(text)
         } else {
-            parse_inline_value(rest, line_no, location)?
+            parse_inline_value(rest, line_no, location, depth + 1)?
         };
         map.insert(key, value);
     }
@@ -373,7 +386,16 @@ fn parse_sequence_block(
     pos: &mut usize,
     expected_indent: usize,
     location: &'static str,
+    depth: usize,
 ) -> Result<Vec<SettingValue>, SkillError> {
+    if depth > MAX_YAML_NESTING_DEPTH {
+        let line_no = lines.get(*pos).map_or(0, |l| l.line_no);
+        return Err(yaml_err(
+            location,
+            format!("YAML nesting depth <= {MAX_YAML_NESTING_DEPTH}"),
+            format!("YAML nesting depth exceeded {MAX_YAML_NESTING_DEPTH} on line {line_no}"),
+        ));
+    }
     let mut items = Vec::new();
     while *pos < lines.len() {
         let line = &lines[*pos];
@@ -399,13 +421,14 @@ fn parse_sequence_block(
         if rest.is_empty() {
             if *pos < lines.len() && lines[*pos].indent > expected_indent {
                 let child_indent = lines[*pos].indent;
-                let obj = parse_mapping_block(lines, raw_lines, pos, child_indent, location)?;
+                let obj =
+                    parse_mapping_block(lines, raw_lines, pos, child_indent, location, depth + 1)?;
                 items.push(SettingValue::Object(obj));
             } else {
                 items.push(SettingValue::Null);
             }
         } else {
-            items.push(parse_inline_value(rest, line_no, location)?);
+            items.push(parse_inline_value(rest, line_no, location, depth + 1)?);
         }
     }
     Ok(items)
@@ -581,7 +604,15 @@ fn parse_inline_value(
     raw: &str,
     line_no: usize,
     location: &'static str,
+    depth: usize,
 ) -> Result<SettingValue, SkillError> {
+    if depth > MAX_YAML_NESTING_DEPTH {
+        return Err(yaml_err(
+            location,
+            format!("YAML nesting depth <= {MAX_YAML_NESTING_DEPTH}"),
+            format!("YAML nesting depth exceeded {MAX_YAML_NESTING_DEPTH} on line {line_no}"),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(SettingValue::Null);
@@ -606,10 +637,10 @@ fn parse_inline_value(
         return Ok(SettingValue::String(s));
     }
     if trimmed.starts_with('[') {
-        return parse_flow_array(trimmed, line_no, location);
+        return parse_flow_array(trimmed, line_no, location, depth);
     }
     if trimmed.starts_with('{') {
-        return parse_flow_object(trimmed, line_no, location);
+        return parse_flow_object(trimmed, line_no, location, depth);
     }
 
     let clean = strip_inline_comment(trimmed).trim();
@@ -620,7 +651,15 @@ fn parse_flow_array(
     raw: &str,
     line_no: usize,
     location: &'static str,
+    depth: usize,
 ) -> Result<SettingValue, SkillError> {
+    if depth > MAX_YAML_NESTING_DEPTH {
+        return Err(yaml_err(
+            location,
+            format!("YAML nesting depth <= {MAX_YAML_NESTING_DEPTH}"),
+            format!("YAML nesting depth exceeded {MAX_YAML_NESTING_DEPTH} on line {line_no}"),
+        ));
+    }
     let clean = strip_inline_comment(raw).trim();
     let Some(inner) = clean.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
         return Err(yaml_err(
@@ -636,7 +675,7 @@ fn parse_flow_array(
     let parts = split_flow_items(inner, line_no, location)?;
     let mut out = Vec::with_capacity(parts.len());
     for part in parts {
-        out.push(parse_inline_value(part, line_no, location)?);
+        out.push(parse_inline_value(part, line_no, location, depth + 1)?);
     }
     Ok(SettingValue::Array(out))
 }
@@ -645,7 +684,15 @@ fn parse_flow_object(
     raw: &str,
     line_no: usize,
     location: &'static str,
+    depth: usize,
 ) -> Result<SettingValue, SkillError> {
+    if depth > MAX_YAML_NESTING_DEPTH {
+        return Err(yaml_err(
+            location,
+            format!("YAML nesting depth <= {MAX_YAML_NESTING_DEPTH}"),
+            format!("YAML nesting depth exceeded {MAX_YAML_NESTING_DEPTH} on line {line_no}"),
+        ));
+    }
     let clean = strip_inline_comment(raw).trim();
     let Some(inner) = clean.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
         return Err(yaml_err(
@@ -662,7 +709,14 @@ fn parse_flow_object(
     let mut map = BTreeMap::new();
     for part in parts {
         let (k, v_str) = split_key_value(part.trim(), line_no, location)?;
-        let val = parse_inline_value(v_str, line_no, location)?;
+        if map.contains_key(&k) {
+            return Err(yaml_err(
+                location,
+                format!("unique flow map key `{k}`"),
+                format!("duplicate key `{k}` in flow map on line {line_no}"),
+            ));
+        }
+        let val = parse_inline_value(v_str, line_no, location, depth + 1)?;
         map.insert(k, val);
     }
     Ok(SettingValue::Object(map))
@@ -843,14 +897,28 @@ fn parse_quoted_string(
                     b't' => out.push('\t'),
                     b'0' => out.push('\0'),
                     b'u' => {
-                        if i + 4 > bytes.len() {
+                        let hex_bytes = bytes.get(i..i + 4).ok_or_else(|| {
+                            yaml_err(
+                                location,
+                                "4 ASCII hex digits after \\u",
+                                format!("truncated \\u escape on line {line_no}"),
+                            )
+                        })?;
+                        if !hex_bytes.iter().all(u8::is_ascii_hexdigit) {
                             return Err(yaml_err(
                                 location,
-                                "4 hex digits after \\u",
-                                format!("truncated \\u escape on line {line_no}"),
+                                "4 ASCII hex digits after \\u",
+                                format!("invalid non-ASCII or non-hex \\u escape on line {line_no}"),
                             ));
                         }
-                        let code = u32::from_str_radix(&input[i..i + 4], 16).map_err(|_| {
+                        let hex_str = std::str::from_utf8(hex_bytes).map_err(|_| {
+                            yaml_err(
+                                location,
+                                "4 ASCII hex digits after \\u",
+                                format!("invalid UTF-8 in \\u escape on line {line_no}"),
+                            )
+                        })?;
+                        let code = u32::from_str_radix(hex_str, 16).map_err(|_| {
                             yaml_err(
                                 location,
                                 "valid hex in \\u escape",
@@ -983,5 +1051,51 @@ Run checks first.
             parse_skill_content("/p/SKILL.md", list_root).unwrap_err().as_str(),
             "SKILL_INVALID_DEFINITION"
         );
+    }
+
+    #[test]
+    fn advisory_a1_unicode_escape_non_ascii_returns_structured_error_without_panic() {
+        let non_ascii = "---\nname: demo\ndescription: \"\\u你好\"\n---\nbody\n";
+        let err = parse_skill_content("/p/SKILL.md", non_ascii).unwrap_err();
+        assert_eq!(err.as_str(), "SKILL_INVALID_DEFINITION");
+        assert!(err.found.contains("non-ASCII"));
+
+        let mixed = "---\nname: demo\ndescription: \"\\u00é\"\n---\nbody\n";
+        let err2 = parse_skill_content("/p/SKILL.md", mixed).unwrap_err();
+        assert_eq!(err2.as_str(), "SKILL_INVALID_DEFINITION");
+
+        let valid = "---\nname: demo\ndescription: \"ok \\u0041\"\n---\nbody\n";
+        let parsed = parse_skill_content("/p/SKILL.md", valid).unwrap();
+        assert_eq!(parsed.description, "ok A");
+    }
+
+    #[test]
+    fn advisory_a4_frontmatter_nesting_depth_and_flow_map_duplicate_keys_fail_closed() {
+        // Inline flow array exceeding nesting depth limit
+        let deep_flow = format!(
+            "---\nname: demo\ndescription: ok\nmetadata:\n  nested: {}1{}\n---\nbody\n",
+            "[".repeat(MAX_YAML_NESTING_DEPTH + 2),
+            "]".repeat(MAX_YAML_NESTING_DEPTH + 2),
+        );
+        let err = parse_skill_content("/p/SKILL.md", &deep_flow).unwrap_err();
+        assert_eq!(err.as_str(), "SKILL_INVALID_DEFINITION");
+        assert!(err.found.contains("nesting depth"));
+
+        // Block mapping exceeding nesting depth limit
+        let mut deep_block = String::from("---\nname: demo\ndescription: ok\nmetadata:\n");
+        for lvl in 1..=(MAX_YAML_NESTING_DEPTH + 2) {
+            let spaces = " ".repeat(lvl * 2);
+            deep_block.push_str(&format!("{spaces}k{lvl}:\n"));
+        }
+        deep_block.push_str(&format!("{}leaf: 1\n---\nbody\n", " ".repeat((MAX_YAML_NESTING_DEPTH + 3) * 2)));
+        let err_block = parse_skill_content("/p/SKILL.md", &deep_block).unwrap_err();
+        assert_eq!(err_block.as_str(), "SKILL_INVALID_DEFINITION");
+        assert!(err_block.found.contains("nesting depth"));
+
+        // Inline flow map duplicate key rejected fail-closed
+        let dup_flow = "---\nname: demo\ndescription: ok\nmetadata: {a: 1, a: 2}\n---\nbody\n";
+        let err_dup = parse_skill_content("/p/SKILL.md", dup_flow).unwrap_err();
+        assert_eq!(err_dup.as_str(), "SKILL_INVALID_DEFINITION");
+        assert!(err_dup.found.contains("duplicate key `a`"));
     }
 }

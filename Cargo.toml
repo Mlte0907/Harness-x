@@ -17,6 +17,8 @@ members = [
     "crates/harness-context",
     "crates/harness-skill",
     "crates/harness-web",
+    "crates/harness-subagent",
+    "crates/harness-team",
     "crates/harness-cli",
 ]
 

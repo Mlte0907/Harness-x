@@ -1,0 +1,12 @@
+[package]
+name = "harness-subagent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std subagent capability seam, manager/catalog/descriptor/control/lifecycle pure logic, and tool-subagent/tool-subagent-control pure logic for HarnessX."
+
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-caps = { path = "../harness-caps" }
+harness-core = { path = "../harness-core" }
+harness-settings = { path = "../harness-settings" }

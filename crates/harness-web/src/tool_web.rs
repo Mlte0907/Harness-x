@@ -327,10 +327,24 @@ pub fn html_to_readable_text(html: &str) -> String {
                 }
             }
 
+            let tag_closed = bytes.get(cursor.saturating_sub(1)) == Some(&b'>');
+            let self_closing = if tag_closed && cursor >= 2 {
+                let mut last = cursor - 2;
+                while last > name_start && bytes[last].is_ascii_whitespace() {
+                    last -= 1;
+                }
+                bytes.get(last) == Some(&b'/')
+            } else {
+                false
+            };
+
             if !closing && NON_VISIBLE_ELEMENTS.contains(&tag_name) {
-                let close_tag = format!("</{tag_name}");
-                if let Some(end_rel) = lower[cursor..].find(&close_tag) {
-                    let after_name = cursor + end_rel + close_tag.len();
+                if VOID_ELEMENTS.contains(&tag_name) || self_closing {
+                    pos = cursor;
+                    continue;
+                }
+                if let Some(end) = find_raw_text_end(&lower, tag_name, cursor) {
+                    let after_name = end + 2 + tag_name.len();
                     if let Some(gt) = lower[after_name..].find('>') {
                         pos = after_name + gt + 1;
                         continue;
@@ -1354,5 +1368,30 @@ mod tests {
             .unwrap();
         assert!(search_out.is_success());
         assert!(search_out.content()[0].contains("Result for rust"));
+    }
+
+    #[test]
+    fn advisory_a3_void_and_self_closing_non_visible_tags_preserve_following_text() {
+        // Void <embed> must not swallow following readable body text
+        let with_embed = "<p>Before embed</p><embed src=\"media.swf\" type=\"application/x-shockwave-flash\"><p>After embed</p>";
+        let text = html_to_readable_text(with_embed);
+        assert!(text.contains("Before embed"), "got: {text}");
+        assert!(text.contains("After embed"), "got: {text}");
+        assert!(!text.contains("media.swf"), "got: {text}");
+
+        // Self-closing non-visible tags (iframe / script / object) must not swallow following text
+        let with_self_closing = "<p>Intro</p><iframe src=\"https://evil.example\" /><script src=\"x.js\" /><p>Conclusion</p>";
+        let text2 = html_to_readable_text(with_self_closing);
+        assert!(text2.contains("Intro"), "got: {text2}");
+        assert!(text2.contains("Conclusion"), "got: {text2}");
+        assert!(!text2.contains("evil.example"), "got: {text2}");
+
+        // Regular non-visible paired tags still strip their inner content while keeping trailing text
+        let paired = "<p>Keep1</p><script>alert('bad')</script><style>.x{color:red}</style><p>Keep2</p>";
+        let text3 = html_to_readable_text(paired);
+        assert!(text3.contains("Keep1"));
+        assert!(text3.contains("Keep2"));
+        assert!(!text3.contains("alert"));
+        assert!(!text3.contains("color:red"));
     }
 }
