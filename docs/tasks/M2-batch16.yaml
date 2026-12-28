@@ -1,0 +1,43 @@
+# M2 第十六批 context/file-reference 纯逻辑 + batch15 Advisory 处置
+batch: M2-batch16
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "A1 登记延后: NFC/NFKC/全 case-folding 近似差异, 待 SQLite/FTS5 或折叠库接入 (依赖决策) 时补齐, 本批不引入新依赖"
+  - "A2 登记延后: 内存索引仅纯逻辑/契约测试, 生产持久化待 session-search-sqlite 活接线 (依赖决策)"
+  - "A3 维持现状登记: 倒置数值范围 fail-closed SESSION_SEARCH_INVALID_FILTER 为 M2-040 验收明定口径, 与上游 createdAt 不可能谓词 0 命中差异已在 lib.rs 登记, 不擅自改契约"
+  - "A4 登记跟踪: ClientPending 可观测性 (orchestrator 批) / CordisInspectRegistry 闭包差分测试 (evaluator 前) / Tier1 存量 Mutex poison expect 渐进, 本批新 crate 零 unwrap/expect/panic"
+remaining_after_batch:
+  - "file-reference-local 活接线 (真实 FS 遍历 list-workspace-entries/exec-host 读取/缓存失效/AbortSignal) 延后至 host 接线批"
+  - "session-search-sqlite 活接线 (SQLite/FTS5/zstd, 需新依赖决策) 延后"
+  - "extensions guard/sandbox/evaluator + fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁)"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖; 新 crate forbid(unsafe_code); caps=[] 默认; core 不改; 零直接 FS/Net/Process/Env IO (纯逻辑, 条目由调用方注入)"
+  - "路径正文不进 Debug 全文 (脱敏或仅长度); 错误结构化"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/context/file-reference/src/{types,grammar,index}.ts, file-reference-local/src/{search,index,list-workspace-entries}.ts, file-reference-local/tests/search.spec.ts, upstream/blood-guide/, crates/harness-session-search/src/lib.rs (风格)"
+cards:
+  - card_id: M2-041
+    title: "harness-file-reference 纯逻辑 (seam types + grammar + config + ranking + 内存索引)"
+    upstream_group: "packages/context/file-reference + file-reference-local (纯逻辑子集)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-file-reference
+    priority: P1
+    invariants: [1, 2, 4]
+    acceptance:
+      - "types: ActiveAtToken{prefix,query,quoted} / FileReferenceCandidate{path,kind:file|directory} / FILE_REFERENCE_PROMPT 原文常量 对照 types.ts+index.ts"
+      - "grammar: active_at_token (行首/空白后 @ 与 @\" 触发, 邮箱内 @ 不触发, 光标列越界/非字符边界/非 ASCII 不 panic, 引号未闭合) 与 format_file_mention (空白引号/目录尾斜杠引号保持开启/控制字符与引号拒绝 None/preserve_quote) 对照 grammar.ts + search.spec.ts 用例"
+      - "config: DEFAULT maxResults=20/maxEntries=50000/排除目录 15 项原文顺序; FileSearchConfig 校验 (正安全整数上限, 排除名非空 basename 无斜杠) fail-closed 结构化错误 对照 search.ts:17-61,117-127"
+      - "ranking: scoreCandidate 全档 (1000/900/700/500/300+subsequence, 目录+25, 空 query=0) / subsequenceScore gap / rankCandidates 排序 (分降序, 目录优先, 非空 query 路径长升序, 文本序) / visibleForGlobalQuery 隐藏段过滤 对照 search.ts:241-316"
+      - "内存索引: 注入条目构建 (maxEntries 上限截断/排除目录过滤), list(query): 空或含斜杠走目录作用域 (fragment 过滤, hidden 点开头), 裸 query 走全局 fuzzy+隐藏过滤, 反斜杠归一; invalidate 计数; close(self) 消费终结后查询返回空 (对照 dispose 后 []), declared_caps=[]"
+      - "边界: 空索引/超长 query 与路径上限/极小 maxResults/非 ASCII 与 CJK/checked 算术; 公开 API 不 panic; Debug 脱敏"
+      - "cargo test --workspace 全绿 (基线 591 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-fs-wiring, sandbox-implementation]
+    known_differences:
+      - "真实 FS 遍历 (list-workspace-entries)/exec-host 读取/异步缓存与后台刷新/AbortSignal 活接线延后; 本批同步纯逻辑+注入条目内存索引, invalidate 仅计数标记"
+      - "JS 字符串 UTF-16 索引 vs Rust 字节/char 索引: cursor_col 按 char 列解释并登记差异, 非边界不 panic"
+review_record:
+  author: "agy (2026-12-28 非交互派发, 自报 604 测试)"
+  claude_self_check: "通过: 独立重跑 cargo test --workspace 604全绿 (基线591,+13), -D warnings 零警告, 新 crate 零 unwrap/expect/panic/unsafe/直接IO, 出处标注齐"
+  gemini_rereview: "Approve 0阻塞 (gemini-3-flash-preview; 最高档 gemini-3.1-pro-preview 429降flash并标注, 本批非P0/sandbox)"

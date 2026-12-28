@@ -1,0 +1,9 @@
+[package]
+name = "harness-file-reference"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std @file reference seam types, token grammar, search config, fuzzy ranking, and in-memory index for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
