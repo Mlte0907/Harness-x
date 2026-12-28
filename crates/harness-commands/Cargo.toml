@@ -1,0 +1,11 @@
+[package]
+name = "harness-commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek human slash-command identities, descriptors, builtin aliases, scoped registry, attachment admission, and lifecycle execution decision logic for HarnessX."
+
+[dependencies]
+harness-attachment = { path = "../harness-attachment" }
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }

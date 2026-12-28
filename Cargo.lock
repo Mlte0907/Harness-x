@@ -80,6 +80,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-action-cards"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-agent-instructions"
 version = "0.1.0"
 dependencies = [
@@ -113,6 +121,15 @@ dependencies = [
  "harness-log",
  "harness-settings",
  "harness-transport",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-commands"
+version = "0.1.0"
+dependencies = [
+ "harness-attachment",
+ "harness-caps",
  "harness-types",
 ]
 
@@ -399,6 +416,14 @@ dependencies = [
 [[package]]
 name = "harness-types"
 version = "0.1.0"
+
+[[package]]
+name = "harness-user-questions"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
 
 [[package]]
 name = "harness-web"

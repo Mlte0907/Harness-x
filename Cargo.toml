@@ -39,6 +39,9 @@ members = [
     "crates/harness-dev-context",
     "crates/harness-attachment",
     "crates/harness-spill",
+    "crates/harness-commands",
+    "crates/harness-action-cards",
+    "crates/harness-user-questions",
     "crates/harness-cli",
 ]
 

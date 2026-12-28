@@ -1,0 +1,10 @@
+[package]
+name = "harness-action-cards"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek action-card types, fenced block extraction, bounded JSON parsing, session projection fold, status notice formatting, and user-action decision logic for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }

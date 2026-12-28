@@ -1,0 +1,10 @@
+[package]
+name = "harness-user-questions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek user-questions vocabulary, intent/answer validation, session projection fold, blocking deadline state machine, foreground timed-wait claims, and queued late-reply tracking for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }

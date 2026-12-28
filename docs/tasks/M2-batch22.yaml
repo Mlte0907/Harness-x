@@ -1,0 +1,57 @@
+# M2 第二十二批 interaction 纯逻辑 (commands/action-cards/user-questions) + batch21 Advisory 处置
+batch: M2-batch22
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch21 复审附件 harness-x-m2-batch21-review.md 本地未找到 (muse-mail 附件仅至 batch7), 不编造内容: 2 条 Advisory 原文待附件到位后核实处置, 本批登记延后"
+  - "本批采纳: AGENTS.md 状态行 batch21 标已复审放行 (复审 APPROVE 0 Blocking) + batch22; 其余延后项 (attachment-local/spill-local 活接线, P0 extensions guard/sandbox/evaluator, fs-sandbox, 公共有界 JSON 下沉, 存量 poison expect) 维持跟踪"
+remaining_after_batch:
+  - "interaction 活接线 (Cordis 服务注册/事件/会话日志落盘/计时器/用户界面投递) 延后至 host 接线批"
+  - "interaction 其余包 permission-presets/user-approval/tool-ask-user 后续批 (permission-presets 已有 harness-caps 部分覆盖, 对照登记差异)"
+  - "extensions guard/sandbox/evaluator + fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁)"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖; 新 crate forbid(unsafe_code); caps=[] 默认; core 不改; 零直接 FS/Net/Process/Env/Clock IO (纯逻辑, 时间/内容/回调由调用方注入)"
+  - "用户输入/问题/答案/卡片字段全文不进 Debug (脱敏或仅长度); 错误结构化五字段; fail-closed"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/interaction/commands/src/*.ts 与 tests, action-cards/src/*.ts 与 tests, user-questions/src/*.ts 与 tests, upstream/blood-guide/, crates/harness-spill/src/lib.rs (风格)"
+cards:
+  - card_id: M2-053
+    title: "harness-commands 纯逻辑 (brand/types/builtin/registry 决策)"
+    upstream_group: "packages/interaction/commands (纯逻辑子集, Cordis 活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-commands
+    priority: P1
+    invariants: [1, 2]
+    acceptance:
+      - "对照 brand/types/builtin/index 移植: 命令标识品牌类型、描述符/结果/执行形状、内置命令表、注册/冲突/查找/解析纯逻辑 (执行回调由调用方注入)"
+      - "边界: 空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+  - card_id: M2-054
+    title: "harness-action-cards 纯逻辑 (types/fence/projection/决策)"
+    upstream_group: "packages/interaction/action-cards (纯逻辑子集, 活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-action-cards
+    priority: P1
+    invariants: [1, 2]
+    acceptance:
+      - "对照 types/fence/projection/index 移植: 卡片提案/决策/视图/结果形状、fence 解析 (深度/字节上限)、投影纯逻辑"
+      - "边界: 空/超长/非 ASCII/checked/嵌套深度上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+  - card_id: M2-055
+    title: "harness-user-questions 纯逻辑 (types/projection/deadline/timed-wait 决策)"
+    upstream_group: "packages/interaction/user-questions (纯逻辑子集, 计时器/投递活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-user-questions
+    priority: P1
+    invariants: [1, 2]
+    acceptance:
+      - "对照 types/projection/question-deadline/timed-wait/index 移植: 问题/选项/答案形状、待答/已结状态机、投影、截止与超时决策纯逻辑 (时钟注入, 不读系统时间)"
+      - "边界: 空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+      - "cargo test --workspace 全绿 (基线 680 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-wiring, sandbox-implementation]
+known_differences:
+  - "Cordis 服务/事件/会话日志/计时器/UI 投递活接线延后 host 批; permission-presets/user-approval/tool-ask-user 未在本批"
+review_record:
+  author: "agy (2026-12-28 非交互派发, 主人 17:52 授权延续)"
+  claude_self_check: "通过: 独立重跑 700全绿 (680+20), -D warnings 零警告, 生产代码零 unwrap/expect/panic/直接IO (grep 核实, unwrap 仅测试), caps=[] 三 crate"
+  gemini_rereview: "Approve 0阻塞/4 Advisory (gemini-3-flash-preview; 最高档 gemini-3.1-pro-preview 与 gemini-pro-latest 均 429 降 flash 并标注, 本批非P0/sandbox)"
+  advisory_batch22: "A1 有界 JSON 下沉 harness-types 维持跟踪 (既有延后项); A2 Debug 手工脱敏新增字段须同步 fmt 登记; A3 abort 终态/迟到结果拒绝在 host 活接线批落实 (本批同步纯逻辑无迟到状态, 已核实); A4 batch21 Advisory 原文到位后与 interaction session append 交叉核对"
