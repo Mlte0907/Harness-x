@@ -1,0 +1,74 @@
+# M2 第三十一批 session-query/account 纯逻辑 + batch30 Advisory 处置
+batch: M2-batch31
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch30 复审 (Muse 邮箱 2026-12-28 邮件正文, 附件 harness-x-m2-batch30-review.md, APPROVE 0 Blocking/2 Advisory) A1: host 批明确 M1.5 harness-storage 与 harness-storage-domain 收敛/迁移方案 + storage-json 键序与 storage-sqlite user_version 迁移/错误路径跨后端契约测试 -> 登记 host 活接线批, 本批纯逻辑不处置"
+  - "batch30 A2: host 批 office-kit 真实转换进程与 tool-document Cordis 注册时补超限/截断/伪造签名端到端测试; 后续按领域拆分 harness-document/harness-storage-domain 单文件 -> 登记 host 批/后续扩展, 本批不拆存量文件"
+  - "本批采纳: AGENTS.md 状态行 batch31 同步"
+remaining_after_batch:
+  - "session-query corpus/observation/tracing 活接线、session-query-sqlite 执行体、session-log-export archive/zip 与 Cordis 路由、tool-session-list Cordis 注册延后 host 批"
+  - "account index 服务本体/凭据存储/网络请求、deepseek-auth Cordis 服务、chat-import archive/importer/upload 活接线延后 host 批; sandbox 本体仍等 Gemini 最高档"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖 (可依赖 workspace 内 harness-caps/harness-types); 新 crate forbid(unsafe_code); caps=[] 默认; 零直接 FS/Net/Process/Env/Clock IO (字节/文本/计数注入)"
+  - "路径/body/record/凭据值不进 Debug 全文 (仅长度/计数); 错误结构化五字段或稳定 code 枚举; fail-closed; 凭据/token 只做形状校验不存储不回显"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/session-query/session-query/src/{types,config,cursor,filters,extraction,documents,list-metadata,sources}.ts, upstream/dsh/packages/session-query/session-query-sqlite/src/{query,schema}.ts, upstream/dsh/packages/session-query/tool-session-list/src/list.ts, upstream/dsh/packages/session-query/session-log-export/src/{markdown,routes}.ts, upstream/dsh/packages/account/deepseek-account/src/{types,protocol,details,notifications,client-metadata,client-identity,chat-history,logout}.ts, upstream/dsh/packages/account/deepseek-auth/src/{types,index}.ts, upstream/dsh/packages/account/deepseek-chat-import/src/{format,types,protocol}.ts, upstream/blood-guide/, crates/harness-storage-domain/src/lib.rs (风格)"
+cards:
+  - card_id: M2-075
+    title: "harness-session-query 纯逻辑 (词表/错误码/过滤谓词/文本提取投影/list-metadata fold/headers 兼容/sqlite query 归一化与 SQL 谓词/snippet/markdown 导出投影/分页)"
+    upstream_group: "packages/session-query (session-query + session-query-sqlite query/schema + tool-session-list + session-log-export markdown/routes 纯逻辑子集, corpus/observation/tracing/archive/Cordis 活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-session-query
+    priority: P2
+    invariants: [2, 3]
+    acceptance:
+      - "常量 SESSION_QUERY_READ_WINDOW_MAX=50/PERSISTED_INSPECT_CONCURRENCY=4/PREPARED_SESSION_CACHE_SIZE=5 (config.ts); SessionQueryErrorCode 十七值词表 as_str 往返"
+      - "SessionEventSurface current/shadowed/log-only、SessionAvailability live/persisted、formatStatus current/migration-required 词表 (types.ts)"
+      - "SessionSearchCursor 品牌: 非空有界构造, Debug 脱敏仅长度 (cursor.ts)"
+      - "filter 谓词: session id/cwd/created-at/parent/availability 与 event seq/time/type/surface/text, AND/OR 语义, range 有限校验 from<=to (filters.ts); 数量上限"
+      - "compileSessionTextFilter 语义: trim 空拒绝, 空白分词, 字面量大小写不敏感空白灵活匹配 (filters.ts compileSessionTextFilter), 不引入 regex 依赖"
+      - "extractSessionEventText: user/assistant/tool-call/tool-result/todo/turn-end(error/aborted/max-tokens/interrupted) 文本投影, 结构事件与 reasoning/未知块为空, join trim+换行 (extraction.ts); 注入式事件形状, 计数/字节上限"
+      - "documents 投影: surface 分类注入 (current/shadowed 集合) 后 records/search documents, 空文本省略 (documents.ts); list-metadata fold: blank/lastPromptAt 状态机 stateVersion=1 key=sessionListMetadata (list-metadata.ts)"
+      - "assertSessionHeadersCompatible: id/createdAt/cwd/parentSession/isSeeded/delegationDepth(缺省0) 全等否则 SESSION_QUERY_SOURCE_CONFLICT (sources.ts)"
+      - "sqlite query: FTS 标记/限额常量 (32766/14/MAX_SAFE-1), binding/predicate 上限拒绝, normalizeQuery trim/空白折叠/NUL 拒绝/sanitize, quoteFtsData 双引号转义, sanitizeFtsText NUL 与标记转 U+FFFD (query.ts)"
+      - "normalizeLimit: 缺省/1..=min(max,SQLITE_MAX_PAGE_LIMIT) 安全整数; buildSessionWhere/buildEventWhere 参数化 SQL 与 bindings 顺序 (空列表 0、nullable IS NULL、availability 去重、range CAST) (query.ts)"
+      - "requestFingerprint: scope sessions/events 确定性 JSON, canonicalFilters 值排序与 clause 排序 (query.ts); makeSnippet 标记剥离/空白归一/省略号窗口 maxChars codepoint 语义 (query.ts)"
+      - "sqlite schema 常量: SCHEMA_VERSION=8, APPLICATION_ID=0x44534851, JournalMode 四值, DERIVED_USER_TABLES 八表校验决策 (foreign/unknown/reset), quoteIdentifier 双引号转义 (schema.ts)"
+      - "tool-session-list resolvePage: DEFAULT 20/MAX 100, limit 1..=100, offset 非负安全整数; 排序 updatedAt desc + session_id asc 与分页切片纯函数 (list.ts)"
+      - "session-log-export routes 常量四值 (routes.ts); markdown 纯投影子集: normalizedTitle/Untitled、quote、fenced 最长反引号+1、trimBlankEdgeLines、closeUnfinishedFence、escapeWrapperTags details/summary、labelName/image/file 标签、jsonArguments 有界解析回退原文 (markdown.ts); 事件级 formatSessionMarkdown 注入形状实现或登记差异"
+      - "边界: 空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+  - card_id: M2-076
+    title: "harness-account 纯逻辑 (词表/origin 与 browser URL 校验/headers 校验/信封决策/profile 与 wallet 投影/notifications 投影/chat-history 业务码/client headers 与 cookie 合并/auth 候选顺序与 destination 绑定/chat-import format 与失败词表)"
+    upstream_group: "packages/account (deepseek-account + deepseek-auth + deepseek-chat-import format/types/protocol 纯逻辑子集, 服务本体/凭据/网络/archive/importer 活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-account
+    priority: P2
+    invariants: [2, 3]
+    acceptance:
+      - "词表: SignInErrorCode 五值/SignInAttempt phase 八值/AccountView status 二值/AccountUpdate type 二值/Currency CNY/USD/notification event 三值/action style 与 target/chat-history outcome 与 status (deepseek-account/types.ts)"
+      - "品牌 SignInAttemptId/AccountUserId/AccountNotificationId: 非空有界, Debug 脱敏仅长度 (types.ts)"
+      - "ACCOUNT_TOKEN_HEADER=x-dsh-auth-token; platformOrigin: HTTPS 或显式 loopback HTTP, 拒 credentials/path/search/hash, field 命名 (protocol.ts platformOrigin); loginOrigin: loopback HTTP 显式非零端口 (protocol.ts loginOrigin)"
+      - "browserUrl: origin/path 精确匹配, 拒 credentials/hash, rewriteOrigin 仅 HTTPS 映射 (protocol.ts browserUrl); URL 解析纯 std 实现有界, 不回显完整 URL 于 Debug/错误"
+      - "platformHeaders: 保留头 authorization/token/host/content-length/transfer-encoding/connection/content-type 与重复 (大小写不敏感) 拒绝, header 名/值形状校验 (protocol.ts platformHeaders); 数量/字节上限"
+      - "信封决策: code=0+biz_code int+biz_data 形状, 401/code 40003 且带 token 头判 expired/unauthorized, biz_code 非零 business 模式透传否则 protocol, body 65536 上限常量 (protocol.ts platformAnswer); initialization/exchange 形状校验 (authorize_id 非空/expires_in 正数/token 可见 ASCII 形状只校验不存储) (protocol.ts)"
+      - "details 投影: profile id/avatar/name/contact 回退链 (mobile>mobile_number>email, 空串回退 null), decimal 钱包正则语义 (省略整数/小数部分与指数), currency 词表 (details.ts); 注入 JsonValue 解析有界"
+      - "notifications 投影: action/target 形状, next_poll_after 正数且 <=2147483647/1000, 畸形条目跳过计数, content id 必须匹配, acked bool (notifications.ts); ISO datetime 形状校验有界"
+      - "chat-history: EXPORT_OUTCOMES 0/1/2、DOWNLOAD_OUTCOMES 1/2/3、UNFINISHED INIT/PENDING/FAILED 映射, FINISHED exported_at 秒转毫秒 checked, download URL fetchable HTTPS/loopback 规则 (chat-history.ts)"
+      - "client headers: desktopClientHeaders darwin/win32/linux/null, clientIdentityHeaders web 缺省, platformWireLocale zh->zh_CN 否则 en_US, platformClientHeaders 五头 bundle-id 空, mergePlatformCookies 同名覆盖保序 separator<1 跳过 (client-identity.ts, client-metadata.ts)"
+      - "logout retry 纯决策: attempt 0..=maxRetries, delay=delayMs*2^(attempt-1) checked 有界 (logout.ts)"
+      - "auth 词表 DeepSeekAuthKind/Billing/ApiKeyHeader/DeepSeekAuthErrorCode 三值, OFFICIAL_BASE_URL, order: 非 auto 单 kind; auto+account 路由 [account,api-key], api-key 路由 [api-key], 其他 [api-key,account]; accepts 过滤 (deepseek-auth/types.ts,index.ts order/candidates)"
+      - "auth destination 绑定: path 拼 deployment origin; absolute URL 须同 origin 且无 credentials 否则该 kind 不服务; unconnected api-key 官方 base, account env base 校验 HTTP(S) 无 credentials (index.ts candidate/unconnected, env 值注入不读 Env); unusableKey 诊断文案 empty/illegalCharacters 不含 key (index.ts unusableKey)"
+      - "chat-import: SUPPORTED_EXPORT_FORMAT_VERSION=3, manifest/index/session/message/fragment 已知类型十二值词表, parseExportTime 非负安全整数毫秒语义 (RFC3339 UTC 形状有界解析), failure reason 十五值 (上游 types.ts 实数, 任务卡初稿误记十四), route 常量四值 (deepseek-chat-import/format.ts,types.ts,protocol.ts)"
+      - "边界: 空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏 (token/url/contact 不全文); declared_caps=[]"
+      - "cargo test --workspace 全绿 (基线 864 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-wiring, sandbox-implementation]
+known_differences:
+  - "session-query corpus/observation/tracing/index 服务、sqlite 执行体与 FTS 查询、log-export archive/zip 与 client、tool-session-list Cordis 注册延后 host 批; 本批只移植纯校验/词表/投影/归一化决策"
+  - "account index 服务本体/凭据存储/网络请求、auth Cordis 服务与凭据读取、chat-import archive/conversation/importer/upload/staged-archive 活接线延后 host 批; 本批只移植纯校验/词表/投影/候选顺序决策, token 只做形状校验不存储"
+review_record:
+  author: "agy"
+  claude_review: "独立重跑 RUSTFLAGS=-D warnings cargo test --workspace 897 全绿 (864+33: session-query 18/account 15), 62 crates, 零警告; 生产零 panic/IO (unwrap 仅测试), caps=[], Debug 脱敏, 出处行号抽查属实; chat-import failure reason 上游实为 15 值已修正任务卡"
+  gemini_review: "gemini-3.1-pro-preview 429, 降 gemini-3-flash-preview (非 P0/sandbox 可降档, 已标注): APPROVE 0 Blocking / 4 Advisory (FTS tokenizer/offset 对齐、fingerprint codepoint vs localeCompare、65536 body cap 与 host 限额对齐、chat-import 15 failure reason host 覆盖, 均登记 host 批)"
+  status: "已复审放行, 待推送 main (snapshot 批准卡)"

@@ -60,6 +60,8 @@ members = [
     "crates/harness-otel",
     "crates/harness-document",
     "crates/harness-storage-domain",
+    "crates/harness-session-query",
+    "crates/harness-account",
     "crates/harness-cli",
 ]
 

@@ -1,0 +1,10 @@
+[package]
+name = "harness-session-query"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek session-query, session-query-sqlite query/schema, tool-session-list, and session-log-export markdown/routes pure logic for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }

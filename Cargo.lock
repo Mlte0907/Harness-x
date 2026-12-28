@@ -80,6 +80,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-account"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-action-cards"
 version = "0.1.0"
 dependencies = [
@@ -358,6 +366,14 @@ version = "0.1.0"
 dependencies = [
  "harness-caps",
  "harness-core",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-session-query"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
  "harness-types",
 ]
 
