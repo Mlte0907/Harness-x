@@ -1,0 +1,11 @@
+[package]
+name = "harness-storage-json"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-filesystem atomic JSON storage backend (single layout) for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-storage-domain = { path = "../harness-storage-domain" }
+harness-types = { path = "../harness-types" }

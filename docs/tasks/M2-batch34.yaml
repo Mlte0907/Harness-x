@@ -1,0 +1,59 @@
+# M2 第三十四批 host 活接线首批 (storage-json single + anonymous-user-id 落盘) + batch33 Advisory 处置
+batch: M2-batch34
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch33 复审 (Muse 邮箱 2026-12-28 邮件 id 1499913656544063, 附件 harness-x-m2-batch33-review.md, APPROVE 0 Blocking/2 Advisory) A1: composition !!js 真实 evaluator 须沙箱隔离/禁 IO 全局副作用/步数超时上限 -> 登记 extensions evaluator 批 (等 Gemini 最高档, 与 sandbox 同级), 本批不接"
+  - "batch33 A2: settings-form 接 Forms/configEditor 时补并发过期 revision SETTINGS_CONFLICT/volatile 路径穿透/legacy 迁移回滚集成测试 -> 登记 settings host 批, 本批不接"
+  - "本批采纳: AGENTS.md 状态行 batch33 标已复审放行 + batch34 同步; host 首批只选无密钥/可临时目录验证的已登记延后项 (batch30 storage-json atomic/single-unit, batch27 anonymous-user-id 持久化)"
+remaining_after_batch:
+  - "storage-json per-record 布局、storage hub/domain Cordis 注册、settings Forms、credentials-local 落盘 (含 batch32 A1 权限/锁/flat 迁移集成回归)、session-search sqlite、!!js evaluator/sandbox (等最高档) 延后后续 host 批"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长/畸形文件边界测试); checked 算术; 数量/字节上限防 DoS; 读文件先 stat 限大小再读, 超限 fail-closed 不全量载入"
+  - "纯 std 零新第三方依赖 (可依赖 workspace 内 harness-types/harness-caps/harness-storage-domain/harness-anonymous-user-id); 新 crate forbid(unsafe_code)"
+  - "host 活接线 crate 是 IO 边界: declared_caps()=[Cap::Fs] (anonymous 另含 Cap::Random 仅当默认生成器; 注入生成器路径不取随机), 不得声称 caps=[]; core 纯逻辑 crate 不动"
+  - "路径安全: root/home 由调用方显式注入 (无 cwd/env 默认散落); unit 名经 validate_unit_descriptor 校验后才拼路径 (防 ../ 逃逸); 目标为符号链接时 rename 替换链接本身不跟随写穿; tmp 文件同目录 O_EXCL 创建 0o600, 失败清理 tmp"
+  - "凭据/密钥不涉及本批; record/global 值与 id 不进 Debug/错误全文 (仅长度/计数/kind); 错误结构化 code 枚举; fail-closed, 写失败内存回滚"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/storage/storage-json/src/{atomic,single-unit,index,format}.ts, upstream/dsh/packages/identity/anonymous-user-id/src/index.ts, upstream/blood-guide/, crates/harness-storage-domain/src/lib.rs (serialize/parse/KvUnitDescriptor/UnitState 签名), crates/harness-anonymous-user-id/src/lib.rs (parse_persisted_id/resolve 决策), crates/harness-fs/src/local.rs (既有原子写风格, 只参考不复制大段)"
+cards:
+  - card_id: M2-081
+    title: "harness-storage-json 活接线 (writeAtomic + single 布局 KvUnit 落盘/回滚/close 消费)"
+    upstream_group: "packages/storage/storage-json (atomic.ts + single-unit.ts + index.ts backend 子集; per-record/Cordis 注册延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-storage-json
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "write_atomic(path,data): 同目录 tmp `.<uuid/唯一名>.tmp` O_EXCL 0o600 创建, 写全+sync 后 rename 覆盖, POSIX fsync 父目录 (atomic.ts:18-51); 任一步失败清理 tmp 且原文件不变; data 字节上限; path 父目录缺失 fail-closed 不自动建 (建 root 是 backend 职责)"
+      - "JsonStorageBackend::new(root): root 显式注入无默认 (index.ts:24-35); open(descriptor): validate, layout=per-record 明确拒绝登记延后 (不静默当 single), 同名 unit 重复 open 拒绝 (index.ts:49-62), mkdir root recursive 0o700 (index.ts:65-76); close(self) 消费型终结其后 open 不可能 (typestate, 差异登记: 上游 closed 标志+异步 drain, 本批同步 API)"
+      - "open_single: 文件 <root>/<name>.json 缺失=空 unit 且不落盘 (single-unit.ts:26-44 延迟物化), 存在则限大小读+parse (复用 harness-storage-domain::parse), 畸形/version-mismatch fail-closed 不覆盖原文件; state.version 盖 descriptor.version (single-unit.ts:45-46)"
+      - "load_all/put_record/delete_record(s)/set_global: 未声明 table 拒绝, has_global=false set_global 拒绝 (single-unit.ts:69-133); 每次变更整 unit 原子 publish (serialize 复用 domain); publish 失败内存回滚到变更前 (put 新键删/旧键还原, delete 批量全还原, global 还原); delete 不存在键 no-op 不 publish; key 字节上限/记录总数上限"
+      - "close(self) 消费 unit 并释放 backend open 槽 (onClose 语义 single-unit.ts:136-148/index.ts:71, 同步版差异登记); 关闭后同名可再 open 且读到已落盘数据 (集成测试临时目录)"
+      - "集成测试: 往返 put->close->reopen 读回; 首次 open 不建文件、首写后文件存在且权限 0o600 (unix); 畸形文件 open 失败原文件字节不变; publish 失败回滚 (只读目录或注入失败路径); 符号链接目标不写穿; 重复 open 拒绝; per-record 拒绝; 超大文件 open 拒绝"
+      - "边界空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[Cap::Fs]"
+  - card_id: M2-082
+    title: "harness-identity-local 活接线 (anonymous-user-id 文件持久化 get-or-create)"
+    upstream_group: "packages/identity/anonymous-user-id (index.ts 文件 IO 子集; DSH_HOME 解析/Cordis 延后, home 显式注入)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-identity-local
+    priority: P2
+    invariants: [2, 3]
+    acceptance:
+      - "文件 <home>/.anonymous-user-id 裸 UUID 一行 (index.ts:18-20); home 显式注入, 不读 env 不用 cwd (差异登记: 上游 resolveDshHome(env) 延后 host 装配批)"
+      - "get_or_create(home, generate 注入): 已有合法持久化 id 直接采用不调用 generate (index.ts:50-56,73-75 复用 harness-anonymous-user-id::parse_persisted_id); 缺失/损坏则 generate (生成值须 is_valid_uuid 校验, 非法 fail-closed 不落盘), mkdir home recursive, O_EXCL (wx) 写 `<id>\\n` (index.ts:76-82)"
+      - "O_EXCL 冲突 (并发赢家或预存损坏文件): 重读, 合法则采用赢家 id, 损坏则覆盖写自生成 id (index.ts:83-99); 写失败 (只读 home) best-effort 返回内存 id 不报错 (index.ts:92-99), 但生成值非法仍报错"
+      - "读文件限大小 (id 行上限, 超大视为损坏走重建路径不全量载入); 进程内 memo 按 home 路径缓存 (index.ts:30-31,68-70) 以显式 cache 结构注入而非全局静态 (差异登记: 可测/无全局状态, 语义同: 同 home 第二次不重读文件)"
+      - "集成测试临时目录: 首创落盘格式/二次采用不生成/损坏文件重建/预存合法采用/只读 home best-effort (unix 权限, root 环境跳过标注)/生成非法拒绝/memo 命中删文件仍返回缓存"
+      - "边界空/超长/非 ASCII; 公开 API 不 panic; Debug 不回显完整 id (仅长度); declared_caps=[Cap::Fs] (生成器注入, 默认随机生成器若提供则另标 Cap::Random 并用 std 注入源说明, 不自创 RNG 算法冒充 crypto)"
+      - "cargo test --workspace 全绿 (基线 934 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, sandbox-implementation, js-evaluator, env-or-cwd-defaults, credential-plaintext]
+known_differences:
+  - "同步 API (上游 async/Promise + inFlight drain); close(self) typestate 消费替代 closed 标志; 并发 open 竞态由 &mut backend 借用排除, 不模拟 opening promise 槽"
+  - "per-record 布局、Cordis 注册 (apply/inject)、DSH_HOME 解析延后; root/home 显式注入"
+  - "tmp 唯一名不用 crypto UUID 时须用 pid+原子计数器组合 (不读时钟, 与 declared_caps=[Cap::Fs] 一致)并 O_EXCL 重试有界, 不声称随机性; anonymous 默认生成器不自创 RNG, 生成器注入"
+review_record:
+  author: "agy"
+  claude_review: "独立重跑 RUSTFLAGS=-D warnings cargo test --workspace 952 全绿 (934+18), 68 crates, 零警告; 小修 tmp 命名去 SystemTime 与 declared_caps=[Cap::Fs] 一致; 生产零 panic (unwrap 仅测试)"
+  gemini_review: "gemini-3.1-pro-preview 429, 降 gemini-3-flash-preview (非 P0/sandbox 可降档, 已标注): APPROVE 0 Blocking / Advisory 登记 (Windows 目录 flush 等效、rename TOCTOU lstat、memo 淘汰策略均后续 host 批)"
+  status: "待推送 main (snapshot 批准卡)"

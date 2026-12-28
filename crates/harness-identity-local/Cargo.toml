@@ -1,0 +1,11 @@
+[package]
+name = "harness-identity-local"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-filesystem persistence for anonymous-user-id (.anonymous-user-id) in HarnessX."
+
+[dependencies]
+harness-anonymous-user-id = { path = "../harness-anonymous-user-id" }
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }

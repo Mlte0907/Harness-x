@@ -297,6 +297,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-identity-local"
+version = "0.1.0"
+dependencies = [
+ "harness-anonymous-user-id",
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-jobs"
 version = "0.1.0"
 dependencies = [
@@ -493,6 +502,15 @@ name = "harness-storage-domain"
 version = "0.1.0"
 dependencies = [
  "harness-caps",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-storage-json"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-storage-domain",
  "harness-types",
 ]
 
