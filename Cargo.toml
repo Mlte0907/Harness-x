@@ -28,6 +28,8 @@ members = [
     "crates/harness-extensions",
     "crates/harness-session-search",
     "crates/harness-file-reference",
+    "crates/harness-agent-instructions",
+    "crates/harness-latest-reminder",
     "crates/harness-cli",
 ]
 

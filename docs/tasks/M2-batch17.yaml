@@ -1,0 +1,46 @@
+# M2 第十七批 context agent-instructions/latest-reminder 纯逻辑 + batch16 Advisory 处置
+batch: M2-batch17
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "A1 登记维持: cursor_col/长度排序按 Unicode scalar 计数, 与 JS UTF-16 增补平面差 1 单位, 已在 harness-file-reference lib.rs 登记, 本批不改契约"
+  - "A2 登记延后: file-reference 真实 FS 遍历/symlink 边界/异步缓存/AbortSignal 至 host 接线批, 接线复用 harness-fs 受限根校验"
+  - "A3 本批采纳: AGENTS.md 状态行更新 batch16 已复审放行 + batch17; extensions guard/sandbox/evaluator 与 Tier1 poison expect 维持排期"
+remaining_after_batch:
+  - "agent-instructions 活接线 (真实 FS 发现/读取 AGENTS.md/CLAUDE.md/exec-host/watch 失效) 延后至 host 接线批"
+  - "latest-reminder 活接线 (per-turn 注入/orchestrator) 延后"
+  - "extensions guard/sandbox/evaluator + fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁)"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖; 新 crate forbid(unsafe_code); caps=[] 默认; core 不改; 零直接 FS/Net/Process/Env IO (纯逻辑, 内容由调用方注入)"
+  - "指令正文/路径不进 Debug 全文 (脱敏或仅长度); 错误结构化"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/context/agent-instructions/src/{config,digest,files,render,snapshot,state,index}.ts, latest-reminder/src/{index,reminder}.ts, 两包 tests, upstream/blood-guide/, crates/harness-file-reference/src/lib.rs (风格)"
+cards:
+  - card_id: M2-042
+    title: "harness-agent-instructions 纯逻辑 (config/digest/render/snapshot/state 子集)"
+    upstream_group: "packages/context/agent-instructions (纯逻辑子集)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-agent-instructions
+    priority: P1
+    invariants: [1, 2, 4]
+    acceptance:
+      - "对照 config/digest/files/render/snapshot/state 移植纯逻辑: 配置校验 fail-closed, 指令文件发现规则 (文件名/优先级/作用域) 纯判定, digest, render 拼装与截断预算, snapshot/state 折叠; 活 FS 读取延后登记"
+      - "边界: 空/超长正文上限/非 ASCII 与 CJK/checked 算术/嵌套深度上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]; close(self) 消费终结如适用"
+  - card_id: M2-043
+    title: "harness-latest-reminder 纯逻辑 (reminder 格式化)"
+    upstream_group: "packages/context/latest-reminder (纯逻辑子集)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-latest-reminder
+    priority: P1
+    invariants: [1, 2]
+    acceptance:
+      - "对照 reminder.ts/index.ts 移植 reminder 格式化纯逻辑与校验, per-turn 注入活接线延后登记"
+      - "边界同上; cargo test --workspace 全绿 (基线 604 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-fs-wiring, sandbox-implementation]
+known_differences:
+  - "活接线延后 host 批; 纯 std 时区覆盖常见 IANA/DST, 完整 tzdb 注入 resolver; 碰撞前缀统一 ./"
+review_record:
+  author: "agy (2026-12-28 非交互派发, 自报 623 测试)"
+  claude_self_check: "通过: 独立重跑 623全绿 (604+19), -D warnings 零警告, 新 crate 生产代码零 unwrap/expect/panic/unsafe/直接IO"
+  gemini_rereview: "Approve 0阻塞 (gemini-3-flash-preview; 最高档 429降flash并标注, 本批非P0/sandbox)"

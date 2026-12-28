@@ -1,0 +1,9 @@
+[package]
+name = "harness-latest-reminder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek latest-reminder language selection, date/weekday formatting, config validation, and system-reminder framing for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }

@@ -1,0 +1,9 @@
+[package]
+name = "harness-agent-instructions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std agent-instructions config, SHA-1 digest, discovery/dedup rules, bounded rendering, snapshot, and state folding for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
