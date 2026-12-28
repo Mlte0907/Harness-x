@@ -37,6 +37,8 @@ members = [
     "crates/harness-lsp",
     "crates/harness-session-reference",
     "crates/harness-dev-context",
+    "crates/harness-attachment",
+    "crates/harness-spill",
     "crates/harness-cli",
 ]
 

@@ -87,6 +87,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-attachment"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-caps"
 version = "0.1.0"
 dependencies = [
@@ -311,6 +319,15 @@ dependencies = [
  "harness-core",
  "harness-fs",
  "harness-settings",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-spill"
+version = "0.1.0"
+dependencies = [
+ "harness-attachment",
+ "harness-caps",
  "harness-types",
 ]
 

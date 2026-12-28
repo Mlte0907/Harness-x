@@ -1,0 +1,45 @@
+# M2 第二十一批 attachment/spill 纯逻辑 + batch20 Advisory 处置
+batch: M2-batch21
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "A1 登记延后: session-reference host 活接线 (readSurface/listSessions/spill 落盘) 落实会话归属/工作区隔离 + harness-fs 受限根校验防穿越/符号链接逃逸 + 读取上限与 SessionReferenceConfig 对齐, 本批不做"
+  - "A2 本批采纳: AGENTS.md 状态行 batch20 标已复审放行 + batch21; escape_tag_safe_json 仅转义 < 维持上游口径, HTML/script 上下文补充转义登记评估; 其余延后项 (P0 extensions guard/sandbox/evaluator, fs-sandbox, 公共有界 JSON 下沉, 存量 poison expect) 维持跟踪"
+remaining_after_batch:
+  - "attachment-local/spill-local 活接线 (磁盘存储/sharp 图像处理/清理) 延后至 host 接线批"
+  - "extensions guard/sandbox/evaluator + fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁)"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖; 新 crate forbid(unsafe_code); caps=[] 默认; core 不改; 零直接 FS/Net/Process/Env/Clock IO (纯逻辑, 内容/字节由调用方注入)"
+  - "附件内容/路径/文件名不进 Debug 全文 (脱敏或仅长度/哈希); 错误结构化五字段"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/attachment/attachment/src/*.ts 与 tests, upstream/dsh/packages/spill/spill/src/*.ts 与 spill-policy/src/*.ts 与 tests, upstream/blood-guide/, crates/harness-session-reference/src/lib.rs (风格)"
+cards:
+  - card_id: M2-051
+    title: "harness-attachment 纯逻辑 (types/admission/request-projection)"
+    upstream_group: "packages/attachment/attachment (纯逻辑子集, attachment-local 活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-attachment
+    priority: P1
+    invariants: [1, 2]
+    acceptance:
+      - "对照 types/brand/error/admission/request-projection 移植: 附件类型/品牌标识/错误码、准入校验 (大小/类型/数量上限 fail-closed)、请求投影形状纯逻辑"
+      - "边界: 空/超长/非 ASCII/checked/数量与字节上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+  - card_id: M2-052
+    title: "harness-spill 纯逻辑 (seam/types/policy notice/retention)"
+    upstream_group: "packages/spill/spill + packages/spill/spill-policy (纯逻辑子集, spill-local 活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-spill
+    priority: P1
+    invariants: [1, 2]
+    acceptance:
+      - "对照 spill types/index 与 spill-policy types/notice/retention/index 移植: spill 决策/通知文案/保留策略纯逻辑, 存储由调用方注入"
+      - "边界: 空/超长/非 ASCII/checked; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+      - "cargo test --workspace 全绿 (基线 664 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-wiring, sandbox-implementation]
+known_differences:
+  - "attachment-local (sharp 图像/磁盘 file-store) 与 spill-local (磁盘 store/cleanup) 活接线延后 host 批"
+review_record:
+  author: "agy (2026-12-28 非交互派发)"
+  claude_self_check: "通过: 独立重跑 680全绿 (664+16), -D warnings 零警告, 生产代码零 panic 路径/直接IO, caps=[]"
+  gemini_rereview: "Approve 0阻塞 (gemini-3-flash-preview; 最高档 429降flash并标注, 本批非P0/sandbox)"

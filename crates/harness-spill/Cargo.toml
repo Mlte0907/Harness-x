@@ -1,0 +1,11 @@
+[package]
+name = "harness-spill"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std DeepSeek spill storage seam vocabulary, spill-policy notice formatting/recognition, ordered head/tail multimodal retention, and policy decision logic for HarnessX."
+
+[dependencies]
+harness-attachment = { path = "../harness-attachment" }
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }
