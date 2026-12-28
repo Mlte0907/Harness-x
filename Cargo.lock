@@ -188,6 +188,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-credentials"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-credentials-local"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-credentials",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-deliverable-file-references"
 version = "0.1.0"
 dependencies = [

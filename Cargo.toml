@@ -62,6 +62,8 @@ members = [
     "crates/harness-storage-domain",
     "crates/harness-session-query",
     "crates/harness-account",
+    "crates/harness-credentials",
+    "crates/harness-credentials-local",
     "crates/harness-cli",
 ]
 

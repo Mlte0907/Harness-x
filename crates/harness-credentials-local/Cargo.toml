@@ -1,0 +1,11 @@
+[package]
+name = "harness-credentials-local"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std local credentials document validation, masking, migration, and recovery logic for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }
+harness-credentials = { path = "../harness-credentials" }

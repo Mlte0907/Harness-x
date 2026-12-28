@@ -1,0 +1,64 @@
+# M2 第三十二批 credentials/identity 纯逻辑 + batch31 Advisory 处置
+batch: M2-batch32
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch31 复审 (Muse 邮箱 2026-12-28 邮件, 附件 harness-x-m2-batch31-review.md, APPROVE 0 Blocking/2 Advisory) A1: host 批补 FTS tokenizer/offset 回归、requestFingerprint 排序 (codepoint vs localeCompare) 契约、platformAnswer 65536 上限与宿主 HTTP 限额对齐、chat-import 15 failure reason 覆盖 -> 登记 host 活接线批, 本批纯逻辑不处置"
+  - "batch31 A2: harness-session-query/harness-account 单文件 4656/4800 行, 后续维护或 host 扩展时按功能域拆子模块 -> 登记后续, 本批新 crate 尽量分模块或控制单文件体量"
+  - "identity 包组 anonymous-user-id 已于 M2-batch27 落地 (harness-anonymous-user-id), 本批 identity 仅核对无遗漏纯逻辑, 主体为 credentials 三子包"
+  - "本批采纳: AGENTS.md 状态行 batch32 同步"
+remaining_after_batch:
+  - "credentials Cordis 服务本体/launch-environment 读取、authorization 服务运行体 (flow 执行/事件扇出)、credentials-local 文件 IO/watcher/锁/权限 stat/YAML 文档读写活接线延后 host 批; sandbox 本体仍等 Gemini 最高档"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖 (可依赖 workspace 内 harness-caps/harness-types/harness-credentials); 新 crate forbid(unsafe_code); caps=[] 默认; 零直接 FS/Net/Process/Env/Clock IO (值/模式/计数注入)"
+  - "凭据值/token/grant payload/文档原文不进 Debug/错误全文 (仅长度/计数/已准入名称); 错误结构化 code 枚举; fail-closed; 凭据只做形状校验与掩码投影, 不落盘"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/credentials/credentials/src/{types,api-key,index}.ts, upstream/dsh/packages/credentials/authorization/src/{types,index}.ts, upstream/dsh/packages/credentials/credentials-local/src/{index,document-recovery}.ts, upstream/dsh/packages/identity/anonymous-user-id/src/index.ts (核对已落地), upstream/blood-guide/, crates/harness-account/src/lib.rs (风格)"
+cards:
+  - card_id: M2-077
+    title: "harness-credentials 纯逻辑 (ref/key 品牌语法/api-key 形状/record 词表与投影/authorization 词表与注册-begin-settle 纯决策)"
+    upstream_group: "packages/credentials (credentials + authorization 纯逻辑子集, Cordis 服务/flow 执行延后) + packages/identity 核对"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-credentials
+    priority: P1
+    invariants: [2, 3]
+    acceptance:
+      - "CredentialRef 语法 ^[A-Za-z_][A-Za-z0-9_]*$ 有界构造/is_credential_ref_name (credentials/src/index.ts:21,31-49); 错误不回显候选值全文"
+      - "CredentialKey segment ^[a-z][a-z0-9-]*$, credential_key/parse (恰两段)/scope/id/is_segment (index.ts:24,60-118); 两 key 空间不交 (ref 无 /, key 必含 /) 测试"
+      - "normalize_api_key: trim 后空=empty, 非可打印 ASCII (0x21-0x7e) =illegalCharacters, 合法仅回长度/形状结论不存储值 (api-key.ts); ApiKeyRejection 两值词表往返; 超长上限"
+      - "record 词表 kind api-key/grant (types.ts); ApiKeyRecord 形状校验: key 非空形状/env 名 POSIX 标识且值有界, 两者皆缺=ambient 已确认语义; GrantRecord payload 仅 JSON 形状/深度/节点上限校验不回显 (types.ts)"
+      - "CredentialInfo/CredentialRecordInfo/CredentialRecordEntry 投影: configured/source/writable/masked 形状, masked 仅掩码串有界校验, 空值=未配置语义决策 (types.ts, index.ts:120-167,205 起 seam 规则)"
+      - "resolve 决策纯函数: 有服务以服务为准 (空=absent), 无服务读注入 ambient 且空=absent (index.ts:168-203), 不读 Env"
+      - "authorization 词表: prompt kind text/secret/select, status authorized/cancelled, settlement +failed, error code DECLINED/DUPLICATE_FLOW/NO_FLOW/UNKNOWN_METHOD/CANCELLED 等上游实值 (authorization/types.ts, index.ts:42-68,185-260)"
+      - "authorization 注册/begin 纯决策: 重复 key 拒绝, methods 非空/首选缺省, 未知 method 拒绝, 已 aborted 直接 cancelled 不占槽, in-flight 占槽拒绝并发, entry 投影 inFlight (authorization/index.ts:169-260); 数量上限"
+      - "authorization settle 决策: 成功 authorized, declined/aborted=cancelled, 其他失败=failed 且 caller 侧抛错区分; commit 未观察/已取消 commit 拒绝决策 (authorization/index.ts attempt 段)"
+      - "notice/prompt/option/method 形状校验有界, secret prompt 答案不进 Debug; 边界空/超长/非 ASCII/checked; declared_caps=[]"
+  - card_id: M2-078
+    title: "harness-credentials-local 纯逻辑 (spec 决策/权限位决策/document 版本与条目校验决策/mask/same-json/document-recovery 失败投影)"
+    upstream_group: "packages/credentials/credentials-local 纯逻辑子集 (文件 IO/watcher/锁/YAML 引擎活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-credentials-local
+    priority: P1
+    invariants: [2, 3]
+    acceptance:
+      - "常量 CREDENTIALS_FILENAME=.credentials.yaml, DOCUMENT_VERSION=1, GROUP_OTHER_BITS=0o077, DOCUMENT_LOCK_WAIT_MS=30000, 默认 watch=true/debounceMs=100 (credentials-local/src/index.ts:36-79)"
+      - "resolve_spec 纯决策: 显式 path 优先, 否则注入 home + filename 拼接 (posix 语义有界, 不读 Env/不 canonicalize 真 FS), watch/debounce 缺省与校验 (index.ts:63-70)"
+      - "owner-only 权限决策: 注入 mode/platform, win32 跳过, POSIX mode&0o077!=0 拒绝且错误仅含 mode 八进制不含路径全文 (index.ts:72-109)"
+      - "document 根决策 (注入已解析 JsonValue/字段表, 不引 YAML 依赖): 空文档=空 store 免版本, 无 version=flat layout 拒绝, version!=1 拒绝 (仅小整数可示), 未知顶层键 ignoredKeys (index.ts:174-266)"
+      - "refs/records 条目校验: ref 名语法/值非空字符串, record key 两段语法, record kind/字段白名单/env 校验/api-key storable 校验, 未准入名称不回显仅位置 (index.ts:303-503); 数量/字节上限"
+      - "grant payload JSON 值校验: 深度/节点上限, 非有限数拒绝 (index.ts:504-528 assertJsonValue 语义)"
+      - "flat layout migration 识别决策: 非空顶层 ref->非空字符串、无 version、无 directive/marker 行才可迁移, 渲染 version+refs 缩进 (index.ts:268-301); 输入字节上限, 原文不进 Debug"
+      - "mask_credential 掩码投影与 same_json_value 等值决策 (index.ts:606-631), 深度上限"
+      - "document-recovery: error codes 词表实值, issue kind 词表, MAX_FAILURE_KEY_CHARS=128/MAX_FAILURE_PATH_CHARS=4096, failure 投影解析 (位置/section/key 准入校验, 超长截断/拒绝) (document-recovery.ts:24-215)"
+      - "边界空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+      - "cargo test --workspace 全绿 (基线 897 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-wiring, sandbox-implementation]
+known_differences:
+  - "credentials/authorization Cordis 服务与 flow 执行、credentials-local 文件 IO/watcher/文档锁/YAML 解析渲染引擎延后 host 批; 本批只移植纯语法/词表/校验/投影/决策, document 输入为注入的已解析形状"
+  - "identity anonymous-user-id 已于 batch27 落地, 本批仅核对"
+review_record:
+  author: "agy"
+  claude_review: "独立重跑 RUSTFLAGS=-D warnings cargo test --workspace 919 全绿 (897+22), 64 crates, 零警告; 生产零 panic/IO (unwrap 仅测试), caps=[], 凭据不回显, authorization 7 错误码与上游一致, identity 核对无遗漏"
+  gemini_review: "gemini-3.1-pro-preview 429, 降 gemini-3-flash-preview (非 P0/sandbox 可降档, 已标注): APPROVE 0 Blocking / 3 Advisory (隔离性维持、flat migration host 批边界压测、投影单向透明禁回填明文, 均登记 host 批)"
+  status: "待推送 main (snapshot 批准卡)"
