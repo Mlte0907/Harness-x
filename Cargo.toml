@@ -53,6 +53,8 @@ members = [
     "crates/harness-session-turn-outline",
     "crates/harness-token-meter",
     "crates/harness-system-prompt",
+    "crates/harness-feedback",
+    "crates/harness-anonymous-user-id",
     "crates/harness-cli",
 ]
 

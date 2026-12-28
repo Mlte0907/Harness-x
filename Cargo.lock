@@ -95,6 +95,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-anonymous-user-id"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-attachment"
 version = "0.1.0"
 dependencies = [
@@ -198,6 +206,14 @@ dependencies = [
 
 [[package]]
 name = "harness-extensions"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-feedback"
 version = "0.1.0"
 dependencies = [
  "harness-caps",

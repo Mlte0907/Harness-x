@@ -1,0 +1,51 @@
+# M2 第二十七批 扩 sparse 盘点 + feedback/identity 纯逻辑 + batch26 Advisory 处置
+batch: M2-batch27
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+sparse_inventory:
+  - "2026-12-28 扩 sparse 检出: account(55ts/13057行) acp(19/5447) api(254/77256) connector(79/11719) document(30/6885) feedback(12/2581) host(108/20746) identity(2/194) ptc-runtime(66/12187) sdk(48/11697) session-query(46/15255) ssh(43/6747) storage(24/5012) telemetry(20/2971) workspace(9/5094)"
+  - "本批挑纯逻辑: feedback (categories/record 归一/message item/projection fold/put-delete 决策) + identity/anonymous-user-id (UUID 校验/持久化文本解析/决议纯逻辑, FS 活接线延后)"
+  - "其余多为活接线/host/协议/账号: api/host/sdk/acp/connector/ssh/ptc-runtime/account/telemetry/document/session-query/storage/workspace 排后续 host/协议批; client/computer-use/browser-use/experimental/shared-texture/test-support 未检出 (UI/实验/测试支撑, 登记不移植或后盘)"
+advisory_disposition:
+  - "batch26 A1 projection fold 深度监控: 本批新 fold 设条目上限 (MAX_ITEMS/MAX_TARGETS) 并登记, 存量 fold 监控维持登记"
+  - "batch26 A2 UTF-16 折算文档: 本批 note 限额按 UTF-8 字节 (上游 Buffer.byteLength) 明确标注, 不混 UTF-16"
+  - "本批采纳: AGENTS.md 状态行 batch26 标已复审放行 (APPROVE 0 Blocking/2 Advisory) + batch27"
+remaining_after_batch:
+  - "feedback/identity Cordis 注册/Remote/命令/FS 持久化活接线延后 host 批"
+  - "extensions guard/sandbox/evaluator + fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁, 最高档 429 期间不开)"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 递归/嵌套解析深度上限; 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长边界测试); checked 算术; 数量/字节上限防 DoS"
+  - "纯 std 零新第三方依赖; 新 crate forbid(unsafe_code); caps=[] 默认; 零直接 FS/Net/Process/Env/Clock IO (时间/版本/随机注入)"
+  - "feedback 文本/note 不进 Debug (仅长度); 错误结构化; fail-closed"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/feedback/*/src/*.ts, upstream/dsh/packages/identity/anonymous-user-id/src/index.ts, upstream/blood-guide/, crates/harness-session-title/src/lib.rs (风格)"
+cards:
+  - card_id: M2-068
+    title: "harness-feedback 纯逻辑 (categories/record/message item/projection fold/put-delete 决策)"
+    upstream_group: "packages/feedback (command-feedback+message-feedback 纯逻辑子集, Cordis/Remote/命令活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-feedback
+    priority: P2
+    invariants: [1, 2]
+    acceptance:
+      - "FEEDBACK_CATEGORIES 顺序与上游一致; record 归一 trim/blank absent; note blank/too-large (UTF-8 字节) 校验; item 校验 (note 非空/category/version UUID/updated>=created); projection fold owner 过滤/first-insertion order/put 替换/delete; put 决策 target-not-found/version-conflict/no-op 保留版本/material 更新 created 保留 updated=max; delete 决策 absent 幂等/version-conflict"
+      - "边界: 空/超长/非 ASCII/checked/数量上限; 公开 API 不 panic; Debug 脱敏; declared_caps=[]"
+  - card_id: M2-069
+    title: "harness-anonymous-user-id 纯逻辑 (UUID 校验/持久化解析/决议)"
+    upstream_group: "packages/identity/anonymous-user-id (纯逻辑子集, FS/env/随机活接线延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-anonymous-user-id
+    priority: P2
+    invariants: [2]
+    acceptance:
+      - "文件名常量 .anonymous-user-id; UUID 8-4-4-4-12 hex 校验 (大小写); persisted text trim 后校验; 决议: persisted 有效采用/无效或缺失用注入生成值/生成值无效 fail-closed; 序列化为 UUID+换行"
+      - "边界: 空/超长/非 ASCII; 公开 API 不 panic; Debug 不泄漏完整 id (仅前缀或长度); declared_caps=[]"
+      - "cargo test --workspace 全绿 (基线 792 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, live-wiring, sandbox-implementation]
+known_differences:
+  - "Cordis 服务/Remote/命令/会话日志/FS 持久化活接线延后 host 批"
+review_record:
+  author: "agy (2026-12-28 非交互派发, 主人 20:46 授权延续, 额度已恢复)"
+  claude_review: "独立重跑 RUSTFLAGS=-D warnings cargo test --workspace 807 全绿 (基线 792, +15: feedback 8/anonymous-user-id 7), 55 crates, 零警告; 生产代码零 unwrap/expect/panic, 零直接 IO, caps=[], Debug 脱敏"
+  gemini_review: "gemini-3.1-pro-preview 429, 降 gemini-3-flash-preview (非 P0/sandbox 可降档, 已标注): APPROVE, 0 Blocking, 2 Advisory (UUID version/variant nibble 补校验、活接线集成风险, 已登记)"
+  status: "已复审放行, 待推送 main (snapshot 批准卡)"
