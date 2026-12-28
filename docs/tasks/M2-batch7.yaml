@@ -1,0 +1,107 @@
+# M2 第七批 fs-exec-host 路由层移植 (主人 2026-12-28 10:37 说继续, 今日 agy 批次授权延续)
+# 出处 upstream/dsh/packages/fs/fs-exec-host/src/index.ts 全文 222 行
+#   + tests/exec-host.spec.ts (767 行) + tests/edit-cases.spec.ts (210 行)。
+# 上游结构: ExecHostFiles 经 ctx.execHosts registry define(fileOperation) 得到
+#   per-op runner, files(handle) 返回 ExecHostFileOperations (FileSystem 子集 +
+#   readRegular); 实际文件规则是 util-file-operations 的 fileOperation (daemon 侧
+#   与 LocalFileSystem 共用同一函数, 不可分叉)。
+# 本仓对应: LocalFileSystem 已直接实现 FileSystem seam (无 fileOperation 请求枚举),
+#   故本批落 harness-fs 新模块 exec_host.rs: 请求/结果协议枚举 + runner seam
+#   (own-design, 替代 ExecHostRegistry.define/runner) + ExecHostFileSystem 路由
+#   实现 FileSystem; 差异逐项登记 known_differences, 不许默默分叉。
+# 延后登记: sandbox MutationPolicy/fs-sandbox (P0 安全, Gemini 最高档门禁,
+#   等最高档恢复, 本批不碰 sandbox 本体; 仅按上游语义把已有占位
+#   harness_exec::SandboxExecutionPolicy 随 mutation run 携带给 runner),
+#   exec-host daemon/传输/registry 本体, write/edit-intent waterfall 钩子。
+batch: M2-batch7
+upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+remaining_after_batch:
+  - fs-sandbox/containment + sandbox 批 (P0 安全, Gemini 最高档门禁, 等最高档恢复)
+  - exec-host daemon/传输/registry 本体 (本批只有 fs 路由层 + runner seam)
+  - terminal/PTY, pwsh/Windows, mcp/compaction/context/skill/web 按 M2 顺序
+  - 版本号不发 0.1.1 (攒批/阶段门再 patch+1)
+
+hard_constraints:
+  - 密钥不入代码/日志/错误; 错误结构化 code+expected+found+location+fix_hint (AGENTS §6)
+  - core 零直接 IO 不变式不破: harness-core 不改
+  - 纯 std 零新第三方依赖 (不用 serde/zod 等价物; 结果校验由 Rust 类型构造保证)
+  - 测试只用本地临时目录/本地进程, 不联网不烧额度
+  - 模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回
+  - 动手前必读: upstream/dsh/packages/fs/fs-exec-host/src/index.ts 全文,
+    tests/exec-host.spec.ts, tests/edit-cases.spec.ts, upstream/blood-guide/,
+    crates/harness-fs/src/{seam,local,types,lib}.rs,
+    crates/harness-exec/src/{lib,subprocess,shell}.rs (SandboxExecutionPolicy 占位)
+
+cards:
+  - card_id: M2-014
+    title: exec-host 文件操作协议 + 错误映射 (对照 fs-exec-host/src/index.ts:25-156)
+    upstream_group: packages/fs/fs-exec-host
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-fs
+    priority: P1
+    invariants: [2, 3]
+    acceptance:
+      - "ExecHostFileOperations 操作集逐项对照 index.ts:25-29 (resolve/processPath/stat/lstat/readText/streamText/readBytes/readByteRange/listDir/writeText/writeBytes/editText/patchText/deleteFile/moveFile + readRegular); watch 不在集内, 保持 seam 默认 FS_IO_ERROR"
+      - "请求/结果类型对照 results schema index.ts:31-57 (info/operation/readRegular 四变体/write/edit/delete/move.sourceFailure 等), Rust 枚举构造即校验, op 与结果变体不匹配 fail-closed 结构化 FS_IO_ERROR"
+      - "runError 映射逐项对照 index.ts:78-112: subject verb/display 表、aborted 优先 FS_ABORTED、SANDBOX_UNAVAILABLE 原样保留其 code、remote SANDBOX_DENIED -> FS_SANDBOX_DENIED、remote 已知 FS code 透传、其余 FS_IO_ERROR cannot <verb> \"<display>\": <msg>; 无 code 的失败不吞 (结构化保留)"
+      - "unavailableMessage + UNAVAILABLE_CODES 六码对照 index.ts:115-118,148-156 (含 FsError cause 包裹一层)"
+      - "capacity = floor((maxMessageBytes - 4096) / 2) 对照 index.ts:184-186, 下溢/极小值有界不 panic"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "纯 std 零新第三方依赖: 以封闭 Rust 枚举 FileOperationRequest / FileOperationResult / FileOperationReadRegular / RegularReadResult 替代 DSH 的 zod 运行时 schema 校验 (index.ts:31-57); ExecHostFileSystem::run_request 校验 result.op() == request.op(), 变体不匹配时 fail-closed 返回五字段结构化 FS_IO_ERROR"
+      - "封闭错误枚举 ExecHostFsError (own-design, Blood style.txt:36-46): 区分 Fs(FsError) / SandboxUnavailable(ExecHostDiagnostic, code=SANDBOX_UNAVAILABLE) / Uncoded(ExecHostDiagnostic, code=None), 使 map_run_error、run_request、read_regular 与 *_with_policy 无损保留 SANDBOX_UNAVAILABLE 与无 code 缺陷而不吞掉; 实现 FileSystem trait 时通过 into_fs_error() 转为 FS_IO_ERROR 并在 found/cause 中保留原始 code 与诊断"
+      - "ExecHostFiles::unavailable_message 通过 ExecHostErrorRef 支持直接 ExecHostRunError、FsError (单层 cause 前缀匹配 UNAVAILABLE_CODES 六码) 与 ExecHostFsError, 替代 JS 运行时 Error/cause 原型链检查"
+      - "message_text_capacity / stream_chunk_length / bounded_read_bytes_limit 采用饱和算术 (saturating_sub / saturating_mul), max_message_bytes <= 4096 时 capacity 归零、stream 块长下界钳位为 1, 无下溢/溢出 panic"
+  - card_id: M2-015
+    title: ExecHostFiles/ExecHostFileSystem 路由实现 FileSystem (对照 index.ts:143-222)
+    upstream_group: packages/fs/fs-exec-host
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-fs
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "targetKey = handle + NUL + realpath, processPath = realpath (index.ts:186-187,195); 不同 handle/本地 target 永不共享 key; pathOf 取末个 NUL 后段"
+      - "reads 不带 sandbox policy, 每 mutation run 携带该 mutation 的 policy, 省略 = 不设限 (index.ts:188-215); policy 类型复用 harness_exec::SandboxExecutionPolicy 占位, 本批不实现 confinement"
+      - "streamText 对照 index.ts:122-141,214: 分块 readByteRange、8192 字节二进制定样本 NUL 拒绝 FS_NOT_TEXT、增量 fatal UTF-8 解码跨块、未完结尾拒、块长 clamp(1, 64KiB, 2*capacity)"
+      - "readBytes 上限 min(maxBytes, 2*capacity) (index.ts:215); 整篇 readText 超 capacity -> FS_TOO_LARGE (index.ts:182,195 basisMaxBytes/maxTextUnits)"
+      - "runner seam (own-design): 同步 trait 替代 ExecHostRegistry.define/runner + AbortSignal -> Option<&AtomicBool>; 构造不联系任何 exec host (index.ts:159-175)"
+      - "本地适配器 (own-design, 标注): 以 LocalFileSystem 执行请求的 in-process runner 供测试/daemon 模拟, 文件规则与本地 provider 共用同一实现不分叉 (index.ts:1-8)"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "同步 runner seam (own-design): 以同步 trait ExecHostFileRunner (limits + run) 与 Option<&AtomicBool> / Option<Arc<AtomicBool>> 替代 DSH 的异步 ExecHostRegistry.define/runner 与 AbortSignal; ExecHostFiles::new 与 files(handle) 均不联系任何执行主机; exec-host daemon/传输/registry 本体延后至后续批"
+      - "sandbox policy 占位透传: 本批不实现 sandbox confinement 本体, 复用 harness_exec::SandboxExecutionPolicy 占位类型; FileSystem trait 现有 6 个变更签名不带 policy 参数 (默认 None 不设限), ExecHostFileSystem 另暴露 write_text_with_policy / write_bytes_with_policy / edit_text_with_policy / patch_text_with_policy / delete_file_with_policy / move_file_with_policy 逐次携带 policy (含 patch/move 的 load+store/move 双 run), 所有读操作与 read_regular 均不带 policy"
+      - "FileSystem trait 必填方法补齐: DSH ExecHostFileOperations (index.ts:25-29) 仅 Pick 15 项 + readRegular, Rust FileSystem trait 另要求 file_url 与 contains; ExecHostFileSystem::file_url 对 path_of(target) 生成 file:// URI, contains 校验两侧 target_key 均带当前 handle NUL 前缀后再做规范路径包含判定, process_path_from_host_path 保持默认 None, watch 保持 seam 默认 FS_IO_ERROR (预取消返回 FS_ABORTED)"
+      - "本地适配器 LocalExecHostFileRunner (own-design): 在进程内复用 LocalFileSystem 与 crates/harness-fs/src/local.rs 的 pub(crate) 文件规则实现全部 15 个 FileOperationRequest 变体 (不展开 ~, 施加 ExecHostLimits 帧长上限), 保证 exec-host 与 local 文件规则不分叉, 供测试与后续 daemon 复用"
+      - "ExecHostFileSystem::read_text / read_regular / read_bytes 除在 runner 侧校验连接容量外, 在客户端侧亦对返回值做二次上界 fail-closed 检查 (超 capacity/2*capacity 返回 FS_TOO_LARGE), 防止假 runner 或异常远端绕过限流"
+  - card_id: M2-016
+    title: exec-host 路由测试 (对照 tests/exec-host.spec.ts + edit-cases.spec.ts 适配)
+    upstream_group: packages/fs/fs-exec-host
+    upstream_baseline: 0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+    target_crate: harness-fs
+    priority: P1
+    invariants: [2, 3]
+    acceptance:
+      - "临时目录 + 本地适配器: resolve 相对路径/key 命名空间、stat/lstat、read/stream (跨块 UTF-8/二进制/未完结尾)、readRegular 四变体、readBytes/readByteRange 有界、listDir"
+      - "write/edit (edit-cases: unique/ambiguous/replace-all/no-match/空 old/CRLF/binary/invalid-UTF8/stale)/patch/delete/move 全链路, 结果与 LocalFileSystem 直跑一致"
+      - "假 runner 注入失败: runError 映射表全行、unavailable 六码+cause 包裹、policy 携带 (read 无/mutation 有/省略无)、capacity 限流 (readText 超限 FS_TOO_LARGE/readBytes 截上限)、abort FS_ABORTED"
+      - "cargo test --workspace 全绿 (基线 315, 只增不减), RUSTFLAGS='-D warnings' cargo check --workspace --all-targets 零警告"
+    forbidden: [invent-api, secret-in-code-or-log, direct-io-in-core, blood-mainline, new-third-party-deps, sandbox-implementation]
+    known_differences:
+      - "上游 exec-host.spec.ts 中经真实 daemon/PassThrough 传输与 daemon 侧文件守卫 (read-only / workspace-write 实际拦截写与跨根 move) 的用例因本批不含 exec-host daemon 与 P0 fs-sandbox 本体, 改以 in-process LocalExecHostFileRunner + SpyRunner/StubRunner 覆盖 policy 携带、SANDBOX_DENIED/SANDBOX_UNAVAILABLE/UNAVAILABLE_CODES 映射、并发 patch 竞态、容量限流与取消语义; 真实 daemon 与 sandbox 拦截用例延后至对应批"
+      - "move 保留源失败 (source_failure) 用例在 Unix 非 root 环境下实测目录 chmod 0o500 触发 unlink EACCES, 在 uid==0 (root 容器下 chmod 不拦截 unlink) 自动切换 StubRunner 验证 Retained(FsMoveSourceFailure) 路由, 确保全环境确定性通过"
+
+review_record:
+  agy: |
+    自测通过 (2026-12-28):
+    - RUSTFLAGS='-D warnings' cargo check --workspace --all-targets: 0 warnings, 0 errors
+    - cargo test --workspace: 323 passed, 0 failed, 0 ignored (基线 315 + 新增 8: harness-fs/exec_host_tests +8)
+    - harness-core 未改, 版本号未改 (0.1.0), 零新增第三方依赖, 未实现 sandbox 本体 (仅透传 harness_exec::SandboxExecutionPolicy 占位), AGENTS.md 未改
+    - 变更/新增文件清单与行数:
+      - crates/harness-fs/src/exec_host.rs (新增, 2559 lines: 15-op FileOperationRequest/FileOperationResult 协议与变体 fail-closed 校验、subject 映射表、map_run_error 与封闭 ExecHostFsError、UNAVAILABLE_CODES 六码与 ExecHostFiles::unavailable_message、饱和 capacity/stream 块长/readBytes 上限计算、ExecHostFileRunner 同步 seam、ExecHostFiles 工厂、ExecHostFileSystem 路由实现 FileSystem + read_regular + *_with_policy + 懒分块跨块 UTF-8 streamText、LocalExecHostFileRunner 共享 local.rs 规则本地适配器)
+      - crates/harness-fs/src/lib.rs (修改, 270 lines: 导出 exec_host 模块与公共符号, 补全 DSH fs-exec-host/src/index.ts + util/file-operations + Blood guide + own-design Provenance 标注)
+      - crates/harness-fs/src/local.rs (修改, 1887 lines: 抽出 pub(crate) resolve_path_no_home 并将共享文件规则辅助函数提升为 pub(crate) 供 LocalExecHostFileRunner 复用不分叉, 零行为变更)
+      - crates/harness-fs/src/types.rs (修改, 717 lines: FsVersion 增加 pub(crate) as_str 供 exec_host 序列化版本令牌)
+      - crates/harness-fs/tests/exec_host_tests.rs (新增, 2054 lines, 8 tests: resolve_lstat_namespace_and_watch_default、stat_reads_stream_read_regular_bytes_and_list_dir、edit_cases_and_change_cases_match_local_provider、write_delete_move_and_patch_race_lifecycle、sandbox_policy_carried_per_mutation_and_omitted_on_reads、run_error_mapping_unavailable_codes_capacity_mismatch_and_abort、text_op_step_handles_bom_split_utf8_and_late_nul、move_reports_retained_source_failure_when_unlink_fails)
+      - docs/tasks/M2-batch7.yaml (修改: 填写三卡 known_differences 与 review_record.agy)
+  claude_review: "独立重跑 cargo test --workspace 323 passed (315+8) 0 failed, -D warnings 零警告; 抽查 capacity/NUL targetKey/sandbox 码/unavailable 六码与上游 index.ts 一致; core/版本号/Cargo.toml 未动, 通过"
+  gemini_rereview: "最高档 gemini-3.1-pro-preview 与 gemini-pro-latest 均 429, 降 gemini-3-flash-preview Approve 无阻塞 (标注档位; sandbox 批须最高档); 建议项: FS_IO_ERROR 文案格式与极小 maxMessageBytes 饱和计算 (已饱和处理) 登记"

@@ -70,6 +70,11 @@ impl FsVersion {
     pub(crate) fn new(version: impl Into<String>) -> Self {
         Self(version.into())
     }
+
+    /// Borrow the raw backend version token inside `harness-fs`.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Debug for FsVersion {

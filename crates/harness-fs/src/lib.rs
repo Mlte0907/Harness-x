@@ -1,10 +1,10 @@
 //! `harness-fs` — Filesystem capability seam, local host provider (`LocalFileSystem`) with
-//! pure-`std` polling watcher (`watch`), per-session observation policy (`ObservedStateGate`),
-//! pure patch parsing/application (`fs_patch`), ripgrep-backed search (`search`: `glob` /
-//! `grep`), `str_replace_editor` (`editor`: `view` / `create` / `str_replace` / `insert`),
-//! bounded read windowing/rendering, contextual hunk diffing, and model-facing `read` /
-//! `read_image` / `write` / `edit` / `apply_patch` / `glob` / `grep` / `str_replace_editor`
-//! tools.
+//! pure-`std` polling watcher (`watch`), execution-host filesystem routing layer (`exec_host`),
+//! per-session observation policy (`ObservedStateGate`), pure patch parsing/application
+//! (`fs_patch`), ripgrep-backed search (`search`: `glob` / `grep`), `str_replace_editor`
+//! (`editor`: `view` / `create` / `str_replace` / `insert`), bounded read windowing/rendering,
+//! contextual hunk diffing, and model-facing `read` / `read_image` / `write` / `edit` /
+//! `apply_patch` / `glob` / `grep` / `str_replace_editor` tools.
 //!
 //! # Provenance
 //! - **DSH baseline** (`dsh-v0.4.0-rc.1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`):
@@ -28,12 +28,18 @@
 //!     locking, `contains`, `fileUrl`, `patchText` `:199-203`, `moveFile` `:209-217`)
 //!   - `upstream/dsh/packages/fs/fs-local/src/fsio.ts:29-174` (`expandHomePrefix`,
 //!     `readByteWindow`, `streamWholeText`, sibling staging dir/file naming)
-//!   - `upstream/dsh/packages/util/file-operations/src/index.ts:227-843,910-995`
-//!     (`versionOf`, `probe`, `requireFile`, `writeTarget`, `normalize`, `crlfOf`,
-//!     `restore`, `SAMPLE_BYTES=8192`, `decode`, `basis`, `literalEdit`, atomic `publish`
-//!     with `0o700` staging dir + `0o600` temp file + `sync_all` + `hard_link`/`rename`,
-//!     `displayPath`, `resolveTarget` ancestor realpath walk, chunked UTF-8 `text` step,
-//!     `patchText` `:965-972`, `moveFile` with optional `hunks` `:976-995`)
+//!   - `upstream/dsh/packages/fs/fs-exec-host/src/index.ts:1-222` (`ExecHostFileOperations`,
+//!     `results` schema `:31-57`, `SANDBOX_DENIED`/`SANDBOX_UNAVAILABLE` `:64-73`,
+//!     `subject`/`runError` `:78-112`, `UNAVAILABLE_CODES` `:115-118`, `streamText` `:120-141`,
+//!     `ExecHostFiles` & `unavailableMessage` `:143-176`, `files(handle)` `:183-221`)
+//!   - `upstream/dsh/packages/util/file-operations/src/index.ts:81-196,227-843,861-1012`
+//!     (`FileOperationRequest`, `FileOperationInfo`, `FileOperationResults`,
+//!     `RegularReadResult`, `SharedFileOperations`, `fileOperations`, `versionOf`, `probe`,
+//!     `requireFile`, `writeTarget`, `normalize`, `crlfOf`, `restore`, `SAMPLE_BYTES=8192`,
+//!     `decode`, `basis`, `literalEdit`, atomic `publish` with `0o700` staging dir + `0o600`
+//!     temp file + `sync_all` + `hard_link`/`rename`, `displayPath`, `resolveTarget` ancestor
+//!     realpath walk, chunked UTF-8 `text` step, `patchText` `:975-982`, `moveFile` with
+//!     optional `hunks` `:986-1010`)
 //!   - `upstream/dsh/packages/fs/fs-observation-policy/src/types.ts:1-29`
 //!     (`FsObservationActor`)
 //!   - `upstream/dsh/packages/fs/fs-observation-policy/src/index.ts:20-141`
@@ -131,11 +137,19 @@
 //!   - `FileOperationHooks` (`util-file-operations` test/native hooks) is omitted.
 //!   - `ObservedStateGate` uses an opaque [`FsObservationOwner`] string key rather than JS
 //!     `WeakMap<object, ...>` object identity.
+//!   - `exec_host` (`M2-014/015/016`) uses a synchronous pure-`std` [`ExecHostFileRunner`]
+//!     seam (`own-design`) in place of `ExecHostRegistry.define`/`ExecHostRunner`, a closed
+//!     [`ExecHostFsError`] enum (`Fs` / `SandboxUnavailable` / `Uncoded`) for lossless error
+//!     classification alongside `FileSystem` trait implementation (`watch` keeps seam default
+//!     `FS_IO_ERROR`), and an in-process [`LocalExecHostFileRunner`] (`own-design`) sharing
+//!     `local.rs` rules while exec-host daemon/transport/registry and P0 `fs-sandbox`
+//!     confinement remain deferred (mutation runs carry the `harness_exec::SandboxExecutionPolicy`
+//!     placeholder only).
 //!   - `sandbox` escalation fields (`ESCALATION_SCHEMA_FIELDS`, `sandboxPolicy`),
-//!     `exec-host` routing, and concrete `spillStore` backend are deferred to subsequent
-//!     batches; `LocalFileSystemConfig::confined_root` and `SearchToolContext::confined_root`
-//!     provide optional containment defense-in-depth prior to the dedicated P0 `fs-sandbox`
-//!     batch.
+//!     exec-host daemon/transport/registry, and concrete `spillStore` backend are deferred to
+//!     subsequent batches; `LocalFileSystemConfig::confined_root` and
+//!     `SearchToolContext::confined_root` provide optional containment defense-in-depth prior
+//!     to the dedicated P0 `fs-sandbox` batch.
 //!   - Packaged `@vscode/ripgrep` is not bundled; `resolve_rg_path` checks explicit config
 //!     `rg_path`, then `HARNESS_RG_PATH`, then system `PATH` for `rg`, returning structured
 //!     `SearchError` when absent. `fs_tools` keeps its 4-tool signature; `glob`/`grep` are
@@ -149,6 +163,7 @@
 
 pub mod diff;
 pub mod editor;
+pub mod exec_host;
 pub mod fs_patch;
 pub mod local;
 pub mod patch;
@@ -170,6 +185,18 @@ pub use editor::{
     view_path, DirectoryListingRow, EditorArgs, EditorCallDiff, EditorCallView, EditorCommand,
     EditorConfig, EditorDiagnostic, EditorError, EditorLocation, NullableArg, DEFAULT_DESCRIPTION,
     DEFAULT_MAX_OUTPUT_CHARS, EDITOR_PARAMETERS_SCHEMA, MAX_SAFE_INTEGER, TRUNCATED_MESSAGE,
+};
+pub use exec_host::{
+    bounded_read_bytes_limit, exec_host_path_of, fits_message_text, is_unavailable_code,
+    map_run_error, message_text_capacity, request_subject, stream_chunk_length,
+    ExecHostDiagnostic, ExecHostErrorRef, ExecHostFileOperations, ExecHostFileRunner,
+    ExecHostFileSystem, ExecHostFiles, ExecHostFsError, ExecHostHandle, ExecHostLimits,
+    ExecHostReadRegularOptions, ExecHostRemoteFailure, ExecHostRunError, ExecHostRunOptions,
+    FileOperationInfo, FileOperationListEntry, FileOperationLoadDestination, FileOperationOp,
+    FileOperationReadRegular, FileOperationRequest, FileOperationResult, FileOperationWriteContent,
+    LocalExecHostFileRunner, RegularReadResult, EXEC_HOST_MESSAGE_MARGIN_BYTES,
+    EXEC_HOST_RUN_FAILED, EXEC_HOST_STREAM_MAX_CHUNK_BYTES, SANDBOX_DENIED, SANDBOX_UNAVAILABLE,
+    UNAVAILABLE_CODES,
 };
 pub use fs_patch::{
     apply_hunks, parse_patch, ApplyHunksResult, HunkApplyFailure, HunkFailureStage, PatchHunk,

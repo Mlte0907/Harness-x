@@ -206,33 +206,7 @@ impl LocalFileSystem {
         cwd_override: Option<&Path>,
     ) -> Result<(String, String), FsError> {
         let expanded = expand_home_prefix(path);
-        if expanded.trim().is_empty() {
-            return Err(FsError::new(
-                FsErrorCode::NotFound,
-                "file_path must be a non-empty string",
-                "non-empty path",
-                "empty or whitespace-only path",
-                "harness-fs::local::resolve_target_raw (dsh util/file-operations/src/index.ts:551)",
-                "provide a non-empty file path",
-            ));
-        }
-        if expanded.contains('\0') {
-            return Err(FsError::new(
-                FsErrorCode::NotFound,
-                "file_path must not contain NUL bytes",
-                "path without NUL characters",
-                "path containing NUL byte",
-                "harness-fs::local::resolve_target_raw",
-                "remove NUL bytes from the requested path",
-            ));
-        }
-
-        let effective_cwd = match cwd_override {
-            Some(c) => c,
-            None => self.config.cwd.as_path(),
-        };
-        let display = build_display_path(&self.config.cwd, effective_cwd, &expanded);
-        let real = resolve_real_path(&display)?;
+        let (display, real) = resolve_path_no_home(&self.config.cwd, &expanded, cwd_override)?;
 
         if let Some(ref root) = self.config.confined_root {
             let root_str = root.to_string_lossy();
@@ -853,12 +827,46 @@ pub fn expand_home_prefix_with(requested: &str, home: Option<&str>) -> String {
     requested.to_owned()
 }
 
+/// Resolve a path to `(display, real)` without `~` home expansion, shared by
+/// [`LocalFileSystem`] (after `expand_home_prefix`) and [`crate::exec_host::LocalExecHostFileRunner`]
+/// (`upstream/dsh/packages/util/file-operations/src/index.ts:550-581`).
+pub(crate) fn resolve_path_no_home(
+    base_cwd: &Path,
+    path: &str,
+    cwd_override: Option<&Path>,
+) -> Result<(String, String), FsError> {
+    if path.trim().is_empty() {
+        return Err(FsError::new(
+            FsErrorCode::NotFound,
+            "file_path must be a non-empty string",
+            "non-empty path",
+            "empty or whitespace-only path",
+            "harness-fs::local::resolve_path_no_home (dsh util/file-operations/src/index.ts:551)",
+            "provide a non-empty file path",
+        ));
+    }
+    if path.contains('\0') {
+        return Err(FsError::new(
+            FsErrorCode::NotFound,
+            "file_path must not contain NUL bytes",
+            "path without NUL characters",
+            "path containing NUL byte",
+            "harness-fs::local::resolve_path_no_home",
+            "remove NUL bytes from the requested path",
+        ));
+    }
+    let effective_cwd = cwd_override.unwrap_or(base_cwd);
+    let display = build_display_path(base_cwd, effective_cwd, path);
+    let real = resolve_real_path(&display)?;
+    Ok((display, real))
+}
+
 /// Build the caller-facing display path matching `displayPath`
 /// (`upstream/dsh/packages/util/file-operations/src/index.ts:539-547`).
 ///
 /// On POSIX, paths containing `..` retain physical parent traversal before `realpath`
 /// resolves them; paths without `..` are lexically normalized.
-fn build_display_path(base_cwd: &Path, req_cwd: &Path, requested: &str) -> String {
+pub(crate) fn build_display_path(base_cwd: &Path, req_cwd: &Path, requested: &str) -> String {
     let abs_cwd = if req_cwd.is_absolute() {
         req_cwd.to_string_lossy().into_owned()
     } else {
@@ -1029,7 +1037,7 @@ pub(crate) fn canonical_path_contains(parent: &str, child: &str) -> bool {
 
 /// Encode a canonical POSIX absolute path as a `file://` URI
 /// (`upstream/dsh/packages/fs/fs-local/src/index.ts:144-146`).
-fn path_to_file_url(path: &str) -> String {
+pub(crate) fn path_to_file_url(path: &str) -> String {
     let mut out = String::with_capacity("file://".len() + path.len() + 8);
     out.push_str("file://");
     for &b in path.as_bytes() {
@@ -1061,7 +1069,7 @@ fn hex_upper(nibble: u8) -> char {
 /// High-resolution stat version token matching `versionOf`
 /// (`upstream/dsh/packages/util/file-operations/src/index.ts:261`):
 /// `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`.
-fn version_of_metadata(meta: &Metadata) -> FsVersion {
+pub(crate) fn version_of_metadata(meta: &Metadata) -> FsVersion {
     #[cfg(unix)]
     {
         let mtime_ns =
@@ -1089,7 +1097,7 @@ fn version_of_metadata(meta: &Metadata) -> FsVersion {
     }
 }
 
-fn file_mode_bits(meta: &Metadata) -> Option<u32> {
+pub(crate) fn file_mode_bits(meta: &Metadata) -> Option<u32> {
     #[cfg(unix)]
     {
         Some(meta.mode() & 0o777)
@@ -1101,7 +1109,7 @@ fn file_mode_bits(meta: &Metadata) -> Option<u32> {
     }
 }
 
-fn entry_type_of(meta: &Metadata) -> FsEntryType {
+pub(crate) fn entry_type_of(meta: &Metadata) -> FsEntryType {
     let ft = meta.file_type();
     if ft.is_file() {
         FsEntryType::File
@@ -1112,7 +1120,7 @@ fn entry_type_of(meta: &Metadata) -> FsEntryType {
     }
 }
 
-fn path_entry_type_of(meta: &Metadata) -> FsPathEntryType {
+pub(crate) fn path_entry_type_of(meta: &Metadata) -> FsPathEntryType {
     let ft = meta.file_type();
     if ft.is_symlink() {
         FsPathEntryType::Symlink
@@ -1141,7 +1149,7 @@ fn describe_lstat(meta: &Metadata) -> FsPathInfo {
     }
 }
 
-fn probe_metadata(path: &Path, follow: bool) -> Result<Option<Metadata>, FsError> {
+pub(crate) fn probe_metadata(path: &Path, follow: bool) -> Result<Option<Metadata>, FsError> {
     let res = if follow {
         fs::metadata(path)
     } else {
@@ -1154,7 +1162,7 @@ fn probe_metadata(path: &Path, follow: bool) -> Result<Option<Metadata>, FsError
     }
 }
 
-fn stat_regular_file(
+pub(crate) fn stat_regular_file(
     path: &Path,
     display: &str,
     abort: Option<&AtomicBool>,
@@ -1174,7 +1182,7 @@ fn stat_regular_file(
     Ok(meta)
 }
 
-fn require_regular_file(
+pub(crate) fn require_regular_file(
     path: &Path,
     display: &str,
     verb: &str,
@@ -1216,7 +1224,7 @@ fn require_regular_file(
     Ok(existing)
 }
 
-fn check_write_target(
+pub(crate) fn check_write_target(
     path: &Path,
     display: &str,
     expected: Option<&FsWriteIntent>,
@@ -1274,7 +1282,7 @@ fn check_write_target(
     Ok(existing)
 }
 
-fn version_after(path: &Path) -> Result<FsVersion, FsError> {
+pub(crate) fn version_after(path: &Path) -> Result<FsVersion, FsError> {
     match probe_metadata(path, true)? {
         Some(meta) => Ok(version_of_metadata(&meta)),
         None => Ok(FsVersion::new(format!("missing:{}", path.to_string_lossy()))),
@@ -1303,7 +1311,7 @@ fn detect_crlf(raw: &str) -> bool {
 
 /// Restore CRLF line endings when the original file used CRLF
 /// (`upstream/dsh/packages/util/file-operations/src/index.ts:308`).
-fn restore_line_endings(content: &str, crlf: bool) -> String {
+pub(crate) fn restore_line_endings(content: &str, crlf: bool) -> String {
     if crlf {
         normalize_lf(content).replace('\n', "\r\n")
     } else {
@@ -1355,7 +1363,7 @@ fn read_file_bytes(
     Ok(bytes)
 }
 
-fn read_for_edit(
+pub(crate) fn read_for_edit(
     path: &Path,
     display: &str,
     abort: Option<&AtomicBool>,
@@ -1371,7 +1379,7 @@ fn read_for_edit(
 ///
 /// Returns `Ok(None)` for non-regular, at/above-limit, binary, non-UTF-8, resized, or
 /// unreadable prior files; propagates `FS_ABORTED`.
-fn read_diff_basis(
+pub(crate) fn read_diff_basis(
     path: &Path,
     max_bytes: usize,
     abort: Option<&AtomicBool>,
@@ -1416,7 +1424,7 @@ fn read_diff_basis(
 
 /// Literal replacement on LF-normalized text matching `literalEdit`
 /// (`upstream/dsh/packages/util/file-operations/src/index.ts:399-410`).
-fn apply_literal_edit(
+pub(crate) fn apply_literal_edit(
     content: &str,
     edit: &FsEditRequest,
     display: &str,
@@ -1461,7 +1469,7 @@ fn apply_literal_edit(
 
 /// Apply parsed patch hunks to LF-normalized content, mapping match failures to
 /// `FS_PATCH_MISMATCH` (`upstream/dsh/packages/util/file-operations/src/index.ts:910-920`).
-fn apply_patch_hunks_checked(
+pub(crate) fn apply_patch_hunks_checked(
     display: &str,
     content: &str,
     hunks: &[PatchHunk],
@@ -1616,7 +1624,7 @@ impl Drop for StagingDir {
     }
 }
 
-fn publish_atomic(
+pub(crate) fn publish_atomic(
     target_path: &Path,
     display: &str,
     content: &[u8],
@@ -1716,7 +1724,7 @@ fn classify_guarded_create_failure(
     .with_cause(link_err.to_string())
 }
 
-fn remove_regular_file(path: &Path, display: &str) -> Option<FsMoveSourceFailure> {
+pub(crate) fn remove_regular_file(path: &Path, display: &str) -> Option<FsMoveSourceFailure> {
     match fs::remove_file(path) {
         Ok(()) => None,
         Err(e) => {
@@ -1867,7 +1875,7 @@ fn utf8_sequence_length(lead: u8) -> usize {
 
 /// Returns `true` when `bytes` is the valid leading prefix of an incomplete UTF-8 character
 /// (`upstream/dsh/packages/util/file-operations/src/index.ts:337-343`).
-fn is_unfinished_utf8_sequence(bytes: &[u8]) -> bool {
+pub(crate) fn is_unfinished_utf8_sequence(bytes: &[u8]) -> bool {
     let Some(&lead) = bytes.first() else {
         return false;
     };
