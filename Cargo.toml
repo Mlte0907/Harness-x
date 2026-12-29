@@ -68,6 +68,7 @@ members = [
     "crates/harness-settings-form",
     "crates/harness-storage-json",
     "crates/harness-identity-local",
+    "crates/harness-host-fs",
     "crates/harness-credentials-local-host",
     "crates/harness-settings-host",
     "crates/harness-cli",

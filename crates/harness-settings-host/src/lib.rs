@@ -17,9 +17,10 @@
 //!   - `upstream/dsh/packages/settings/settings/src/types.ts:10-77`
 //!     (redacted secret/wire boundary contract)
 //!   - `upstream/dsh/packages/util/atomic-write/src/index.ts:47-84`
-//!     (same-directory `O_EXCL` `0o600` tmp + `0o700` parent mkdir + atomic rename)
+//!     (same-directory `O_EXCL` `0o600` tmp + `0o700` parent mkdir + atomic rename,
+//!     shared via `harness-host-fs` in `docs/tasks/M2-batch37.yaml` M2-086)
 //!   - `upstream/dsh/packages/storage/storage-json/src/atomic.ts:18-51`
-//!     (`sync_all` + POSIX parent directory fsync; Windows no-op)
+//!     (`sync_all` + POSIX parent directory fsync; Windows no-op, via `harness-host-fs`)
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/packages.txt:27-30` & `AGENTS.md` §4 Invariant #2
 //!     (`declared_caps() -> vec![Cap::Fs]`; pure logic crate
@@ -33,7 +34,7 @@
 //!     enum, Bar v2 stat-before-read + `take(max+1)` size cap, checked
 //!     arithmetic, duplicate-key rejection at any nesting level, redacted
 //!     `Debug`/errors, zero panics on public APIs)
-//! - **Known differences** (`docs/tasks/M2-batch36.yaml`):
+//! - **Known differences** (`docs/tasks/M2-batch36.yaml`, `docs/tasks/M2-batch37.yaml`):
 //!   - Synchronous API + consuming `close(self)` replaces upstream async Cordis
 //!     `SettingsForms` / `configEditor.edit`; persisted documents use the JSON
 //!     subset (`namespace -> section` object). Full YAML profile patches,
@@ -63,11 +64,12 @@ mod json_doc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use harness_caps::Cap;
+pub use harness_host_fs::MAX_TMP_CREATE_ATTEMPTS;
 pub use harness_settings_form::{
     FormSchemaMeta, FormSchemaNode, FormSchemaType, FormValue, LegacyPlatform, SettingsConflict,
     SettingsFormErrorCode, SettingsPathOpView, MAX_KEY_BYTES, MAX_LEGACY_SECTIONS, MAX_NAMESPACES,
@@ -80,7 +82,6 @@ use harness_settings_form::{
 pub use harness_types::{DEFAULT_MAX_JSON_BYTES, DEFAULT_MAX_JSON_DEPTH, DEFAULT_MAX_JSON_NODES};
 use harness_types::JsonLimits;
 
-pub use atomic::MAX_TMP_CREATE_ATTEMPTS;
 pub use error::{SettingsHostError, SettingsHostErrorCode};
 
 /// Bar v2 cap on explicit path length in bytes (`M2-085`).
@@ -542,7 +543,8 @@ impl SettingsDocumentStore {
                 "supply an explicit legacy file path with a parent directory",
             )
         })?;
-        atomic::reject_symlink_parent(legacy_parent, location)?;
+        harness_host_fs::reject_symlink_parent(legacy_parent, location)
+            .map_err(|err| SettingsHostError::from_host_fs_err(err, location))?;
 
         let lmeta = match fs::symlink_metadata(legacy_path) {
             Ok(m) => m,
@@ -607,7 +609,8 @@ impl SettingsDocumentStore {
                 "verify legacy parent directory is writable",
             )
         })?;
-        atomic::fsync_directory(legacy_parent, location)?;
+        harness_host_fs::fsync_directory(legacy_parent, location)
+            .map_err(|err| SettingsHostError::from_host_fs_err(err, location))?;
 
         let Some(text) = self.read_bounded_utf8(&imported_path, location)? else {
             return Ok(LegacyImportReport {
@@ -817,7 +820,13 @@ impl SettingsDocumentStore {
             )
         })?;
 
-        atomic::write_owner_only_atomic(&self.path, parent, rendered.as_bytes(), location)?;
+        harness_host_fs::write_owner_only_atomic(
+            &self.path,
+            parent,
+            rendered.as_bytes(),
+            location,
+        )
+        .map_err(|err| SettingsHostError::from_host_fs_err(err, location))?;
 
         self.revisions.insert(
             ns.to_owned(),
@@ -844,116 +853,15 @@ impl SettingsDocumentStore {
         path: &Path,
         location: &'static str,
     ) -> Result<Option<String>, SettingsHostError> {
-        if let Some(parent) = path.parent() {
-            atomic::reject_symlink_parent(parent, location)?;
-        }
-
-        let lmeta = match fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(SettingsHostError::from_io(
-                    "lstat settings document",
-                    &e,
-                    location,
-                    "verify parent directory permissions and filesystem health",
-                ));
-            }
+        let Some(bytes) = harness_host_fs::read_bounded_file(
+            path,
+            self.max_document_bytes,
+            location,
+        )
+        .map_err(|err| SettingsHostError::from_host_fs_err(err, location))?
+        else {
+            return Ok(None);
         };
-
-        if lmeta.file_type().is_symlink() {
-            return Err(SettingsHostError::new(
-                SettingsHostErrorCode::SymlinkRejected,
-                "regular non-symlink settings file",
-                "is_symlink=true",
-                location,
-                "replace the symlink with a regular settings file",
-            ));
-        }
-        if !lmeta.is_file() {
-            return Err(SettingsHostError::new(
-                SettingsHostErrorCode::IoError,
-                "regular settings file",
-                "is_file=false",
-                location,
-                "ensure the settings path points to a regular file, not a directory",
-            ));
-        }
-
-        let max_u64 = self.max_document_bytes as u64;
-        if lmeta.len() > max_u64 {
-            return Err(SettingsHostError::new(
-                SettingsHostErrorCode::LimitExceeded,
-                format!("settings document <= {} bytes", self.max_document_bytes),
-                format!("file_bytes={}", lmeta.len()),
-                location,
-                "reduce settings document size within MAX_DOCUMENT_BYTES",
-            ));
-        }
-
-        let file = match File::open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(SettingsHostError::from_io(
-                    "open settings document",
-                    &e,
-                    location,
-                    "verify settings file permissions",
-                ));
-            }
-        };
-
-        let meta = file.metadata().map_err(|e| {
-            SettingsHostError::from_io(
-                "stat opened settings document",
-                &e,
-                location,
-                "verify settings file metadata is readable",
-            )
-        })?;
-        if !meta.is_file() {
-            return Err(SettingsHostError::new(
-                SettingsHostErrorCode::IoError,
-                "regular settings file",
-                "is_file=false",
-                location,
-                "ensure the settings path points to a regular file",
-            ));
-        }
-        if meta.len() > max_u64 {
-            return Err(SettingsHostError::new(
-                SettingsHostErrorCode::LimitExceeded,
-                format!("settings document <= {} bytes", self.max_document_bytes),
-                format!("file_bytes={}", meta.len()),
-                location,
-                "reduce settings document size within MAX_DOCUMENT_BYTES",
-            ));
-        }
-
-        let initial_cap = usize::try_from(meta.len())
-            .unwrap_or(self.max_document_bytes)
-            .min(self.max_document_bytes);
-        let mut bytes = Vec::with_capacity(initial_cap);
-        file.take(max_u64.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|e| {
-                SettingsHostError::from_io(
-                    "read settings document",
-                    &e,
-                    location,
-                    "verify settings file is readable",
-                )
-            })?;
-        if bytes.len() > self.max_document_bytes {
-            return Err(SettingsHostError::new(
-                SettingsHostErrorCode::LimitExceeded,
-                format!("settings document <= {} bytes", self.max_document_bytes),
-                format!("file_bytes>{}", self.max_document_bytes),
-                location,
-                "reduce settings document size within MAX_DOCUMENT_BYTES",
-            ));
-        }
 
         let text = String::from_utf8(bytes).map_err(|e| {
             SettingsHostError::new(
@@ -1095,21 +1003,36 @@ mod tests {
     #[test]
     fn duplicate_key_scanner_handles_escapes_surrogates_and_nested_containers() {
         let lim = JsonLimits::default();
-        // Distinct keys + JSON-like string literal are valid.
-        assert!(json_doc::scan_no_duplicate_keys(
-            r#"{"a":{"b":1,"c":"{\"b\":1,\"b\":2}","d":"\\"},"arr":[{"x":1},{"x":2}]}"#,
+        // Distinct keys + JSON-like string literal + array nested inside a section object are valid.
+        assert!(json_doc::parse_settings_sections(
+            r#"{"a":{"b":1,"c":"{\"b\":1,\"b\":2}","d":"\\","arr":[{"x":1},{"x":2}]}}"#,
             lim,
             "test",
         )
         .is_ok());
 
-        // Unicode-escaped duplicate key rejected.
-        let err = json_doc::scan_no_duplicate_keys(r#"{"a":1,"\u0061":2}"#, lim, "test")
+        // Distinct literal backslash-escaped key is NOT a duplicate of "a".
+        assert!(
+            json_doc::parse_settings_sections(r#"{"a":{},"\\u0061":{}}"#, lim, "test").is_ok()
+        );
+
+        // Top-level duplicate key and Unicode-escaped duplicate key rejected.
+        let err_top = json_doc::parse_settings_sections(r#"{"a":{},"a":{}}"#, lim, "test")
             .unwrap_err();
-        assert_eq!(err.code, SettingsHostErrorCode::DuplicateKey);
+        assert_eq!(err_top.code, SettingsHostErrorCode::DuplicateKey);
+
+        let err_top_unicode =
+            json_doc::parse_settings_sections(r#"{"a":{},"\u0061":{}}"#, lim, "test")
+                .unwrap_err();
+        assert_eq!(err_top_unicode.code, SettingsHostErrorCode::DuplicateKey);
+
+        // Section-level Unicode-escaped duplicate key rejected.
+        let err_esc = json_doc::parse_settings_sections(r#"{"ns":{"a":1,"\u0061":2}}"#, lim, "test")
+            .unwrap_err();
+        assert_eq!(err_esc.code, SettingsHostErrorCode::DuplicateKey);
 
         // Surrogate-pair duplicate key rejected.
-        let err_emoji = json_doc::scan_no_duplicate_keys(
+        let err_emoji = json_doc::parse_settings_sections(
             r#"{"ns":{"\uD83D\uDE80":1,"🚀":2}}"#,
             lim,
             "test",
@@ -1117,14 +1040,16 @@ mod tests {
         .unwrap_err();
         assert_eq!(err_emoji.code, SettingsHostErrorCode::DuplicateKey);
 
-        // Nested duplicate inside object inside array rejected.
-        let err_arr = json_doc::scan_no_duplicate_keys(
+        // Nested duplicate inside object inside array inside section rejected.
+        let err_arr = json_doc::parse_settings_sections(
             r#"{"ns":{"items":[{"k":1,"k":2}]}}"#,
             lim,
             "test",
         )
         .unwrap_err();
         assert_eq!(err_arr.code, SettingsHostErrorCode::DuplicateKey);
+        assert!(err_arr.found.contains("line=1"));
+        assert!(err_arr.found.contains("column="));
     }
 
     #[test]

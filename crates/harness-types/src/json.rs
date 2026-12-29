@@ -8,6 +8,8 @@
 //!   - `upstream/dsh/packages/interaction/action-cards/src/projection.ts:68-71` & `index.ts:182`
 //!   - `upstream/dsh/packages/interaction/user-questions/src/projection.ts:135-192` & `index.ts:233-236`
 //!   - `upstream/dsh/packages/lsp/lsp-stdio/src/framing.ts:22,82` & `translate.ts:107-250`
+//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:183,269` (`uniqueKeys: true`
+//!     strict duplicate-key rejection projected into single-pass JSON parsing, `M2-batch37` M2-086)
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/traps.txt:19-28` (parameterized recursion depth, node/byte DoS caps,
 //!     checked arithmetic, zero panics on malformed/non-ASCII inputs)
@@ -37,16 +39,27 @@ pub struct JsonLimits {
     pub max_nodes: usize,
     /// Maximum input byte length.
     pub max_bytes: usize,
+    /// When `true`, reject duplicate decoded object keys at any nesting level
+    /// during the single parse pass (`JsonErrorKind::DuplicateKey`). Defaults
+    /// to `false` (RFC-8259 last-key-wins).
+    pub strict_duplicate_keys: bool,
 }
 
 impl JsonLimits {
-    /// Construct custom parsing limits.
+    /// Construct custom parsing limits (`strict_duplicate_keys` defaults to `false`).
     pub const fn new(max_depth: usize, max_nodes: usize, max_bytes: usize) -> Self {
         Self {
             max_depth,
             max_nodes,
             max_bytes,
+            strict_duplicate_keys: false,
         }
+    }
+
+    /// Enable or disable single-pass strict duplicate object key rejection.
+    pub const fn with_strict_duplicate_keys(mut self, enabled: bool) -> Self {
+        self.strict_duplicate_keys = enabled;
+        self
     }
 }
 
@@ -56,6 +69,7 @@ impl Default for JsonLimits {
             max_depth: DEFAULT_MAX_JSON_DEPTH,
             max_nodes: DEFAULT_MAX_JSON_NODES,
             max_bytes: DEFAULT_MAX_JSON_BYTES,
+            strict_duplicate_keys: false,
         }
     }
 }
@@ -127,6 +141,16 @@ pub enum JsonErrorKind {
         expected: &'static str,
         /// Observed invalid token/condition (never contains raw user payload).
         found: &'static str,
+    },
+    /// Duplicate decoded object key encountered while `strict_duplicate_keys` is enabled.
+    /// Never stores or echoes key text.
+    DuplicateKey {
+        /// Byte offset of the duplicate key's opening `"` in the input.
+        pos: usize,
+        /// 1-based container nesting depth of the object holding the duplicate key.
+        depth: usize,
+        /// UTF-8 byte length of the decoded duplicate key (never the key text).
+        key_bytes: usize,
     },
     /// Attempted to encode a `NaN` or infinite `f64`.
     NonFiniteFloat,
@@ -712,7 +736,26 @@ impl<'a> Parser<'a> {
             if self.peek() != Some(b'"') {
                 return Err(self.syntax_err("object key string", "non-string key"));
             }
+            let key_pos = self.pos;
             let key = self.parse_string()?;
+            if self.limits.strict_duplicate_keys && map.contains_key(&key) {
+                let key_bytes = key.len();
+                return Err(JsonError::new(
+                    ErrorCode::InvalidInput,
+                    JsonErrorKind::DuplicateKey {
+                        pos: key_pos,
+                        depth: next_depth,
+                        key_bytes,
+                    },
+                    format!("Duplicate JSON object key at byte {key_pos}."),
+                    "unique object keys at every JSON nesting level",
+                    format!(
+                        "duplicate key at pos={key_pos}, depth={next_depth}, key_bytes={key_bytes}"
+                    ),
+                    "harness-types::json::parse_json_with_limits",
+                    "remove duplicate JSON object keys",
+                ));
+            }
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(self.syntax_err("':' after object key", "missing colon"));
@@ -1075,5 +1118,96 @@ mod tests {
         }
         let harness_err: HarnessError = err.into();
         assert_eq!(harness_err.code, ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn strict_duplicate_keys_defaults_permissive_and_rejects_duplicates_without_echo() {
+        let default_limits = JsonLimits::default();
+        assert!(!default_limits.strict_duplicate_keys);
+        assert!(!JsonLimits::new(8, 64, 1024).strict_duplicate_keys);
+
+        // Default mode allows duplicate keys and keeps last-key-wins semantics.
+        let dup_default = parse_json_with_limits(r#"{"a":1,"a":2}"#, default_limits).unwrap();
+        assert_eq!(dup_default.as_object().unwrap()["a"], JsonValue::Int(2));
+        let esc_default =
+            parse_json_with_limits(r#"{"a":1,"\u0061":3}"#, default_limits).unwrap();
+        assert_eq!(esc_default.as_object().unwrap()["a"], JsonValue::Int(3));
+
+        let strict = default_limits.with_strict_duplicate_keys(true);
+        assert!(strict.strict_duplicate_keys);
+
+        // Distinct keys (including JSON-like text in string values) succeed in strict mode.
+        assert!(parse_json_with_limits(
+            r#"{"a":{"b":1,"c":"{\"b\":1,\"b\":2}"},"arr":[{"x":1},{"x":2}]}"#,
+            strict,
+        )
+        .is_ok());
+
+        // Top-level duplicate rejected immediately BEFORE parsing duplicate's value.
+        let top_err =
+            parse_json_with_limits(r#"{"a":1,"a":INVALID_VALUE_NEVER_PARSED}"#, strict)
+                .unwrap_err();
+        assert_eq!(
+            top_err.kind,
+            JsonErrorKind::DuplicateKey {
+                pos: 7,
+                depth: 1,
+                key_bytes: 1,
+            }
+        );
+
+        // Nested-in-array duplicate rejected at expected depth.
+        let nested_err =
+            parse_json_with_limits(r#"{"items":[{"k":1,"k":2}]}"#, strict).unwrap_err();
+        assert!(matches!(
+            nested_err.kind,
+            JsonErrorKind::DuplicateKey {
+                depth: 3,
+                key_bytes: 1,
+                ..
+            }
+        ));
+
+        // Unicode-escape-equivalent duplicate rejected.
+        let esc_err = parse_json_with_limits(r#"{"a":1,"\u0061":2}"#, strict).unwrap_err();
+        assert!(matches!(
+            esc_err.kind,
+            JsonErrorKind::DuplicateKey {
+                pos: 7,
+                depth: 1,
+                key_bytes: 1,
+            }
+        ));
+
+        // Surrogate-pair-equivalent duplicate rejected (`🚀` is 4 UTF-8 bytes).
+        let surrogate_err =
+            parse_json_with_limits(r#"{"\uD83D\uDE80":1,"🚀":2}"#, strict).unwrap_err();
+        assert!(matches!(
+            surrogate_err.kind,
+            JsonErrorKind::DuplicateKey {
+                depth: 1,
+                key_bytes: 4,
+                ..
+            }
+        ));
+
+        // Sentinel key text must never appear in Debug, Display, or converted HarnessError.
+        let sentinel = "SECRET_DUP_KEY_SENTINEL_998877";
+        let payload = format!(r#"{{"{sentinel}":1,"{sentinel}":2}}"#);
+        let sentinel_err = parse_json_with_limits(&payload, strict).unwrap_err();
+        assert!(matches!(
+            sentinel_err.kind,
+            JsonErrorKind::DuplicateKey {
+                depth: 1,
+                key_bytes,
+                ..
+            } if key_bytes == sentinel.len()
+        ));
+        let harness_err: HarnessError = sentinel_err.clone().into();
+        let rendered = format!("{sentinel_err:?} {sentinel_err} {harness_err:?} {harness_err}");
+        assert!(
+            !rendered.contains(sentinel),
+            "sentinel key leaked into error output: {rendered}"
+        );
     }
 }

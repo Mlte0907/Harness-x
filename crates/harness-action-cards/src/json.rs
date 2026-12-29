@@ -37,7 +37,9 @@ fn map_json_err(err: JsonError, location: &'static str) -> ActionCardError {
             ActionCardErrorCode::LimitExceeded
         }
         JsonErrorKind::DepthLimitExceeded { .. } => ActionCardErrorCode::JsonDepthExceeded,
-        JsonErrorKind::Syntax { .. } | JsonErrorKind::NonFiniteFloat => {
+        JsonErrorKind::Syntax { .. }
+        | JsonErrorKind::DuplicateKey { .. }
+        | JsonErrorKind::NonFiniteFloat => {
             ActionCardErrorCode::InvalidJson
         }
     };

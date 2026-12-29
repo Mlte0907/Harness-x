@@ -18,6 +18,7 @@ use std::io;
 use harness_credentials_local::{
     CredentialsDocumentIssue, LocalCredentialsError, LocalCredentialsErrorCode, RECOVERY_ADVICE,
 };
+use harness_host_fs::{HostFsError, HostFsErrorCode};
 use harness_types::{ErrorCode, HarnessError};
 
 /// Closed machine-routable error codes for `harness-credentials-local-host`.
@@ -29,7 +30,7 @@ pub enum CredentialsHostErrorCode {
     SymlinkRejected,
     /// POSIX file mode has group or other permission bits set (`mode & 0o077 != 0`, `index.ts:88-107`).
     InsecureFilePermissions,
-    /// Credentials document is invalid UTF-8, invalid JSON subset syntax, or fails schema validation.
+    /// Credentials document is invalid UTF-8, invalid YAML/JSON syntax, contains duplicate keys or unresolved aliases, or fails schema validation.
     DocumentInvalid,
     /// Existing file carries secret-bearing `refs`, non-ambient records, or unknown top-level keys; shape overwrite refused.
     OverwriteProtected,
@@ -176,6 +177,22 @@ impl CredentialsHostError {
             location,
             "ensure the parent directory is writable and rename the credentials file aside manually",
         )
+    }
+
+    pub(crate) fn from_host_fs_err(err: HostFsError, location: &'static str) -> Self {
+        let code = match err.code {
+            HostFsErrorCode::SymlinkRejected => CredentialsHostErrorCode::SymlinkRejected,
+            HostFsErrorCode::LimitExceeded => CredentialsHostErrorCode::LimitExceeded,
+            HostFsErrorCode::IoError => CredentialsHostErrorCode::IoError,
+        };
+        Self {
+            code,
+            issue: None,
+            expected: err.expected,
+            found: err.found,
+            location,
+            fix_hint: err.fix_hint,
+        }
     }
 
     pub(crate) fn from_local_err(err: LocalCredentialsError, location: &'static str) -> Self {

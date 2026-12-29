@@ -1,0 +1,10 @@
+[package]
+name = "harness-host-fs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared host-filesystem primitives (owner-only atomic write, symlink rejection, bounded file read) for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }

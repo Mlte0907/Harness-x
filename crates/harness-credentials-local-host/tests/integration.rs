@@ -72,7 +72,7 @@ fn count_tmp_files(dir: &Path) -> usize {
         .filter(|e| {
             e.file_name()
                 .to_str()
-                .is_some_and(|n| n.starts_with(".credentials.") && n.ends_with(".tmp"))
+                .is_some_and(|n| n.ends_with(".tmp"))
         })
         .count()
 }
@@ -389,9 +389,9 @@ fn malformed_yaml_non_utf8_and_oversized_files_fail_closed_with_redaction() {
     let tmp = TempDir::new("malformed");
     let fake_secret = "fake-dummy-malformed-secret-778899";
 
-    // 1. Non-JSON YAML document -> DocumentInvalid(Syntax) without leaking content; write refused.
-    let yaml_path = tmp.path().join("yaml_only.yaml");
-    let yaml_text = format!("version: 1\nrefs:\n  MY_REF: {fake_secret}\n");
+    // 1. Malformed YAML document -> DocumentInvalid(Syntax) without leaking content; write refused.
+    let yaml_path = tmp.path().join("malformed_yaml.yaml");
+    let yaml_text = format!("version: [unterminated\nrefs:\n  MY_REF: {fake_secret}\n");
     write_owner_only_file(&yaml_path, yaml_text.as_bytes());
     let store_yaml = CredentialsFileStore::new(&yaml_path).unwrap();
     let err = store_yaml.load_shape().unwrap_err();
@@ -399,8 +399,8 @@ fn malformed_yaml_non_utf8_and_oversized_files_fail_closed_with_redaction() {
     assert_eq!(
         err.issue,
         Some(CredentialsDocumentIssue::Syntax {
-            line: Some(1),
-            column: Some(1),
+            line: None,
+            column: None,
         })
     );
     assert!(!err.to_string().contains(fake_secret));
@@ -592,4 +592,286 @@ fn boundary_paths_limits_non_ascii_keys_and_debug_redaction() {
     assert!(!dbg_shape.contains("scope/k-0"));
 
     store.close();
+}
+
+#[test]
+fn yaml_block_document_with_comments_quotes_and_overwrite_protection() {
+    let tmp = TempDir::new("yaml-block-shape");
+    let plain_secret = "FAKE_YAML_PLAIN_SECRET_1122334455";
+    let single_secret = "FAKE_YAML_SINGLE_SECRET_6677889900";
+    let double_secret = "FAKE_YAML_DOUBLE_SECRET_AABBCCDDEE";
+    let foreign_secret = "FAKE_YAML_FOREIGN_TOOL_SECRET_ZZYY";
+
+    let yaml_path = tmp.path().join(CREDENTIALS_FILENAME);
+    let yaml_doc = format!(
+        "# Local credentials managed file\n\
+         version: 1 # current schema\n\
+         refs:\n\
+         \x20 # plain, single-quoted, and double-quoted scalars\n\
+         \x20 PLAIN_KEY: {plain_secret}\n\
+         \x20 SINGLE_KEY: '{single_secret}'\n\
+         \x20 DOUBLE_KEY: \"{double_secret}\"\n\
+         records:\n\
+         \x20 llm-pi-ai/ambient-yaml:\n\
+         \x20   kind: api-key\n\
+         other_tool: \"{foreign_secret}\"\n"
+    );
+    write_owner_only_file(&yaml_path, yaml_doc.as_bytes());
+
+    let store = CredentialsFileStore::new(&yaml_path).unwrap();
+    let loaded = store.load_shape().unwrap();
+
+    let r_plain = credential_ref("PLAIN_KEY").unwrap();
+    let r_single = credential_ref("SINGLE_KEY").unwrap();
+    let r_double = credential_ref("DOUBLE_KEY").unwrap();
+    assert_eq!(loaded.refs.len(), 3);
+    assert_eq!(loaded.refs[&r_plain].value_len, plain_secret.len());
+    assert_eq!(loaded.refs[&r_single].value_len, single_secret.len());
+    assert_eq!(loaded.refs[&r_double].value_len, double_secret.len());
+
+    let k_ambient = credential_key("llm-pi-ai", "ambient-yaml").unwrap();
+    assert_eq!(loaded.records.len(), 1);
+    match loaded.records.get(&k_ambient) {
+        Some(CredentialRecordShape::ApiKey(api)) => assert!(api.is_ambient_confirmed()),
+        other => panic!("expected ambient api-key shape, got {other:?}"),
+    }
+    assert_eq!(loaded.ignored_keys, vec!["other_tool".to_string()]);
+
+    let dbg_loaded = format!("{loaded:?}");
+    for secret in [plain_secret, single_secret, double_secret, foreign_secret] {
+        assert!(!dbg_loaded.contains(secret), "secret leaked in load Debug");
+    }
+
+    // write_shape MUST refuse to overwrite YAML docs containing refs / unknown keys.
+    let err = store.write_shape(&CredentialsShape::new()).unwrap_err();
+    assert_eq!(err.code, CredentialsHostErrorCode::OverwriteProtected);
+    let err_rendered = format!("{err:?} {err}");
+    for secret in [plain_secret, single_secret, double_secret, foreign_secret] {
+        assert!(
+            !err_rendered.contains(secret),
+            "secret leaked in OverwriteProtected error"
+        );
+    }
+    assert_eq!(fs::read_to_string(&yaml_path).unwrap(), yaml_doc);
+    store.close();
+
+    // Comment-only YAML document loads as empty store.
+    let comment_path = tmp.path().join("comment_only.yaml");
+    write_owner_only_file(
+        &comment_path,
+        b"# comment line 1\n  # indented comment line 2\n\n",
+    );
+    let comment_store = CredentialsFileStore::new(&comment_path).unwrap();
+    assert_eq!(
+        comment_store.load_shape().unwrap(),
+        ValidatedCredentialsDocument::empty()
+    );
+    comment_store.close();
+}
+
+#[test]
+fn yaml_missing_version_wrong_version_and_non_integer_version_redact_sentinels() {
+    let tmp = TempDir::new("yaml-version");
+    let version_sentinel = "FAKE_SECRET_VERSION_SENTINEL_774411";
+
+    // Missing version in non-empty YAML mapping -> DocumentInvalid(Content).
+    let flat_path = tmp.path().join("flat.yaml");
+    write_owner_only_file(
+        &flat_path,
+        format!("MY_REF: {version_sentinel}\n").as_bytes(),
+    );
+    let flat_store = CredentialsFileStore::new(&flat_path).unwrap();
+    let flat_err = flat_store.load_shape().unwrap_err();
+    assert_eq!(flat_err.code, CredentialsHostErrorCode::DocumentInvalid);
+    assert_eq!(flat_err.issue, Some(CredentialsDocumentIssue::Content));
+    assert!(!format!("{flat_err:?} {flat_err}").contains(version_sentinel));
+    flat_store.close();
+
+    // Small integer wrong version (version: 2) -> DocumentInvalid(Version).
+    let v2_path = tmp.path().join("v2.yaml");
+    write_owner_only_file(&v2_path, b"version: 2\nrefs: {}\n");
+    let v2_store = CredentialsFileStore::new(&v2_path).unwrap();
+    let v2_err = v2_store.load_shape().unwrap_err();
+    assert_eq!(v2_err.code, CredentialsHostErrorCode::DocumentInvalid);
+    assert_eq!(v2_err.issue, Some(CredentialsDocumentIssue::Version));
+    assert!(v2_err.found.contains("version 2"));
+    v2_store.close();
+
+    // String sentinel version -> DocumentInvalid(Version) with zero sentinel echo.
+    let sentinel_path = tmp.path().join("v_sentinel.yaml");
+    write_owner_only_file(
+        &sentinel_path,
+        format!("version: \"{version_sentinel}\"\nrefs: {{}}\n").as_bytes(),
+    );
+    let sentinel_store = CredentialsFileStore::new(&sentinel_path).unwrap();
+    let sentinel_err = sentinel_store.load_shape().unwrap_err();
+    assert_eq!(sentinel_err.code, CredentialsHostErrorCode::DocumentInvalid);
+    assert_eq!(sentinel_err.issue, Some(CredentialsDocumentIssue::Version));
+    assert!(!format!("{sentinel_err:?} {sentinel_err}").contains(version_sentinel));
+    sentinel_store.close();
+
+    // Non-finite YAML float (.inf) in version -> rejected cleanly without echoing.
+    let inf_path = tmp.path().join("v_inf.yaml");
+    write_owner_only_file(&inf_path, b"version: .inf\nrefs: {}\n");
+    let inf_store = CredentialsFileStore::new(&inf_path).unwrap();
+    let inf_err = inf_store.load_shape().unwrap_err();
+    assert_eq!(inf_err.code, CredentialsHostErrorCode::DocumentInvalid);
+    assert_eq!(inf_err.issue, Some(CredentialsDocumentIssue::Version));
+    assert!(!format!("{inf_err:?} {inf_err}").contains(".inf"));
+    inf_store.close();
+
+    // Non-finite YAML float as a refs value is a non-string entry, not a secret.
+    let inf_ref_path = tmp.path().join("ref_inf.yaml");
+    write_owner_only_file(&inf_ref_path, b"version: 1\nrefs:\n  MY_REF: .inf\n");
+    let inf_ref_store = CredentialsFileStore::new(&inf_ref_path).unwrap();
+    let inf_ref_err = inf_ref_store.load_shape().unwrap_err();
+    assert_eq!(inf_ref_err.code, CredentialsHostErrorCode::DocumentInvalid);
+    inf_ref_store.close();
+}
+
+#[test]
+fn yaml_and_json_duplicate_keys_are_rejected_without_echoing_sentinel_keys() {
+    let tmp = TempDir::new("dup-keys");
+    let dup_key_sentinel = "SECRET_DUP_KEY_SENTINEL_556677";
+    let dup_val_sentinel = "SECRET_DUP_VAL_SENTINEL_889900";
+
+    // 1. YAML nested duplicate key rejected; neither key nor value sentinel echoed.
+    let yaml_dup_path = tmp.path().join("yaml_dup.yaml");
+    let yaml_dup = format!(
+        "version: 1\nrefs:\n  {dup_key_sentinel}: \"{dup_val_sentinel}\"\n  {dup_key_sentinel}: \"other\"\n"
+    );
+    write_owner_only_file(&yaml_dup_path, yaml_dup.as_bytes());
+    let yaml_store = CredentialsFileStore::new(&yaml_dup_path).unwrap();
+    let yaml_err = yaml_store.load_shape().unwrap_err();
+    assert_eq!(yaml_err.code, CredentialsHostErrorCode::DocumentInvalid);
+    assert!(matches!(
+        yaml_err.issue,
+        Some(CredentialsDocumentIssue::Syntax { .. })
+    ));
+    let yaml_rendered = format!("{yaml_err:?} {yaml_err}");
+    assert!(!yaml_rendered.contains(dup_key_sentinel));
+    assert!(!yaml_rendered.contains(dup_val_sentinel));
+    yaml_store.close();
+
+    // 2. JSON duplicate key rejected (not rescued by YAML fallback); sentinel not echoed.
+    let json_dup_path = tmp.path().join("json_dup.yaml");
+    let json_dup = format!(
+        "{{\"version\":1,\"refs\":{{\"{dup_key_sentinel}\":\"{dup_val_sentinel}\",\"{dup_key_sentinel}\":\"other\"}}}}\n"
+    );
+    write_owner_only_file(&json_dup_path, json_dup.as_bytes());
+    let json_store = CredentialsFileStore::new(&json_dup_path).unwrap();
+    let json_err = json_store.load_shape().unwrap_err();
+    assert_eq!(json_err.code, CredentialsHostErrorCode::DocumentInvalid);
+    assert!(matches!(
+        json_err.issue,
+        Some(CredentialsDocumentIssue::Syntax {
+            line: Some(1),
+            column: Some(_),
+        })
+    ));
+    let json_rendered = format!("{json_err:?} {json_err}");
+    assert!(!json_rendered.contains(dup_key_sentinel));
+    assert!(!json_rendered.contains(dup_val_sentinel));
+    json_store.close();
+
+    // 3. JSON unicode-escape duplicate key also rejected.
+    let esc_dup_path = tmp.path().join("json_esc_dup.yaml");
+    write_owner_only_file(
+        &esc_dup_path,
+        br#"{"version":1,"refs":{"A":"one","\u0041":"two"}}"#,
+    );
+    let esc_store = CredentialsFileStore::new(&esc_dup_path).unwrap();
+    assert_eq!(
+        esc_store.load_shape().unwrap_err().code,
+        CredentialsHostErrorCode::DocumentInvalid
+    );
+    esc_store.close();
+}
+
+#[test]
+fn yaml_aliases_anchor_valid_unresolved_and_dos_bombs_fail_closed_safely() {
+    let tmp = TempDir::new("yaml-aliases-dos");
+    let alias_sentinel = "SECRET_UNRESOLVED_ALIAS_NAME_443322";
+    let anchor_secret = "FAKE_ANCHORED_SECRET_VALUE_99112233";
+
+    // 1. Unresolved alias fails closed without echoing alias name sentinel.
+    let unresolved_path = tmp.path().join("unresolved.yaml");
+    write_owner_only_file(
+        &unresolved_path,
+        format!("version: 1\nrefs:\n  MY_REF: *{alias_sentinel}\n").as_bytes(),
+    );
+    let unresolved_store = CredentialsFileStore::new(&unresolved_path).unwrap();
+    let unresolved_err = unresolved_store.load_shape().unwrap_err();
+    assert_eq!(
+        unresolved_err.code,
+        CredentialsHostErrorCode::DocumentInvalid
+    );
+    let unresolved_rendered = format!("{unresolved_err:?} {unresolved_err}");
+    assert!(!unresolved_rendered.contains(alias_sentinel));
+    unresolved_store.close();
+
+    // 2. Valid anchor + alias loads shape; secret sentinel absent from Debug.
+    let valid_alias_path = tmp.path().join("valid_alias.yaml");
+    write_owner_only_file(
+        &valid_alias_path,
+        format!(
+            "version: 1\nrefs:\n  PRIMARY_REF: &tok \"{anchor_secret}\"\n  SECONDARY_REF: *tok\n"
+        )
+        .as_bytes(),
+    );
+    let valid_store = CredentialsFileStore::new(&valid_alias_path).unwrap();
+    let loaded = valid_store.load_shape().unwrap();
+    let primary = credential_ref("PRIMARY_REF").unwrap();
+    let secondary = credential_ref("SECONDARY_REF").unwrap();
+    assert_eq!(loaded.refs.len(), 2);
+    assert_eq!(loaded.refs[&primary].value_len, anchor_secret.len());
+    assert_eq!(loaded.refs[&secondary].value_len, anchor_secret.len());
+    assert!(!format!("{loaded:?}").contains(anchor_secret));
+    valid_store.close();
+
+    // 3. Deeply nested YAML fails closed without panic.
+    let deep_path = tmp.path().join("deep.yaml");
+    let mut deep_yaml = String::from("version: 1\nrecords:\n  scope/grant:\n    kind: grant\n    payload:\n");
+    for i in 0..80 {
+        deep_yaml.push_str(&"  ".repeat(i + 3));
+        deep_yaml.push_str("k:\n");
+    }
+    deep_yaml.push_str(&"  ".repeat(83));
+    deep_yaml.push_str("leaf: 1\n");
+    write_owner_only_file(&deep_path, deep_yaml.as_bytes());
+    let deep_store = CredentialsFileStore::new(&deep_path).unwrap();
+    let deep_err = deep_store.load_shape().unwrap_err();
+    assert!(matches!(
+        deep_err.code,
+        CredentialsHostErrorCode::DocumentInvalid | CredentialsHostErrorCode::LimitExceeded
+    ));
+    deep_store.close();
+
+    // 4. Exponential YAML alias bomb (billion laughs) fails closed without panic or leak.
+    let bomb_secret = "FAKE_BOMB_SECRET_SENTINEL_13579";
+    let bomb_path = tmp.path().join("bomb.yaml");
+    let bomb_yaml = format!(
+        "version: 1\n\
+         records:\n\
+         \x20 scope/bomb:\n\
+         \x20   kind: grant\n\
+         \x20   payload:\n\
+         \x20     a: &a [\"{bomb_secret}\", \"{bomb_secret}\", \"{bomb_secret}\", \"{bomb_secret}\"]\n\
+         \x20     b: &b [*a, *a, *a, *a]\n\
+         \x20     c: &c [*b, *b, *b, *b]\n\
+         \x20     d: &d [*c, *c, *c, *c]\n\
+         \x20     e: &e [*d, *d, *d, *d]\n\
+         \x20     f: &f [*e, *e, *e, *e]\n\
+         \x20     g: &g [*f, *f, *f, *f]\n\
+         \x20     h: &h [*g, *g, *g, *g]\n"
+    );
+    write_owner_only_file(&bomb_path, bomb_yaml.as_bytes());
+    let bomb_store = CredentialsFileStore::new(&bomb_path).unwrap();
+    let bomb_err = bomb_store.load_shape().unwrap_err();
+    assert!(matches!(
+        bomb_err.code,
+        CredentialsHostErrorCode::DocumentInvalid | CredentialsHostErrorCode::LimitExceeded
+    ));
+    assert!(!format!("{bomb_err:?} {bomb_err}").contains(bomb_secret));
+    bomb_store.close();
 }

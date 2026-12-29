@@ -209,8 +209,10 @@ name = "harness-credentials-local-host"
 version = "0.1.0"
 dependencies = [
  "harness-caps",
+ "harness-config",
  "harness-credentials",
  "harness-credentials-local",
+ "harness-host-fs",
  "harness-types",
 ]
 
@@ -300,6 +302,14 @@ dependencies = [
 
 [[package]]
 name = "harness-host-environment"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
+name = "harness-host-fs"
 version = "0.1.0"
 dependencies = [
  "harness-caps",
@@ -484,6 +494,7 @@ name = "harness-settings-host"
 version = "0.1.0"
 dependencies = [
  "harness-caps",
+ "harness-host-fs",
  "harness-settings-form",
  "harness-types",
 ]

@@ -279,7 +279,9 @@ pub fn parse_tool_args_json(raw: &str) -> Result<ToolAskUserArgs, ToolAskUserErr
             JsonErrorKind::ByteLimitExceeded { .. }
             | JsonErrorKind::DepthLimitExceeded { .. }
             | JsonErrorKind::NodeLimitExceeded { .. } => ToolAskUserErrorCode::LimitExceeded,
-            JsonErrorKind::Syntax { .. } | JsonErrorKind::NonFiniteFloat => {
+            JsonErrorKind::Syntax { .. }
+            | JsonErrorKind::DuplicateKey { .. }
+            | JsonErrorKind::NonFiniteFloat => {
                 ToolAskUserErrorCode::InvalidArgs
             }
         };

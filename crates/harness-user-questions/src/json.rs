@@ -38,7 +38,9 @@ fn map_json_err(err: JsonError, location: &'static str) -> UserQuestionError {
         JsonErrorKind::ByteLimitExceeded { .. }
         | JsonErrorKind::DepthLimitExceeded { .. }
         | JsonErrorKind::NodeLimitExceeded { .. } => UserQuestionErrorCode::LimitExceeded,
-        JsonErrorKind::Syntax { .. } | JsonErrorKind::NonFiniteFloat => {
+        JsonErrorKind::Syntax { .. }
+        | JsonErrorKind::DuplicateKey { .. }
+        | JsonErrorKind::NonFiniteFloat => {
             UserQuestionErrorCode::InvalidProjectionState
         }
     };

@@ -16,6 +16,7 @@
 use std::fmt;
 use std::io;
 
+use harness_host_fs::{HostFsError, HostFsErrorCode};
 use harness_settings_form::{
     SettingsConflict, SettingsFormError, SettingsFormErrorCode, SETTINGS_CONFLICT_CODE,
 };
@@ -169,6 +170,22 @@ impl SettingsHostError {
             location,
             fix_hint,
         )
+    }
+
+    pub(crate) fn from_host_fs_err(err: HostFsError, location: &'static str) -> Self {
+        let code = match err.code {
+            HostFsErrorCode::SymlinkRejected => SettingsHostErrorCode::SymlinkRejected,
+            HostFsErrorCode::LimitExceeded => SettingsHostErrorCode::LimitExceeded,
+            HostFsErrorCode::IoError => SettingsHostErrorCode::IoError,
+        };
+        Self {
+            code,
+            expected: err.expected,
+            found: err.found,
+            location,
+            fix_hint: err.fix_hint,
+            conflict: None,
+        }
     }
 
     pub(crate) fn from_form_err(err: SettingsFormError, location: &'static str) -> Self {

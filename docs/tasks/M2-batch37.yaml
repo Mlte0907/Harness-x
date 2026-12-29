@@ -1,0 +1,62 @@
+# M2 第三十七批 batch36 Advisory A1 去重 + credentials YAML 子集形状读取
+batch: M2-batch37
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch36 复审 (邮件 id 1500883666447062, APPROVE 0 Blocking/2 Advisory, commit 17cb67e) A1: settings-host DupKeyScanner 约500行二次扫描 + atomic.rs 与 credentials-local-host 重复 -> 本批采纳: harness-types JSON 解析加可选严格重复键 (单遍, 默认行为不变), settings-host 删 DupKeyScanner 改用之; 抽共享 harness-host-fs crate (原子写/父目录+文件 symlink 校验/有界读), settings-host 与 credentials-local-host 迁移共用, 删两份 atomic.rs 重复"
+  - "batch36 A2: 多进程并发 (revision/.imported/lstat+open TOCTOU) 待 host-lock/watcher withFileLock+O_NOFOLLOW, YAML 升级保持 uniqueKeys -> 锁部分登记 host-lock 批不冒充; uniqueKeys 部分本批 credentials YAML 子集先行落地 (重复键拒绝与 settings JSON 语义一致)"
+  - "本批采纳: AGENTS.md 状态行 batch36 标已复审放行 (APPROVE 0 Blocking/2 Advisory) + batch37 同步"
+remaining_after_batch:
+  - "host-lock/watcher (withFileLock/O_NOFOLLOW/reset 锁内探测)、credentials secret 值读写与完整 YAML AST/注释保留渲染、settings Cordis Forms 装配、session-search sqlite 依赖决策、sandbox/evaluator (等 Gemini 最高档) 延后"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 公开 API 输入不可 panic; checked 算术; 数量/字节/深度上限防 DoS; 读文件 stat 限大小+take(max+1); 生产零 unwrap/expect/panic"
+  - "零新第三方依赖 (yaml-rust2 已在 workspace, 仅 harness-config 既有; 本批如需 YAML 解析优先复用 harness-config::yaml_safe 或纯 std 子集, 不新增依赖); 新/改 crate forbid(unsafe_code); host IO crate declared_caps()=[Cap::Fs], 纯逻辑 harness-types caps 不变"
+  - "凭据 secret 不落明文: YAML 读取只产形状投影 (refs 名集合/记录 kind 与 key/ignored 计数/值仅长度), secret 值不存入结构体、不进 Debug/错误/日志; 错误不回显文档原文/路径全文 (上游 index.ts:115-183 describeYamlError 只出 code+位置)"
+  - "显式路径注入无 env/cwd/时钟默认; 原子写语义不变 (O_EXCL tmp 0o600+sync+rename+POSIX 父目录 fsync, 父目录 0o700, symlink 拒绝); 既有公开 API 与行为不回归 (978 测试只增不减)"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回; close(self) typestate 消费"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/credentials/credentials-local/src/{index,document-recovery}.ts, upstream/dsh/packages/util/atomic-write/src/index.ts, upstream/blood-guide/, crates/harness-types/src/json.rs, crates/harness-settings-host/src/{lib,json_doc,atomic}.rs, crates/harness-credentials-local-host/src/{lib,atomic,error}.rs, crates/harness-config/src/yaml_safe.rs"
+cards:
+  - card_id: M2-086
+    title: "batch36 A1 去重: harness-types 严格重复键单遍解析 + harness-host-fs 共享原子写/有界读"
+    upstream_group: "packages/util/atomic-write + packages/settings/settings uniqueKeys 语义投影"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-host-fs
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "harness-types JsonLimits 或新 options 加 strict_duplicate_keys (默认 false 保持既有 last-key-wins 兼容, 现有调用方零行为变化); true 时任意层级重复键 (含转义等价键) 单遍解析期 fail-closed, 错误 kind 结构化不回显键原文超限部分"
+      - "settings-host 删 DupKeyScanner 二次扫描, 改 strict 模式; 既有重复键/畸形/超大测试全过"
+      - "新 crate harness-host-fs (workspace +1): write_owner_only_atomic / 父目录与文件 symlink 校验 / 有界读 (stat+take) / mkdir 0o700, declared_caps=[Cap::Fs], forbid unsafe, 错误闭集结构化五字段脱敏; settings-host 与 credentials-local-host 迁移共用并删各自 atomic.rs (或薄 re-export 保持公开 API 兼容并注明)"
+      - "迁移后两 host crate 行为不变: 权限位/symlink 拒绝/失败清 tmp/Windows fsync no-op 登记 CI"
+  - card_id: M2-087
+    title: "credentials YAML 子集形状读取 (uniqueKeys/alias 拒绝/secret 仅长度投影)"
+    upstream_group: "packages/credentials/credentials-local (index.ts parseCredentialsDocument 形状投影子集; secret 值读写/AST 渲染延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-credentials-local-host
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "load_shape 接受非 JSON 的 YAML 子集文档: 顶层 mapping (version/refs/records/ignored), 块映射/标量 (plain/single/double quoted)/注释/空文档; 经 harness-config::yaml_safe 既有安全解析或等价有界子集, 深度/节点/字节上限 fail-closed"
+      - "uniqueKeys: 任意层级重复键拒绝 (index.ts:183,269); alias/anchor 展开拒绝或有界且不可解析 alias fail-closed (index.ts:195-206), 不回显 alias 名/secret"
+      - "version 语义对齐: 空文档=空 store 无需 version; 非空缺 version=content issue (flat layout 提示投影); version!=DOCUMENT_VERSION=version issue, 非小整数不回显原值 (index.ts:213-240)"
+      - "形状投影复用 validate_credentials_document: refs 只留合法名集合、records 只留 kind/key 形状、ignored 只计数; secret 值不存结构体, Debug/错误零 secret/零原文; write_shape 覆盖保护不变 (含 refs/未知键文档拒绝覆盖)"
+      - "JSON 子集文档继续可读 (JSON 是 YAML 子集或双路解析均可, 重复键两路都拒绝); 畸形/超大/非 UTF-8/深嵌套/alias 炸弹 fail-closed 不 panic"
+      - "集成测试临时目录: YAML 往返形状、注释/引号标量、重复键、alias、缺 version、错 version、secret 不进 Debug/错误 (哨兵字符串断言)、既有 JSON 路径不回归"
+      - "cargo test --workspace 全绿 (基线 978 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, sandbox-implementation, js-evaluator, env-or-cwd-defaults, clock-or-env-read, session-search-sqlite, secret-value-persistence]
+known_differences:
+  - "YAML 为形状读取子集 (块映射/标量/注释), 完整 YAML AST/注释保留渲染/flow 集合全语义/secret 值读写延后 host 批; 子集外构造 fail-closed 不误读不覆盖"
+  - "跨进程锁/O_NOFOLLOW 仍登记 host-lock 批 (batch36 A2), 本批不宣称消除 TOCTOU"
+  - "Windows fsync_directory no-op 对齐 atomic.ts; Windows 实机验证登记 CI"
+review_record:
+  author: "agy 主写; Muse 审核小修 2 处 (两 host atomic.rs 薄 re-export shim 防 snapshot 删文件孤儿旧实现 + YAML .inf/.nan 投影非有限 Float 使 typed 位置拒绝并加 refs .inf 测试)"
+  status: "已完成, 待推送确认 (推送后回填 commit)"
+  verification: "Muse 独立重跑 RUSTFLAGS=-D warnings cargo test --workspace: 988 passed/0 failed (基线 978, +10), 71 crates (70+1 harness-host-fs), 零警告"
+  claude_audit: "出处核实 (uniqueKeys index.ts:183,269; describeYamlError 115-183; atomic-write 47-84; storage-json atomic.ts 18-51); secret 回显审计 (yaml_safe 错误文本全丢弃只出 code、ConfigValue Debug 不打印、哨兵测试); 无现编 API; 行为保持 (错误码/权限位/symlink/覆盖保护/reset 映射)"
+  gemini_review: "gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (本批非 P0/sandbox/evaluator 可降档): APPROVE 0 Blocking/4 Advisory"
+  advisory_disposition:
+    - "A1 YAML 语法错误只有 code 无行列 (yaml_safe 位置随回显文本丢弃) -> 登记: 后续给 yaml_safe 加不回显的位置型错误再恢复 describeYamlError 位置 parity, 本批不冒充"
+    - "A2 YAML merge key << 不展开 (fail-closed: 记录内未知字段拒绝/顶层进 ignored 触发覆盖保护) -> 已知差异登记, 完整 YAML AST 批再议"
+    - "A3 Windows 目录 fsync no-op 弱于 POSIX -> 既有登记 CI 实机验证, 对齐 atomic.ts"
+    - "A4 JsonLimits strict_duplicate_keys 默认 false, 新 config 类解析方须显式 opt-in -> 登记后续 host/config 批检查项, settings/credentials 已 opt-in"
+  next_batch_suggestion: "host-lock/watcher (withFileLock/O_NOFOLLOW/reset 锁内探测, batch36 A2 锁部分) 或 settings Cordis Forms 装配; sandbox/evaluator 仍等 Gemini 最高档; 不发 0.1.1"

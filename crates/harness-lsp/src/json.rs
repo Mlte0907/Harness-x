@@ -37,6 +37,7 @@ fn map_json_err(err: JsonError, location: &'static str) -> LspError {
         JsonErrorKind::DepthLimitExceeded { .. }
         | JsonErrorKind::NodeLimitExceeded { .. }
         | JsonErrorKind::Syntax { .. }
+        | JsonErrorKind::DuplicateKey { .. }
         | JsonErrorKind::NonFiniteFloat => LspErrorCode::LspProtocolError,
     };
     LspError::new(

@@ -78,7 +78,7 @@ fn count_tmp_files(dir: &Path) -> usize {
         .filter(|e| {
             e.file_name()
                 .to_str()
-                .is_some_and(|n| n.starts_with(".settings.") && n.ends_with(".tmp"))
+                .is_some_and(|n| n.ends_with(".tmp"))
         })
         .count()
 }

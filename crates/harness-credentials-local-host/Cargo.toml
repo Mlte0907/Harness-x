@@ -7,6 +7,8 @@ description = "Host-filesystem shape-only credentials store (.credentials.yaml) 
 
 [dependencies]
 harness-caps = { path = "../harness-caps" }
+harness-config = { path = "../harness-config" }
 harness-credentials = { path = "../harness-credentials" }
 harness-credentials-local = { path = "../harness-credentials-local" }
+harness-host-fs = { path = "../harness-host-fs" }
 harness-types = { path = "../harness-types" }

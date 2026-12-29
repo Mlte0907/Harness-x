@@ -7,5 +7,6 @@ description = "Host-filesystem JSON-subset settings document store (load/update/
 
 [dependencies]
 harness-caps = { path = "../harness-caps" }
+harness-host-fs = { path = "../harness-host-fs" }
 harness-settings-form = { path = "../harness-settings-form" }
 harness-types = { path = "../harness-types" }

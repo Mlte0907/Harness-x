@@ -15,16 +15,21 @@
 //!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:36-109`
 //!     (`CREDENTIALS_FILENAME`, `GROUP_OTHER_BITS`, `assertOwnerOnly` POSIX mode
 //!     `0o077` check)
-//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:132-266,901-917`
-//!     (`DOCUMENT_VERSION`, `loadInitial` ENOENT = empty store, document validation
+//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:115-266,901-917`
+//!     (`describeYamlError` secret-safe diagnostics, `DOCUMENT_VERSION`,
+//!     `parseCredentialsDocument` `uniqueKeys: true` / alias resolution /
+//!     version checks, `loadInitial` ENOENT = empty store, document validation
 //!     reused via `harness_credentials_local::validate_credentials_document`)
 //!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:818,839,882,939`
 //!     (atomic write `mode: 0o600`, `dirMode: 0o700`)
 //!   - `upstream/dsh/packages/credentials/credentials-local/src/document-recovery.ts:216-237`
 //!     (`resetCredentialsDocument`: rename to `<path>.bak-<stamp_ms>[-<ordinal>]`,
 //!     content and permission bits unchanged, missing = `None`)
-//!   - `upstream/dsh/packages/util/atomic-write/src/index.ts:47-84`
-//!     (`writeFileAtomic` with `O_EXCL` `0o600` sibling tmp + `dirMode: 0o700` + rename)
+//!   - `upstream/dsh/packages/util/atomic-write/src/index.ts:47-84` &
+//!     `upstream/dsh/packages/storage/storage-json/src/atomic.ts:18-51`
+//!     (`writeFileAtomic` with `O_EXCL` `0o600` sibling tmp + `dirMode: 0o700` +
+//!     rename + POSIX parent fsync, shared via `harness-host-fs` in
+//!     `docs/tasks/M2-batch37.yaml` M2-086)
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/packages.txt:27-30` & `AGENTS.md` §4 Invariant #2
 //!     (`declared_caps() -> vec![Cap::Fs]`; pure logic crate
@@ -37,18 +42,25 @@
 //!   - `upstream/blood-guide/style.txt:36-46` & `traps.txt:19-28` (closed error
 //!     enum, Bar v2 stat-before-read + `take(max+1)` size cap, checked
 //!     arithmetic, redacted `Debug`/errors, zero panics on public APIs)
-//! - **Known differences** (`docs/tasks/M2-batch35.yaml`):
+//! - **Known differences** (`docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch37.yaml`):
 //!   - Shape-only subset: secret value read/write (`refs`, `grant` payloads,
-//!     key/env values), full YAML parser/comment-preserving AST renderer,
-//!     `chokidar` watcher, `withFileLock` cross-process locking, and
-//!     `launch-environment` resolution are deferred to later host batches.
-//!   - Documents are parsed and rendered as the JSON subset of YAML using
-//!     `harness_types::parse_json_with_limits` (valid JSON is valid YAML 1.2,
-//!     so upstream's YAML parser reads files produced here). Non-JSON YAML
-//!     documents fail closed with [`CredentialsHostErrorCode::DocumentInvalid`]
-//!     (`Syntax`) rather than being misread or overwritten. Note that
-//!     `parse_json_with_limits` follows RFC-8259 last-key-wins on duplicate JSON
-//!     object keys whereas upstream YAML `uniqueKeys: true` rejects duplicates.
+//!     key/env values), full comment-preserving YAML AST renderer, `chokidar`
+//!     watcher, `withFileLock` cross-process locking, and `launch-environment`
+//!     resolution are deferred to later host batches.
+//!   - `load_shape` parses strict JSON first (`strict_duplicate_keys = true`)
+//!     and falls back to bounded YAML 1.2 subset parsing via
+//!     `harness_config::parse_yaml_bounded` (block mappings, plain/single/double
+//!     quoted scalars, comments, empty/comment-only documents, bounded
+//!     anchor/alias expansion with unresolved aliases rejected, duplicate
+//!     mapping keys rejected in both JSON and YAML). All `yaml_safe` diagnostic
+//!     text is discarded and mapped to code-only diagnostics so secret values,
+//!     keys, and alias names never leak. `write_shape` still persists canonical
+//!     JSON-subset output (valid YAML 1.2) and refuses to overwrite any YAML or
+//!     JSON document containing `refs`, non-ambient records, or unknown keys.
+//!   - `load_shape` uses `harness_host_fs::reject_symlink_parent` for the parent
+//!     check and keeps direct `lstat` -> `check_owner_only` -> `open` -> `fstat`
+//!     -> `check_owner_only` -> `take(max+1)` locally so Unix `0o077` mode
+//!     enforcement stays ordered between stat and read.
 //!   - [`CredentialsFileStore::reset_aside`] takes caller-injected `stamp_ms: u64`
 //!     instead of reading `Date.now()` and omits cross-process file locking
 //!     (deferred), keeping `declared_caps() == [Cap::Fs]`.
@@ -58,15 +70,15 @@
 //!     following or writing through (`O_NOFOLLOW`/`openat` deferred to host-lock
 //!     batch).
 //!   - Windows `fsync_directory` is a no-op (aligned with `atomic.ts:42-50`), and
-//!     rename failure runs `TmpFileGuard` cleanup; real Windows host verification
-//!     is tracked in cross-platform CI/host batches (batch34 Advisory A1).
+//!     rename failure runs `TmpFileGuard` cleanup via `harness-host-fs`; real
+//!     Windows host verification is tracked in cross-platform CI/host batches.
 
 #![forbid(unsafe_code)]
 
 pub mod atomic;
 pub mod error;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
@@ -77,6 +89,7 @@ use std::path::{Path, PathBuf};
 use std::os::unix::fs::PermissionsExt;
 
 use harness_caps::Cap;
+use harness_config::{parse_yaml_bounded, ConfigValue, YamlLimits};
 use harness_credentials::{CredentialKey, CredentialRecordShape};
 pub use harness_credentials_local::{
     CredentialsDocumentIssue, ValidatedCredentialsDocument, CREDENTIALS_FILENAME, DOCUMENT_VERSION,
@@ -85,12 +98,19 @@ pub use harness_credentials_local::{
 #[cfg(unix)]
 use harness_credentials_local::{check_owner_only, PlatformKind};
 use harness_credentials_local::{format_backup_path_candidate, validate_credentials_document};
+pub use harness_host_fs::MAX_TMP_CREATE_ATTEMPTS;
 use harness_types::{
     parse_json_with_limits, push_checked_json, push_escaped_json, JsonErrorKind, JsonLimits,
+    JsonValue,
 };
 
-pub use atomic::MAX_TMP_CREATE_ATTEMPTS;
 pub use error::{CredentialsHostError, CredentialsHostErrorCode};
+
+/// Constant source label passed to `harness_config::parse_yaml_bounded` (never the file path).
+const YAML_SOURCE_LABEL: &str = "credentials";
+
+/// Bar v2 cap on YAML alias expansions in a credentials document.
+const DEFAULT_YAML_MAX_ALIASES: usize = 64;
 
 /// Bar v2 upper bound on ordinal collision probes (`<path>.bak-<stamp_ms>-<ordinal>`)
 /// during [`CredentialsFileStore::reset_aside`].
@@ -278,15 +298,22 @@ impl CredentialsFileStore {
     ///   [`CredentialsHostErrorCode::InsecureFilePermissions`] (reporting only
     ///   octal mode, never path).
     /// - Stat-before-read + `take(max + 1)` enforces `max_document_bytes`.
-    /// - Empty or whitespace-only file returns [`ValidatedCredentialsDocument::empty`].
-    /// - Parses JSON subset and validates via `validate_credentials_document`;
-    ///   raw text and parsed secret strings are dropped before returning.
+    /// - Empty, whitespace-only, or comment-only YAML file returns
+    ///   [`ValidatedCredentialsDocument::empty`].
+    /// - Parses strict JSON first (`strict_duplicate_keys = true`), falling
+    ///   back to bounded YAML 1.2 subset parsing via `harness_config::parse_yaml_bounded`,
+    ///   and validates via `validate_credentials_document`; raw text and parsed
+    ///   secret strings are dropped before returning.
     pub fn load_shape(&self) -> Result<ValidatedCredentialsDocument, CredentialsHostError> {
         let location =
-            "harness-credentials-local-host::CredentialsFileStore::load_shape (credentials-local/src/index.ts:88-107,901-917)";
+            "harness-credentials-local-host::CredentialsFileStore::load_shape (credentials-local/src/index.ts:88-107,115-266,901-917)";
         if let Some(parent) = self.path.parent() {
-            atomic::reject_symlink_parent(parent, location)?;
+            harness_host_fs::reject_symlink_parent(parent, location)
+                .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?;
         }
+        // Keep lstat -> check_owner_only -> open -> fstat -> check_owner_only -> take(max+1)
+        // inline here rather than calling harness_host_fs::read_bounded_file so Unix 0o077
+        // mode enforcement always runs before any bytes are read.
         let lmeta = match fs::symlink_metadata(&self.path) {
             Ok(m) => m,
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -423,13 +450,55 @@ impl CredentialsFileStore {
             return Ok(ValidatedCredentialsDocument::empty());
         }
 
-        let parsed = parse_json_with_limits(&text, self.json_limits).map_err(|err| {
-            map_json_parse_error(&text, err.kind, location)
-        })?;
+        let parsed = self.parse_credentials_text(&text, location)?;
 
         let validated = validate_credentials_document(&parsed, None)
             .map_err(|err| CredentialsHostError::from_local_err(err, location))?;
         Ok(validated)
+    }
+
+    fn parse_credentials_text(
+        &self,
+        text: &str,
+        location: &'static str,
+    ) -> Result<JsonValue, CredentialsHostError> {
+        let strict_limits = self.json_limits.with_strict_duplicate_keys(true);
+        match parse_json_with_limits(text, strict_limits) {
+            Ok(json) => return Ok(json),
+            Err(err)
+                if matches!(
+                    err.kind,
+                    JsonErrorKind::ByteLimitExceeded { .. }
+                        | JsonErrorKind::DepthLimitExceeded { .. }
+                        | JsonErrorKind::NodeLimitExceeded { .. }
+                        | JsonErrorKind::DuplicateKey { .. }
+                ) =>
+            {
+                return Err(map_json_parse_error(text, err.kind, location));
+            }
+            Err(_) => {}
+        }
+
+        let yaml_limits = YamlLimits {
+            max_bytes: self.max_document_bytes.min(self.json_limits.max_bytes),
+            max_depth: self.json_limits.max_depth,
+            max_aliases: DEFAULT_YAML_MAX_ALIASES,
+            max_expanded_nodes: self.json_limits.max_nodes,
+        };
+        let config_val = parse_yaml_bounded(YAML_SOURCE_LABEL, text, yaml_limits).map_err(|err| {
+            // Secret hygiene: discard yaml_safe expected/found/location/fix_hint completely
+            // because yaml_safe may echo duplicate key text, tags, alias names, or scalars.
+            CredentialsHostError::invalid_document(
+                CredentialsDocumentIssue::Syntax {
+                    line: None,
+                    column: None,
+                },
+                "valid YAML or JSON credentials document",
+                format!("yaml_parse_error_code={}", err.code),
+                location,
+            )
+        })?;
+        config_value_to_json(config_val, self.json_limits, location)
     }
 
     /// Atomically write a shape-only ambient credentials document (`0o600` file,
@@ -462,61 +531,50 @@ impl CredentialsFileStore {
                 "construct CredentialsFileStore with an explicit parent directory",
             )
         })?;
-        atomic::reject_symlink_parent(parent, location)?;
+        harness_host_fs::reject_symlink_parent(parent, location)
+            .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?;
 
         // Overwrite protection: inspect existing target before modifying anything.
-        match fs::symlink_metadata(&self.path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(CredentialsHostError::new(
-                        CredentialsHostErrorCode::SymlinkRejected,
-                        "non-symlink credentials file path",
-                        "is_symlink=true",
-                        location,
-                        "remove or replace the symlink before writing a credentials document",
-                    ));
-                }
-                let existing = self.load_shape()?;
-                let non_ambient_records = existing
-                    .records
-                    .values()
-                    .filter(|rec| match rec {
-                        CredentialRecordShape::ApiKey(api) => !api.is_ambient_confirmed(),
-                        CredentialRecordShape::Grant(_) => true,
-                    })
-                    .count();
-                if !existing.refs.is_empty()
-                    || non_ambient_records > 0
-                    || !existing.ignored_keys.is_empty()
-                {
-                    return Err(CredentialsHostError::new(
-                        CredentialsHostErrorCode::OverwriteProtected,
-                        "empty or shape-only ambient credentials document",
-                        format!(
-                            "refs_count={}, non_ambient_records={}, ignored_keys_count={}",
-                            existing.refs.len(),
-                            non_ambient_records,
-                            existing.ignored_keys.len()
-                        ),
-                        location,
-                        "refuse shape overwrite of a secret-bearing or foreign document; use load_shape or reset_aside instead",
-                    ));
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(CredentialsHostError::from_io(
-                    "lstat existing credentials document",
-                    &e,
+        if harness_host_fs::reject_symlink_file(&self.path, location)
+            .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?
+        {
+            let existing = self.load_shape()?;
+            let non_ambient_records = existing
+                .records
+                .values()
+                .filter(|rec| match rec {
+                    CredentialRecordShape::ApiKey(api) => !api.is_ambient_confirmed(),
+                    CredentialRecordShape::Grant(_) => true,
+                })
+                .count();
+            if !existing.refs.is_empty()
+                || non_ambient_records > 0
+                || !existing.ignored_keys.is_empty()
+            {
+                return Err(CredentialsHostError::new(
+                    CredentialsHostErrorCode::OverwriteProtected,
+                    "empty or shape-only ambient credentials document",
+                    format!(
+                        "refs_count={}, non_ambient_records={}, ignored_keys_count={}",
+                        existing.refs.len(),
+                        non_ambient_records,
+                        existing.ignored_keys.len()
+                    ),
                     location,
-                    "verify parent directory permissions before writing",
+                    "refuse shape overwrite of a secret-bearing or foreign document; use load_shape or reset_aside instead",
                 ));
             }
         }
 
         let rendered = render_shape_json(shape, self.max_document_bytes, location)?;
 
-        atomic::write_owner_only_atomic(&self.path, parent, rendered.as_bytes(), location)
+        harness_host_fs::write_owner_only_atomic(
+            &self.path,
+            parent,
+            rendered.as_bytes(),
+            location,
+        )
+        .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))
     }
 
     /// Move an existing credentials document aside to
@@ -531,14 +589,15 @@ impl CredentialsFileStore {
         let location =
             "harness-credentials-local-host::CredentialsFileStore::reset_aside (credentials-local/src/document-recovery.ts:216-237)";
         if let Some(parent) = self.path.parent() {
-            atomic::reject_symlink_parent(parent, location).map_err(|err| {
-                if err.code == CredentialsHostErrorCode::SymlinkRejected {
-                    err
+            harness_host_fs::reject_symlink_parent(parent, location).map_err(|err| {
+                let mapped = CredentialsHostError::from_host_fs_err(err, location);
+                if mapped.code == CredentialsHostErrorCode::SymlinkRejected {
+                    mapped
                 } else {
                     CredentialsHostError::new(
                         CredentialsHostErrorCode::DocumentResetFailed,
-                        err.expected,
-                        err.found,
+                        mapped.expected,
+                        mapped.found,
                         location,
                         "ensure the parent directory is accessible and rename the credentials file aside manually",
                     )
@@ -610,7 +669,7 @@ impl CredentialsFileStore {
         })?;
 
         if let Some(parent) = self.path.parent() {
-            atomic::fsync_directory(parent, location).map_err(|err| {
+            harness_host_fs::fsync_directory(parent, location).map_err(|err| {
                 CredentialsHostError::new(
                     CredentialsHostErrorCode::DocumentResetFailed,
                     err.expected,
@@ -754,8 +813,20 @@ fn map_json_parse_error(
                     line: Some(line),
                     column: Some(column),
                 },
-                "valid JSON-subset credentials document",
+                "valid YAML or JSON credentials document",
                 format!("syntax error at line={line}, column={column}"),
+                location,
+            )
+        }
+        JsonErrorKind::DuplicateKey { pos, depth, .. } => {
+            let (line, column) = compute_line_col(text.as_bytes(), pos);
+            CredentialsHostError::invalid_document(
+                CredentialsDocumentIssue::Syntax {
+                    line: Some(line),
+                    column: Some(column),
+                },
+                "unique mapping keys in credentials document",
+                format!("duplicate key at depth={depth}, line={line}, column={column}"),
                 location,
             )
         }
@@ -765,6 +836,130 @@ fn map_json_parse_error(
             "non_finite_float",
             location,
         ),
+    }
+}
+
+/// Parse a YAML 1.2 core-schema real scalar already accepted by
+/// `harness_config::yaml_safe` (finite decimal or `.inf`/`.nan` spellings).
+/// Unparseable residue maps to NaN so typed validation rejects it fail-closed
+/// instead of treating it as a string secret.
+fn parse_yaml_real(raw: &str) -> f64 {
+    match raw {
+        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" => f64::INFINITY,
+        "-.inf" | "-.Inf" | "-.INF" => f64::NEG_INFINITY,
+        ".nan" | ".NaN" | ".NAN" => f64::NAN,
+        _ => raw.parse::<f64>().unwrap_or(f64::NAN),
+    }
+}
+
+fn config_value_to_json(
+    value: ConfigValue,
+    limits: JsonLimits,
+    location: &'static str,
+) -> Result<JsonValue, CredentialsHostError> {
+    let mut nodes: usize = 0;
+    config_value_to_json_inner(value, 0, &mut nodes, limits, location)
+}
+
+fn config_value_to_json_inner(
+    value: ConfigValue,
+    depth: usize,
+    nodes: &mut usize,
+    limits: JsonLimits,
+    location: &'static str,
+) -> Result<JsonValue, CredentialsHostError> {
+    if depth > limits.max_depth {
+        return Err(CredentialsHostError::new(
+            CredentialsHostErrorCode::LimitExceeded,
+            format!("YAML nesting depth <= {}", limits.max_depth),
+            format!("depth={depth}"),
+            location,
+            "reduce nesting depth in credentials document",
+        ));
+    }
+    *nodes = nodes.checked_add(1).ok_or_else(|| {
+        CredentialsHostError::new(
+            CredentialsHostErrorCode::LimitExceeded,
+            format!("YAML node count <= {}", limits.max_nodes),
+            "nodes=overflow",
+            location,
+            "reduce complexity in credentials document",
+        )
+    })?;
+    if *nodes > limits.max_nodes {
+        return Err(CredentialsHostError::new(
+            CredentialsHostErrorCode::LimitExceeded,
+            format!("YAML node count <= {}", limits.max_nodes),
+            format!("nodes={}", *nodes),
+            location,
+            "reduce node count in credentials document",
+        ));
+    }
+    match value {
+        ConfigValue::Null => Ok(JsonValue::Null),
+        ConfigValue::Bool(b) => Ok(JsonValue::Bool(b)),
+        ConfigValue::Int(n) => Ok(JsonValue::Int(n)),
+        ConfigValue::String(s) => Ok(JsonValue::String(s)),
+        // YAML non-finite floats (.inf/.nan) project to non-finite Float so
+        // validate_credentials_document rejects them in typed positions
+        // (version -> Version issue, refs value -> non-string entry) exactly
+        // like upstream, while ignored top-level keys stay ignored. They are
+        // never re-encoded: encode_json_with_options rejects NonFiniteFloat.
+        ConfigValue::Real(s) => Ok(JsonValue::Float(parse_yaml_real(&s))),
+        ConfigValue::Seq(items) => {
+            let next_depth = depth.checked_add(1).ok_or_else(|| {
+                CredentialsHostError::new(
+                    CredentialsHostErrorCode::LimitExceeded,
+                    format!("YAML nesting depth <= {}", limits.max_depth),
+                    "depth=overflow",
+                    location,
+                    "reduce nesting depth in credentials document",
+                )
+            })?;
+            if next_depth > limits.max_depth {
+                return Err(CredentialsHostError::new(
+                    CredentialsHostErrorCode::LimitExceeded,
+                    format!("YAML nesting depth <= {}", limits.max_depth),
+                    format!("depth={next_depth}"),
+                    location,
+                    "reduce nesting depth in credentials document",
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(config_value_to_json_inner(
+                    item, next_depth, nodes, limits, location,
+                )?);
+            }
+            Ok(JsonValue::Array(out))
+        }
+        ConfigValue::Map(map) => {
+            let next_depth = depth.checked_add(1).ok_or_else(|| {
+                CredentialsHostError::new(
+                    CredentialsHostErrorCode::LimitExceeded,
+                    format!("YAML nesting depth <= {}", limits.max_depth),
+                    "depth=overflow",
+                    location,
+                    "reduce nesting depth in credentials document",
+                )
+            })?;
+            if next_depth > limits.max_depth {
+                return Err(CredentialsHostError::new(
+                    CredentialsHostErrorCode::LimitExceeded,
+                    format!("YAML nesting depth <= {}", limits.max_depth),
+                    format!("depth={next_depth}"),
+                    location,
+                    "reduce nesting depth in credentials document",
+                ));
+            }
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                let converted =
+                    config_value_to_json_inner(v, next_depth, nodes, limits, location)?;
+                out.insert(k, converted);
+            }
+            Ok(JsonValue::Object(out))
+        }
     }
 }
 
