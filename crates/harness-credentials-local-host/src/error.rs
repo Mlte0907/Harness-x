@@ -6,6 +6,8 @@
 //!     (`CREDENTIALS_DOCUMENT_ERROR_CODES`, `CredentialsDocumentIssue`, `RECOVERY_ADVICE`)
 //!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:88-109,174-266`
 //!     (`assertOwnerOnly`, `parseCredentialsDocument`)
+//!   - `upstream/dsh/packages/util/atomic-write/src/index.ts:210-231`
+//!     (`FileLockError` / `FILE_LOCK_TIMEOUT`)
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/style.txt:36-46` (closed discriminant enum)
 //!   - `upstream/blood-guide/traps.txt:19-28` & `AGENTS.md` §6 (structured
@@ -36,15 +38,17 @@ pub enum CredentialsHostErrorCode {
     OverwriteProtected,
     /// Moving the credentials document aside failed (`CREDENTIALS_DOCUMENT_RESET_FAILED`, `document-recovery.ts:216-237`).
     DocumentResetFailed,
-    /// File size, JSON bounds, record count, or retry count exceeded Bar v2 limits.
+    /// File size, JSON bounds, record count, wait/poll/debounce bounds, or retry count exceeded Bar v2 limits.
     LimitExceeded,
+    /// Cross-process writer lock remained held past `wait_ms` (`FILE_LOCK_TIMEOUT`, `atomic-write/src/index.ts:210-231`).
+    LockTimeout,
     /// Host filesystem operation failed (`open`, `stat`, `read`, `write`, `sync`, `rename`, `mkdir`).
     IoError,
 }
 
 impl CredentialsHostErrorCode {
     /// All error code variants in declaration order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::InvalidPath,
         Self::SymlinkRejected,
         Self::InsecureFilePermissions,
@@ -52,6 +56,7 @@ impl CredentialsHostErrorCode {
         Self::OverwriteProtected,
         Self::DocumentResetFailed,
         Self::LimitExceeded,
+        Self::LockTimeout,
         Self::IoError,
     ];
 
@@ -65,6 +70,7 @@ impl CredentialsHostErrorCode {
             Self::OverwriteProtected => "OVERWRITE_PROTECTED",
             Self::DocumentResetFailed => "CREDENTIALS_DOCUMENT_RESET_FAILED",
             Self::LimitExceeded => "LIMIT_EXCEEDED",
+            Self::LockTimeout => "FILE_LOCK_TIMEOUT",
             Self::IoError => "IO_ERROR",
         }
     }
@@ -79,6 +85,7 @@ impl CredentialsHostErrorCode {
             "OVERWRITE_PROTECTED" => Some(Self::OverwriteProtected),
             "CREDENTIALS_DOCUMENT_RESET_FAILED" => Some(Self::DocumentResetFailed),
             "LIMIT_EXCEEDED" => Some(Self::LimitExceeded),
+            "FILE_LOCK_TIMEOUT" => Some(Self::LockTimeout),
             "IO_ERROR" => Some(Self::IoError),
             _ => None,
         }
@@ -183,6 +190,7 @@ impl CredentialsHostError {
         let code = match err.code {
             HostFsErrorCode::SymlinkRejected => CredentialsHostErrorCode::SymlinkRejected,
             HostFsErrorCode::LimitExceeded => CredentialsHostErrorCode::LimitExceeded,
+            HostFsErrorCode::LockTimeout => CredentialsHostErrorCode::LockTimeout,
             HostFsErrorCode::IoError => CredentialsHostErrorCode::IoError,
         };
         Self {
@@ -234,9 +242,9 @@ impl CredentialsHostError {
             CredentialsHostErrorCode::DocumentInvalid | CredentialsHostErrorCode::LimitExceeded => {
                 ErrorCode::InvalidInput
             }
-            CredentialsHostErrorCode::DocumentResetFailed | CredentialsHostErrorCode::IoError => {
-                ErrorCode::IoError
-            }
+            CredentialsHostErrorCode::DocumentResetFailed
+            | CredentialsHostErrorCode::LockTimeout
+            | CredentialsHostErrorCode::IoError => ErrorCode::IoError,
         };
         HarnessError::new(
             err_code,

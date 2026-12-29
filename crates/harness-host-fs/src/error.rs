@@ -2,8 +2,8 @@
 //!
 //! # Provenance
 //! - **DSH baseline** (`dsh-v0.4.0-rc.1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`):
-//!   - `upstream/dsh/packages/util/atomic-write/src/index.ts:47-84`
-//!     (atomic sibling write failure handling and cleanup)
+//!   - `upstream/dsh/packages/util/atomic-write/src/index.ts:47-84,210-231`
+//!     (atomic sibling write failure handling and cleanup; `FileLockError` / `FILE_LOCK_TIMEOUT`)
 //!   - `upstream/dsh/packages/storage/storage-json/src/atomic.ts:18-51`
 //!     (durable sync + directory fsync failure boundaries)
 //! - **Blood discipline** (`blood 0.0.23`):
@@ -23,21 +23,29 @@ use harness_types::{ErrorCode, HarnessError};
 pub enum HostFsErrorCode {
     /// Immediate parent directory or target file is a symbolic link.
     SymlinkRejected,
-    /// File size or sibling temp-file retry count exceeded configured Bar v2 caps.
+    /// File size, lock wait duration, or sibling temp-file retry count exceeded configured Bar v2 caps.
     LimitExceeded,
+    /// Cross-process writer lock remained held past `wait_ms` (`FILE_LOCK_TIMEOUT`, `atomic-write/src/index.ts:210-231`).
+    LockTimeout,
     /// Host filesystem operation failed (`lstat`, `open`, `stat`, `read`, `write`, `sync`, `rename`, `mkdir`, `chmod`).
     IoError,
 }
 
 impl HostFsErrorCode {
     /// All error code variants in declaration order.
-    pub const ALL: [Self; 3] = [Self::SymlinkRejected, Self::LimitExceeded, Self::IoError];
+    pub const ALL: [Self; 4] = [
+        Self::SymlinkRejected,
+        Self::LimitExceeded,
+        Self::LockTimeout,
+        Self::IoError,
+    ];
 
     /// Stable uppercase wire string.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SymlinkRejected => "SYMLINK_REJECTED",
             Self::LimitExceeded => "LIMIT_EXCEEDED",
+            Self::LockTimeout => "FILE_LOCK_TIMEOUT",
             Self::IoError => "IO_ERROR",
         }
     }
@@ -47,6 +55,7 @@ impl HostFsErrorCode {
         match raw {
             "SYMLINK_REJECTED" => Some(Self::SymlinkRejected),
             "LIMIT_EXCEEDED" => Some(Self::LimitExceeded),
+            "FILE_LOCK_TIMEOUT" => Some(Self::LockTimeout),
             "IO_ERROR" => Some(Self::IoError),
             _ => None,
         }
@@ -118,7 +127,7 @@ impl HostFsError {
         let err_code = match self.code {
             HostFsErrorCode::SymlinkRejected => ErrorCode::CapabilityDenied,
             HostFsErrorCode::LimitExceeded => ErrorCode::InvalidInput,
-            HostFsErrorCode::IoError => ErrorCode::IoError,
+            HostFsErrorCode::LockTimeout | HostFsErrorCode::IoError => ErrorCode::IoError,
         };
         HarnessError::new(
             err_code,

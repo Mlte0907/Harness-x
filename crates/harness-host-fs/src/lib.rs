@@ -1,15 +1,19 @@
 //! `harness-host-fs` — Shared host-filesystem primitives for HarnessX host
 //! crates (`harness-settings-host`, `harness-credentials-local-host`, and
 //! future host stores): owner-only `0o600` sibling atomic file replacement,
-//! `0o700` parent directory creation, parent/file symlink rejection, POSIX
-//! parent directory `fsync`, and stat+`take(max+1)` bounded file reads.
+//! `0o700` parent directory creation, parent/file symlink rejection with
+//! `O_NOFOLLOW`, POSIX parent directory `fsync`, stat+`take(max+1)` bounded
+//! file reads, and cross-process sibling writer locks (`withFileLock`).
 //!
 //! # Provenance
 //! - **DSH baseline** (`dsh-v0.4.0-rc.1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`):
-//!   - `upstream/dsh/packages/util/atomic-write/src/index.ts:47-84`
+//!   - `upstream/dsh/packages/util/atomic-write/src/index.ts:47-84,87-287`
 //!     (`WriteFileAtomicOptions { mode: 0o600, dirMode: 0o700 }`, `writeFileAtomic`:
 //!     `mkdir(dirname, { recursive: true, mode: 0o700 })`, sibling `O_EXCL` (`wx`)
-//!     temp file with `0o600`, atomic rename over target, cleanup temp on failure)
+//!     temp file with `0o600`, atomic rename over target, cleanup temp on failure;
+//!     `withFileLock`: sibling `<filename>.lock` `O_EXCL` `0o600` `<pid>\n`,
+//!     exponential backoff `20..=200ms`, default wait `2_000ms`, `FILE_LOCK_TIMEOUT`,
+//!     claim-serialized dead-holder takeover)
 //!   - `upstream/dsh/packages/storage/storage-json/src/atomic.ts:18-51`
 //!     (`sync_all()` + POSIX `fsyncDirectory`; Windows no-op)
 //! - **Blood discipline** (`blood 0.0.23`):
@@ -18,26 +22,31 @@
 //!   - `upstream/blood-guide/effects.txt:5-23` & Invariant #3 (explicit path
 //!     parameters only; zero `env`, `cwd`, or wall-clock reads)
 //!   - `upstream/blood-guide/ownership.txt:39-48` & Invariant #4 (`#[must_use]`
-//!     consuming `TmpFileGuard` guarantees sibling temp-file cleanup on every
-//!     error path)
+//!     consuming `TmpFileGuard` and [`FileLockGuard`] guarantee cleanup on every
+//!     exit path)
 //!   - `upstream/blood-guide/traps.txt:19-28` (Bar v2 checked arithmetic,
-//!     bounded retry cap, stat-before-read + `take(max+1)`, zero `unwrap`/`expect`/`panic`)
-//! - **Known differences** (`docs/tasks/M2-batch37.yaml` M2-086):
+//!     bounded retry/wait caps, stat-before-read + `take(max+1)`, zero
+//!     `unwrap`/`expect`/`panic`)
+//! - **Known differences** (`docs/tasks/M2-batch37.yaml` M2-086, `docs/tasks/M2-batch38.yaml` M2-088):
 //!   - Sibling temp names use `pid + atomic sequence + attempt` with bounded
 //!     `O_EXCL` retries ([`MAX_TMP_CREATE_ATTEMPTS`]) instead of
 //!     `crypto.randomBytes(6)`, avoiding ambient RNG or clock reads.
-//!   - Immediate parent-directory and target-file symlink checks narrow symlink
-//!     exposure without claiming to eliminate kernel TOCTOU; `O_NOFOLLOW` /
-//!     `openat` and cross-process file locking are deferred to the host-lock batch.
+//!   - `O_NOFOLLOW` open hardening uses target-OS `cfg` constants on Linux and
+//!     macOS (no `libc` dependency), mapping `ELOOP` to
+//!     [`HostFsErrorCode::SymlinkRejected`]; other Unix targets and Windows fall
+//!     back to `lstat` symlink checks (tracked in cross-platform CI).
+//!   - Dead-holder lock takeover probes `/proc/<pid>` on Linux only; macOS/Windows/
+//!     other Unix targets wait until timeout rather than guessing liveness.
 //!   - Windows `fsync_directory` is a no-op (aligned with `atomic.ts:42-50`);
 //!     real Windows host verification is tracked in cross-platform CI.
 
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod lock;
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -47,6 +56,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use harness_caps::Cap;
 
 pub use error::{HostFsError, HostFsErrorCode};
+pub use lock::{
+    acquire_file_lock, with_file_lock, FileLockGuard, FileLockOptions, DEFAULT_LOCK_WAIT_MS,
+    FILE_LOCK_TIMEOUT_CODE, LOCK_RETRY_INITIAL_MS, LOCK_RETRY_MAX_MS, MAX_LOCK_WAIT_MS,
+};
 
 /// Bar v2 upper bound on sibling temp-file `O_EXCL` creation retries.
 pub const MAX_TMP_CREATE_ATTEMPTS: usize = 16;
@@ -268,18 +281,122 @@ fn create_sibling_tmp(parent: &Path, location: &'static str) -> Result<(PathBuf,
     ))
 }
 
-/// Persist directory-entry changes on POSIX; no-op on non-Unix platforms
+/// Platform `O_NOFOLLOW` custom open flag (zero `libc` dependency;
+/// `docs/tasks/M2-batch38.yaml` M2-088).
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW_FLAG: i32 = 0x100;
+
+/// Platform `ELOOP` errno returned when `O_NOFOLLOW` refuses a symbolic link.
+#[cfg(target_os = "linux")]
+const ELOOP_ERRNO: i32 = 40;
+
+#[cfg(target_os = "macos")]
+const ELOOP_ERRNO: i32 = 62;
+
+fn apply_o_nofollow(opts: &mut OpenOptions) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = opts;
+    }
+}
+
+fn is_eloop(err: &io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        err.raw_os_error() == Some(ELOOP_ERRNO)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+/// Open an existing file (or directory) for reading with `O_NOFOLLOW` on Linux
+/// and macOS (`docs/tasks/M2-batch38.yaml` M2-088).
+///
+/// - Returns `Ok(None)` on `NotFound`.
+/// - Maps `ELOOP` (`O_NOFOLLOW` symlink rejection) to
+///   [`HostFsErrorCode::SymlinkRejected`].
+/// - Maps any other error to [`HostFsErrorCode::IoError`].
+pub fn open_readonly_nofollow(
+    path: &Path,
+    location: &'static str,
+) -> Result<Option<File>, HostFsError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    apply_o_nofollow(&mut opts);
+    match opts.open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) if is_eloop(&e) => Err(HostFsError::new(
+            HostFsErrorCode::SymlinkRejected,
+            "regular non-symlink file",
+            "is_symlink=true",
+            location,
+            "replace the symlink with a regular file",
+        )),
+        Err(e) => Err(HostFsError::from_io(
+            "open target file",
+            &e,
+            location,
+            "verify file permissions",
+        )),
+    }
+}
+
+/// Persist directory-entry changes on POSIX (opening with `O_NOFOLLOW` on
+/// Linux/macOS); no-op on non-Unix platforms
 /// (`storage-json/src/atomic.ts:42-50`).
 pub fn fsync_directory(dir: &Path, location: &'static str) -> Result<(), HostFsError> {
     #[cfg(unix)]
     {
-        let handle = File::open(dir).map_err(|e| {
-            HostFsError::from_io(
-                "open parent directory for fsync",
-                &e,
-                location,
-                "verify parent directory exists and is readable",
-            )
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        apply_o_nofollow(&mut opts);
+        let handle = opts.open(dir).map_err(|e| {
+            if is_eloop(&e) {
+                HostFsError::new(
+                    HostFsErrorCode::SymlinkRejected,
+                    "non-symlink parent directory",
+                    "is_symlink=true",
+                    location,
+                    "replace the symlinked parent directory with a real directory",
+                )
+            } else {
+                HostFsError::from_io(
+                    "open parent directory for fsync",
+                    &e,
+                    location,
+                    "verify parent directory exists and is readable",
+                )
+            }
         })?;
         handle.sync_all().map_err(|e| {
             HostFsError::from_io(
@@ -373,17 +490,8 @@ pub fn read_bounded_file(
         ));
     }
 
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(HostFsError::from_io(
-                "open target file",
-                &e,
-                location,
-                "verify file permissions",
-            ));
-        }
+    let Some(file) = open_readonly_nofollow(path, location)? else {
+        return Ok(None);
     };
 
     let meta = file.metadata().map_err(|e| {

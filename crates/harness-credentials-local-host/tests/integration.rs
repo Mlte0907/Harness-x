@@ -17,6 +17,8 @@ use harness_credentials_local::{
 };
 use harness_credentials_local_host::{
     declared_caps, CredentialsFileStore, CredentialsHostErrorCode, CredentialsShape,
+    ShapeWatchEvent, ShapeWatchOptions, FILE_LOCK_TIMEOUT_CODE, MAX_LOCK_WAIT_MS,
+    MAX_WATCH_DEBOUNCE_MS, MAX_WATCH_POLL_INTERVAL_MS, MIN_WATCH_POLL_INTERVAL_MS,
 };
 use harness_types::{ErrorCode, JsonLimits};
 
@@ -874,4 +876,338 @@ fn yaml_aliases_anchor_valid_unresolved_and_dos_bombs_fail_closed_safely() {
     ));
     assert!(!format!("{bomb_err:?} {bomb_err}").contains(bomb_secret));
     bomb_store.close();
+}
+
+#[test]
+fn credentials_write_and_reset_timeout_when_external_lock_held() {
+    let tmp = TempDir::new("cred-lock-timeout");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let cred_path = home.join(CREDENTIALS_FILENAME);
+    let initial = "{\"version\":1,\"refs\":{},\"records\":{}}\n";
+    write_owner_only_file(&cred_path, initial.as_bytes());
+
+    // wait_ms > MAX_LOCK_WAIT_MS rejected.
+    let over = CredentialsFileStore::in_home(&home)
+        .unwrap()
+        .with_lock_wait_ms(MAX_LOCK_WAIT_MS + 1)
+        .unwrap_err();
+    assert_eq!(over.code, CredentialsHostErrorCode::LimitExceeded);
+
+    // Missing parent on reset_aside returns Ok(None) without creating parent.
+    let missing_home = tmp.path().join("no_such_home");
+    let missing_store = CredentialsFileStore::in_home(&missing_home).unwrap();
+    assert_eq!(missing_store.reset_aside(1_700_000_000_000).unwrap(), None);
+    assert!(!missing_home.exists());
+    missing_store.close();
+
+    // Hold external lock on .credentials.yaml -> both write_shape and reset_aside time out.
+    let store = CredentialsFileStore::in_home(&home)
+        .unwrap()
+        .with_lock_wait_ms(120)
+        .unwrap();
+    let ext_lock = harness_host_fs::acquire_file_lock(
+        &cred_path,
+        harness_host_fs::FileLockOptions::with_wait_ms(100),
+        "test::cred_ext_lock",
+    )
+    .unwrap();
+
+    let mut shape = CredentialsShape::new();
+    shape
+        .insert_ambient_key(credential_key("openai", "default").unwrap())
+        .unwrap();
+
+    let write_err = store.write_shape(&shape).unwrap_err();
+    assert_eq!(write_err.code, CredentialsHostErrorCode::LockTimeout);
+    assert_eq!(write_err.code.as_str(), FILE_LOCK_TIMEOUT_CODE);
+    assert_eq!(write_err.found, "wait_ms=120");
+    assert!(!write_err
+        .to_string()
+        .contains(&home.to_string_lossy().to_string()));
+    assert_eq!(write_err.into_harness_error().code, ErrorCode::IoError);
+
+    let reset_err = store.reset_aside(1_700_000_000_000).unwrap_err();
+    assert_eq!(reset_err.code, CredentialsHostErrorCode::LockTimeout);
+    assert_eq!(reset_err.found, "wait_ms=120");
+    assert_eq!(fs::read_to_string(&cred_path).unwrap(), initial);
+
+    ext_lock.release();
+
+    // After release, write_shape and reset_aside succeed cleanly.
+    store.write_shape(&shape).unwrap();
+    let loaded = store.load_shape().unwrap();
+    assert_eq!(loaded.records.len(), 1);
+    let backup = store.reset_aside(1_700_000_000_000).unwrap();
+    assert!(backup.is_some());
+    assert!(!cred_path.exists());
+    store.close();
+}
+
+#[test]
+fn watcher_option_bounds_and_startup_validation() {
+    let tmp = TempDir::new("watch-bounds");
+    let store = CredentialsFileStore::in_home(tmp.path()).unwrap();
+
+    // poll_interval_ms below minimum rejected.
+    let too_low = store
+        .watch_shape(
+            ShapeWatchOptions {
+                poll_interval_ms: MIN_WATCH_POLL_INTERVAL_MS - 1,
+                debounce_ms: 0,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+    assert_eq!(too_low.code, CredentialsHostErrorCode::InvalidPath);
+
+    // poll_interval_ms above maximum rejected.
+    let too_high_poll = store
+        .watch_shape(
+            ShapeWatchOptions {
+                poll_interval_ms: MAX_WATCH_POLL_INTERVAL_MS + 1,
+                debounce_ms: 0,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+    assert_eq!(too_high_poll.code, CredentialsHostErrorCode::LimitExceeded);
+
+    // debounce_ms above maximum rejected.
+    let too_high_debounce = store
+        .watch_shape(
+            ShapeWatchOptions {
+                poll_interval_ms: 20,
+                debounce_ms: MAX_WATCH_DEBOUNCE_MS + 1,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+    assert_eq!(
+        too_high_debounce.code,
+        CredentialsHostErrorCode::LimitExceeded
+    );
+
+    // Startup against a broken document fails loud without spawning a watcher.
+    write_owner_only_file(store.path(), b"version: 999\n");
+    let startup_err = store
+        .watch_shape(
+            ShapeWatchOptions {
+                poll_interval_ms: 20,
+                debounce_ms: 20,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+    assert_eq!(startup_err.code, CredentialsHostErrorCode::DocumentInvalid);
+
+    store.close();
+}
+
+#[test]
+fn watcher_external_change_unchanged_self_write_error_repair_delete_recreate_close_and_redaction() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = TempDir::new("watch-lifecycle");
+    let store = CredentialsFileStore::in_home(tmp.path()).unwrap();
+    let initial_doc = "version: 1\nrefs: {}\nrecords:\n  openai/initial:\n    kind: api-key\n";
+    write_owner_only_file(store.path(), initial_doc.as_bytes());
+
+    let (tx, rx) = mpsc::channel::<ShapeWatchEvent>();
+    let opts = ShapeWatchOptions {
+        poll_interval_ms: 15,
+        debounce_ms: 30,
+    };
+    let handle = store
+        .watch_shape(opts, move |ev| {
+            let _ = tx.send(ev);
+        })
+        .expect("start shape watcher");
+
+    // Redacted handle Debug exposes only active/poll/debounce.
+    let handle_dbg = format!("{handle:?}");
+    assert!(handle_dbg.contains("active: true"));
+    assert!(handle_dbg.contains("poll_interval_ms: 15"));
+    assert!(handle_dbg.contains("debounce_ms: 30"));
+    assert!(!handle_dbg.contains(&tmp.path().to_string_lossy().to_string()));
+
+    // 1. Unchanged content emits nothing.
+    write_owner_only_file(store.path(), initial_doc.as_bytes());
+    assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
+
+    // 2. Self-write via store.write_shape suppresses notification.
+    let mut self_shape = CredentialsShape::new();
+    self_shape
+        .insert_ambient_key(credential_key("openai", "self-written").unwrap())
+        .unwrap();
+    store.write_shape(&self_shape).unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
+
+    // 3. External edit with sentinel secret emits Changed(shape); sentinel never enters Debug.
+    let sentinel = "sk-SENTINEL_WATCH_SECRET_998877665544332211";
+    let ext_doc = format!(
+        "version: 1\nrefs:\n  OPENAI_API_KEY: \"{sentinel}\"\nrecords:\n  openai/ext:\n    kind: api-key\n"
+    );
+    write_owner_only_file(store.path(), ext_doc.as_bytes());
+
+    let ev1 = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("external edit should emit Changed");
+    let ev1_dbg = format!("{ev1:?}");
+    assert!(!ev1_dbg.contains(sentinel));
+    assert!(!ev1_dbg.contains(&tmp.path().to_string_lossy().to_string()));
+    match ev1 {
+        ShapeWatchEvent::Changed(doc) => {
+            assert!(doc.refs.contains_key(&credential_ref("OPENAI_API_KEY").unwrap()));
+            assert!(doc
+                .records
+                .contains_key(&credential_key("openai", "ext").unwrap()));
+        }
+        other => panic!("expected Changed, got {other:?}"),
+    }
+
+    // Rewriting identical bytes externally emits nothing.
+    write_owner_only_file(store.path(), ext_doc.as_bytes());
+    assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
+
+    // 4. Corrupting the document emits Error(DocumentInvalid) and preserves last-good baseline;
+    //    repairing to a new valid document emits Changed.
+    let bad_doc = format!("version: 1\nrefs:\n  {sentinel}: invalid\n");
+    write_owner_only_file(store.path(), bad_doc.as_bytes());
+    let ev_err = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("broken doc should emit Error");
+    assert_eq!(
+        ev_err,
+        ShapeWatchEvent::Error(CredentialsHostErrorCode::DocumentInvalid)
+    );
+    assert!(!format!("{ev_err:?}").contains(sentinel));
+    // Stays broken -> no duplicate Error spam.
+    assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
+
+    let repaired_doc = "version: 1\nrefs: {}\nrecords:\n  anthropic/repaired:\n    kind: api-key\n";
+    write_owner_only_file(store.path(), repaired_doc.as_bytes());
+    let ev_repaired = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("repaired doc should emit Changed");
+    match ev_repaired {
+        ShapeWatchEvent::Changed(doc) => {
+            assert!(doc
+                .records
+                .contains_key(&credential_key("anthropic", "repaired").unwrap()));
+        }
+        other => panic!("expected Changed after repair, got {other:?}"),
+    }
+
+    // 4b. Insecure permissions (0o644 on Unix) emits Error(InsecureFilePermissions).
+    #[cfg(unix)]
+    {
+        fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).unwrap();
+        let ev_perm = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("0o644 should emit InsecureFilePermissions");
+        assert_eq!(
+            ev_perm,
+            ShapeWatchEvent::Error(CredentialsHostErrorCode::InsecureFilePermissions)
+        );
+        fs::set_permissions(store.path(), fs::Permissions::from_mode(0o600)).unwrap();
+        // Restoring permissions without changing bytes stays on last-good baseline (no spurious Changed).
+        assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
+    }
+
+    // 5. Deleting the file emits Changed(empty), recreating emits Changed(doc).
+    fs::remove_file(store.path()).unwrap();
+    let ev_del = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("deletion should emit Changed(empty)");
+    assert_eq!(
+        ev_del,
+        ShapeWatchEvent::Changed(ValidatedCredentialsDocument::empty())
+    );
+
+    let recreated_doc = "version: 1\nrefs: {}\nrecords:\n  google/reborn:\n    kind: api-key\n";
+    write_owner_only_file(store.path(), recreated_doc.as_bytes());
+    let ev_reborn = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("recreation should emit Changed");
+    match ev_reborn {
+        ShapeWatchEvent::Changed(doc) => {
+            assert!(doc
+                .records
+                .contains_key(&credential_key("google", "reborn").unwrap()));
+        }
+        other => panic!("expected Changed after recreate, got {other:?}"),
+    }
+
+    // 6. close(self) quiesces watcher: subsequent modifications emit zero callbacks.
+    handle.close();
+    while rx.try_recv().is_ok() {}
+    write_owner_only_file(
+        store.path(),
+        b"version: 1\nrefs: {}\nrecords:\n  post/close:\n    kind: api-key\n",
+    );
+    assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+
+    store.close();
+}
+
+#[test]
+fn watcher_isolates_callback_panic_and_continues_observing() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let tmp = TempDir::new("watch-panic-isolation");
+    let store = CredentialsFileStore::in_home(tmp.path()).unwrap();
+    let (tx, rx) = mpsc::channel::<ShapeWatchEvent>();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+
+    let handle = store
+        .watch_shape(
+            ShapeWatchOptions {
+                poll_interval_ms: 15,
+                debounce_ms: 15,
+            },
+            move |ev| {
+                let n = calls_cb.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    panic!("simulated observer panic");
+                }
+                let _ = tx.send(ev);
+            },
+        )
+        .expect("start watcher");
+
+    // First external edit triggers panicking callback.
+    write_owner_only_file(
+        store.path(),
+        b"version: 1\nrefs: {}\nrecords:\n  openai/first:\n    kind: api-key\n",
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while calls.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Second external edit still arrives cleanly because the watcher thread survived.
+    write_owner_only_file(
+        store.path(),
+        b"version: 1\nrefs: {}\nrecords:\n  openai/second:\n    kind: api-key\n",
+    );
+    let ev = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("watcher should continue delivering after callback panic");
+    match ev {
+        ShapeWatchEvent::Changed(doc) => {
+            assert!(doc
+                .records
+                .contains_key(&credential_key("openai", "second").unwrap()));
+        }
+        other => panic!("expected Changed, got {other:?}"),
+    }
+
+    handle.close();
+    store.close();
 }

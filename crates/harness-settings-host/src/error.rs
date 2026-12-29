@@ -7,6 +7,8 @@
 //!     entry/schema/volatile preconditions)
 //!   - `upstream/dsh/packages/settings/settings/src/types.ts:10-77`
 //!     (client-safe secret redaction contract: secret values never cross wire or logs)
+//!   - `upstream/dsh/packages/util/atomic-write/src/index.ts:210-231`
+//!     (`FileLockError` / `FILE_LOCK_TIMEOUT`)
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/style.txt:36-46` (closed discriminant enum)
 //!   - `upstream/blood-guide/traps.txt:19-28` & `AGENTS.md` §6 (structured
@@ -47,15 +49,17 @@ pub enum SettingsHostErrorCode {
     RevisionOverflow,
     /// `<legacy_path>.imported` already exists; fail closed without overwriting.
     ImportedFileExists,
-    /// File size, JSON bounds, namespace/section count, key length, or temp retries exceeded Bar v2 caps.
+    /// File size, JSON bounds, namespace/section count, key length, wait duration, or temp retries exceeded Bar v2 caps.
     LimitExceeded,
+    /// Cross-process writer lock remained held past `wait_ms` (`FILE_LOCK_TIMEOUT`, `atomic-write/src/index.ts:210-231`).
+    LockTimeout,
     /// Host filesystem operation failed (`open`, `stat`, `read`, `write`, `sync`, `rename`, `mkdir`).
     IoError,
 }
 
 impl SettingsHostErrorCode {
     /// All error code variants in declaration order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::InvalidPath,
         Self::SymlinkRejected,
         Self::DocumentInvalid,
@@ -68,6 +72,7 @@ impl SettingsHostErrorCode {
         Self::RevisionOverflow,
         Self::ImportedFileExists,
         Self::LimitExceeded,
+        Self::LockTimeout,
         Self::IoError,
     ];
 
@@ -86,6 +91,7 @@ impl SettingsHostErrorCode {
             Self::RevisionOverflow => "REVISION_OVERFLOW",
             Self::ImportedFileExists => "IMPORTED_FILE_EXISTS",
             Self::LimitExceeded => "LIMIT_EXCEEDED",
+            Self::LockTimeout => "FILE_LOCK_TIMEOUT",
             Self::IoError => "IO_ERROR",
         }
     }
@@ -105,6 +111,7 @@ impl SettingsHostErrorCode {
             "REVISION_OVERFLOW" => Some(Self::RevisionOverflow),
             "IMPORTED_FILE_EXISTS" => Some(Self::ImportedFileExists),
             "LIMIT_EXCEEDED" => Some(Self::LimitExceeded),
+            "FILE_LOCK_TIMEOUT" => Some(Self::LockTimeout),
             "IO_ERROR" => Some(Self::IoError),
             _ => None,
         }
@@ -176,6 +183,7 @@ impl SettingsHostError {
         let code = match err.code {
             HostFsErrorCode::SymlinkRejected => SettingsHostErrorCode::SymlinkRejected,
             HostFsErrorCode::LimitExceeded => SettingsHostErrorCode::LimitExceeded,
+            HostFsErrorCode::LockTimeout => SettingsHostErrorCode::LockTimeout,
             HostFsErrorCode::IoError => SettingsHostErrorCode::IoError,
         };
         Self {
@@ -231,7 +239,9 @@ impl SettingsHostError {
             | SettingsHostErrorCode::NonVolatilePath
             | SettingsHostErrorCode::InvalidWriteInput
             | SettingsHostErrorCode::LimitExceeded => ErrorCode::InvalidInput,
-            SettingsHostErrorCode::IoError => ErrorCode::IoError,
+            SettingsHostErrorCode::LockTimeout | SettingsHostErrorCode::IoError => {
+                ErrorCode::IoError
+            }
         };
         HarnessError::new(
             err_code,

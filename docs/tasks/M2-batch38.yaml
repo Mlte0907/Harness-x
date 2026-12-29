@@ -1,0 +1,72 @@
+# M2 第三十八批 host-lock/watcher (withFileLock/O_NOFOLLOW/reset 锁内探测 + credentials shape watcher)
+batch: M2-batch38
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch37 复审附件 harness-x-m2-batch37-review.md 本地未找到 (仅 batch7 附件), 按 AGENTS.md/batch37.yaml 登记的 4 条 Advisory 处理, 不编造附件内容; 任务简报称 2 条与登记 4 条不一致, 以仓库登记为准"
+  - "batch37 A1 YAML 语法错误只有 code 无行列 -> 登记延后: 需 yaml_safe 不回显位置型错误, 本批不冒充, 继续登记"
+  - "batch37 A2 YAML merge key << 不展开 (fail-closed) -> 已知差异登记, 完整 YAML AST 批再议, 本批不展开"
+  - "batch37 A3 Windows 目录 fsync no-op -> 既有登记 CI 实机验证, 对齐 atomic.ts; 本批锁/watcher Windows 语义同样登记 CI, 不宣称实机验证"
+  - "batch37 A4 JsonLimits strict_duplicate_keys 默认 false 新解析方须显式 opt-in -> 本批核查: watcher 复用 load_shape (已 opt-in), 无新 config 解析方; 登记后续 host/config 批检查项保持"
+  - "batch36 A2 锁部分本批落地: withFileLock 跨进程锁 + O_NOFOLLOW 读 + reset 锁内探测; settings 写路径加锁为 own-design 硬化 (上游 settings 无锁, 见 known_differences)"
+remaining_after_batch:
+  - "credentials secret 值读写/完整 YAML AST/注释保留渲染、settings Cordis Forms 装配、skill watcher 活接线 (harness-fs watch 已落地 batch6, skill-filesystem watcher 延后)、session-search sqlite 依赖决策、sandbox/evaluator (等 Gemini 最高档) 延后"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 公开 API 输入不可 panic; checked 算术; 数量/字节/深度/等待上限防 DoS; 读文件 stat 限大小+take(max+1); 生产零 unwrap/expect/panic; 终态 (watcher close/锁 release) 拒绝迟到事件/决定"
+  - "零新第三方依赖 (纯 std: O_EXCL 锁文件 + 有界退避轮询 + /proc pid 探活仅 Linux; watcher 纯 std 轮询对齐 harness-fs batch6 own-design); 改 crate forbid(unsafe_code) 保持; host IO crate declared_caps()=[Cap::Fs]"
+  - "凭据 secret 不落明文: watcher 只产形状投影 (ValidatedCredentialsDocument), 错误只出 code 不回显原文/路径全文/secret; 锁文件只写 pid 数字"
+  - "显式路径注入无 env/cwd 默认; 锁等待/轮询/去抖参数有界校验; 原子写语义不变 (O_EXCL tmp 0o600+sync+rename+POSIX 父目录 fsync); 既有公开 API 与行为不回归 (988 测试只增不减), 新增错误码为加法"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回; 锁 guard/watcher handle close(self)/release(self) typestate 消费, Drop 仅防御清理"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/util/atomic-write/src/index.ts (withFileLock 106-292), upstream/dsh/packages/credentials/credentials-local/src/{index.ts (watch 692-740, lock 写 803-945, refresh 950-970),document-recovery.ts (216-237)}, upstream/dsh/packages/fs/fs-local/src/index.ts (watch 59-77), upstream/blood-guide/, crates/harness-host-fs/src/{lib,error}.rs, crates/harness-settings-host/src/lib.rs, crates/harness-credentials-local-host/src/lib.rs, crates/harness-fs/src/watch.rs"
+cards:
+  - card_id: M2-088
+    title: "host-lock: harness-host-fs withFileLock 移植 + O_NOFOLLOW 读 + settings/credentials 写与 reset 锁接线"
+    upstream_group: "packages/util/atomic-write (withFileLock) + packages/credentials/credentials-local (锁内写/reset)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-host-fs
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "acquire_file_lock(target, FileLockOptions{wait_ms}, location): sibling <filename>.lock O_EXCL 0o600 写 '<pid>\\n' (atomic-write/index.ts:252-292); 父目录须存在 (上游契约), 缺失 fail-closed IoError 不自动建目录"
+      - "等待语义: 默认 wait 2000ms (DEFAULT_LOCK_WAIT_MS index.ts:191), 退避 20ms 起指数翻倍上限 200ms (index.ts:180-181), wait_ms 有界校验 (0..=30000, credentials DOCUMENT_LOCK_WAIT_MS=30000 index.ts:79 为已知最大调用方); 超时结构化 LockTimeout/FILE_LOCK_TIMEOUT (index.ts:210-231), found 只含 wait_ms 不含路径"
+      - "死 holder 接管 (index.ts:113-172): 记录严格 '^<digits>\\n$'、pid 非 0/非自身/<=i32::MAX 且探活证明已退出才接管; claim 文件串行化接管者, claim 内重读+重探后才删锁; 记录不完整/探活不可证 (非 Linux 无 /proc) 一律等待不接管"
+      - "FileLockGuard #[must_use] release(self) 显式释放, 只删仍记录自身 pid 的锁文件 (不删继任者锁); Drop 防御清理同规则; Debug 脱敏只出 wait_ms/held"
+      - "O_NOFOLLOW: read_bounded_file open 带 O_NOFOLLOW (unix cfg 常量 Linux 0o400000/macOS 0x100, 无 libc 依赖), ELOOP 映射 SymlinkRejected; fsync_directory 打开父目录同样 O_NOFOLLOW; credentials load_shape 本地 open 同步 O_NOFOLLOW (其 0o077 检查顺序不变)"
+      - "接线: credentials write_shape 检视+渲染+原子写全程持锁 (wait 30000, index.ts:803-945 锁内 reconcile 语义投影), reset_aside 探测+选名+rename 全程持锁 (document-recovery.ts:218); settings apply_write 读-计划-写全程持锁 (own-design 硬化, wait 默认), import_legacy legacy 探测+rename+读持 legacy 锁后释放再逐节 update (legacy==settings 路径时不重复加锁防自死锁)"
+      - "settings/credentials 错误闭集加 LockTimeout (FILE_LOCK_TIMEOUT) 并从 host-fs 映射; 既有错误码/权限位/symlink 拒绝/覆盖保护/reset 映射不回归"
+      - "临时目录测试: 锁互斥 (同进程第二把超时)、release 后可再获、死 pid 锁接管、活 pid/不完整记录不接管超时、wait 上限校验、锁文件 0o600 与 pid 记录、settings 并发写串行不丢节、credentials write/reset 持锁时外部锁超时、O_NOFOLLOW symlink 读拒绝"
+  - card_id: M2-089
+    title: "watcher: credentials shape watcher 活接线 (轮询/去抖/自写抑制/终态拒绝迟到事件)"
+    upstream_group: "packages/credentials/credentials-local (chokidar watch/refresh 语义投影; secret 值事件延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-credentials-local-host
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "CredentialsFileStore::watch_shape(options, callback) -> ShapeWatchHandle: 纯 std 轮询线程 (对齐 harness-fs watch.rs own-design, 零新依赖), poll 默认 100ms 有界 10..=60000, debounce 默认 100ms 有界 0..=60000 (index.ts:63-70,697-702 awaitWriteFinish stability=debounceMs)"
+      - "语义投影 index.ts:692-740,950-970: 启动先 load 基线 + ready reconcile 一次 (关初始读与 watcher 就绪竞态); 内容未变 (含自写) 不发事件 (文本缓存抑制投影为内容指纹); 外部改动稳定 debounce 后发 Changed(ValidatedCredentialsDocument 形状投影); 文档变坏发 Error(code) 且保留 last-good 基线不更新指纹, 后续修复再发 Changed; 文件删除发 Changed(empty), 重建发 Changed"
+      - "终态: ShapeWatchHandle #[must_use] close(self) 停线程并 join, close 返回后零迟到回调 (index.ts:724-740 quiesce 投影); Drop 防御 teardown; callback panic 不毒化 watcher 线程 (catch_unwind 隔离, 继续观察或安全停机须文档化)"
+      - "secret 卫生: 事件/错误/Debug 零 secret/零原文/零路径全文, 错误只带 CredentialsHostErrorCode; watcher 线程只读有界文件 (复用 load_shape 上限/symlink/0o077 检查)"
+      - "临时目录测试: 外部写触发 Changed 形状、未变不重复发、坏文档 Error 后修复 Changed、删除 Changed(empty)、close 后改文件零回调、参数越界拒绝、哨兵 secret 不进事件 Debug"
+      - "cargo test --workspace 全绿 (基线 988 只增不减), -D warnings 零警告; AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, sandbox-implementation, js-evaluator, env-or-cwd-defaults, secret-value-persistence, unbounded-wait-or-poll]
+known_differences:
+  - "settings 写加锁为 own-design 硬化: 上游 settings/settings 无 withFileLock (仅 legacy rename index.ts:246), 本批串行化 settings 读-计划-写防跨进程丢更新, 读者仍无锁 (atomic-write README 语义); 行为只更严, 超时新增 LockTimeout 错误面"
+  - "死 holder 探活仅 Linux /proc 可证; macOS/Windows/其他 unix 无 std 探活手段, 一律等待至超时 (上游 process.kill(pid,0) ESRCH 语义), 登记 CI/平台批; pid 复用活进程持锁与上游一致等人工处理"
+  - "watcher 纯 std 轮询替代 chokidar (对齐 harness-fs batch6), 事件延迟 <= poll+debounce; canonicalizeWatchPath/home 解析不移植 (显式路径注入); skill-filesystem watcher 延后"
+  - "O_NOFOLLOW 常量按 target_os cfg (Linux/macOS); 其他 unix 回退 lstat 检查现状并登记; Windows 无 O_NOFOLLOW, symlink 检查维持 lstat 语义登记 CI"
+  - "YAML merge key/位置型错误 (batch37 A1/A2)、Windows fsync (A3) 继续登记延后"
+review_record:
+  author: "agy 主写; Muse 审核小修 1 处 (Gemini A6 补 parent-not-dir 锁 fail-closed 测试)"
+  status: "已完成, 待推送确认 (推送后回填 commit)"
+  verification: "Muse 独立重跑 RUSTFLAGS=-D warnings cargo test --workspace: 1000 passed/0 failed (基线 988, +12), 71 crates, 零警告"
+  claude_audit: "出处核实 (withFileLock atomic-write/index.ts:106-292; credentials 锁写 index.ts:803-945/DOCUMENT_LOCK_WAIT_MS:79/watch:692-740/refresh:950-970; reset document-recovery.ts:216-237; settings 上游无锁 own-design 已登记); 首写 ensure dir 先于加锁/reset 父缺失 None 无回归; secret 审计 (watcher SHA-256 指纹不留明文、事件形状投影、哨兵测试); 无现编 API"
+  gemini_review: "gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (本批非 P0/sandbox/evaluator 可降档; flash 首呼 503 重试成功): APPROVE 0 Blocking/6 Advisory"
+  advisory_disposition:
+    - "A1 轮询 watcher CPU 权衡 -> 登记: 零新依赖约束下维持轮询 (对齐 harness-fs batch6), notify 依赖决策后续批"
+    - "A2 非 Linux 死 holder 等超时 -> 已知差异登记, 文档已明示, CI/平台批"
+    - "A3 Windows O_NOFOLLOW 回退 lstat TOCTOU -> 登记 CI, FILE_FLAG_OPEN_REPARSE_POINT 需 unsafe/依赖与 forbid 约束冲突后续评估"
+    - "A4 PID 复用 -> 与上游记录格式 parity 维持 (上游同风险文档化), 启动时间标识会破跨实现锁互通, 登记不采纳"
+    - "A5 settings 有锁副作用 -> 已核实读者无锁, 外部非独占读不受阻, 维持登记关注"
+    - "A6 父目录只读/磁盘满 fail-closed 测试 -> 采纳: Muse 补 parent-not-dir IoError 测试 (root 环境只读位不可靠, 以父为普通文件代)"
+  next_batch_suggestion: "settings Cordis Forms 装配或 skill watcher 活接线; sandbox/evaluator 仍等 Gemini 最高档; 不发 0.1.1"

@@ -16,9 +16,10 @@
 //!     (`volatileForm`, `projectForm`, `isVolatilePath` via `harness-settings-form`)
 //!   - `upstream/dsh/packages/settings/settings/src/types.ts:10-77`
 //!     (redacted secret/wire boundary contract)
-//!   - `upstream/dsh/packages/util/atomic-write/src/index.ts:47-84`
-//!     (same-directory `O_EXCL` `0o600` tmp + `0o700` parent mkdir + atomic rename,
-//!     shared via `harness-host-fs` in `docs/tasks/M2-batch37.yaml` M2-086)
+//!   - `upstream/dsh/packages/util/atomic-write/src/index.ts:47-84,87-287`
+//!     (same-directory `O_EXCL` `0o600` tmp + `0o700` parent mkdir + atomic rename
+//!     + sibling `<filename>.lock` `withFileLock`, shared via `harness-host-fs`
+//!     in `docs/tasks/M2-batch37.yaml` M2-086 and `docs/tasks/M2-batch38.yaml` M2-088)
 //!   - `upstream/dsh/packages/storage/storage-json/src/atomic.ts:18-51`
 //!     (`sync_all` + POSIX parent directory fsync; Windows no-op, via `harness-host-fs`)
 //! - **Blood discipline** (`blood 0.0.23`):
@@ -29,31 +30,35 @@
 //!     `legacy_path`, `platform`, `schemas`, and `inherited` injection; zero
 //!     `env`, `cwd`, or wall-clock reads)
 //!   - `upstream/blood-guide/ownership.txt:39-48` & Invariant #4 (`#[must_use]`
-//!     consuming `close(self)` on [`SettingsDocumentStore`] and `TmpFileGuard`)
+//!     consuming `close(self)` on [`SettingsDocumentStore`], `TmpFileGuard`, and
+//!     `FileLockGuard`)
 //!   - `upstream/blood-guide/style.txt:36-46` & `traps.txt:19-28` (closed error
 //!     enum, Bar v2 stat-before-read + `take(max+1)` size cap, checked
 //!     arithmetic, duplicate-key rejection at any nesting level, redacted
 //!     `Debug`/errors, zero panics on public APIs)
-//! - **Known differences** (`docs/tasks/M2-batch36.yaml`, `docs/tasks/M2-batch37.yaml`):
+//! - **Known differences** (`docs/tasks/M2-batch36.yaml`, `docs/tasks/M2-batch37.yaml`, `docs/tasks/M2-batch38.yaml`):
 //!   - Synchronous API + consuming `close(self)` replaces upstream async Cordis
 //!     `SettingsForms` / `configEditor.edit`; persisted documents use the JSON
 //!     subset (`namespace -> section` object). Full YAML profile patches,
-//!     Cordis service/configEditor/profile wiring, watchers, and cross-process
-//!     locks are deferred to later host assembly batches; non-JSON YAML fails
-//!     closed rather than being misread.
-//!   - Revisions are tracked in-memory per store instance (`load`/write reconcile
-//!     canonical section content, `+1` checked on change, unchanged stays flat);
-//!     cross-process change watching awaits the watcher/lock batch.
+//!     Cordis service/configEditor/profile wiring, and settings watchers are
+//!     deferred to later host assembly batches; non-JSON YAML fails closed
+//!     rather than being misread.
+//!   - Own-design hardening (`M2-batch38` M2-088): write paths (`update`,
+//!     `replace`, `mutate`) hold the sibling `<path>.lock` across the entire
+//!     read-plan-write cycle (default wait `2_000ms`), and `import_legacy` holds
+//!     `<legacy_path>.lock` across probe-rename-read then releases it before
+//!     applying per-section `update`s (avoiding self-deadlock when
+//!     `legacy_path == store.path()`). Upstream `settings/settings` does not use
+//!     `withFileLock`; readers remain lock-free, and contention timeout surfaces
+//!     as [`SettingsHostErrorCode::LockTimeout`] (`FILE_LOCK_TIMEOUT`).
+//!   - `O_NOFOLLOW` open hardening applies on Linux/macOS via `harness-host-fs`;
+//!     other Unix targets and Windows fall back to `lstat` symlink checks, and
+//!     Windows `fsync_directory` is a no-op (deferred to cross-platform CI).
 //!   - `import_legacy` renames to `<path>.imported` before reading (matching
 //!     `index.ts:241-247`) but fails closed if `<path>.imported` already exists
 //!     (upstream POSIX rename overwrites), supports JSON-subset legacy documents
 //!     with duplicate-key rejection, and skips sections lacking a schema or
 //!     failing section validation/write preconditions into [`LegacyImportReport`].
-//!   - Immediate parent-directory + target file symlink checks narrow the window
-//!     (batch35 A1) without claiming to eliminate kernel TOCTOU; `O_NOFOLLOW`/
-//!     `openat` is deferred to the host-lock batch.
-//!   - Windows `fsync_directory` is a no-op (aligned with `atomic.ts:42-50`);
-//!     real Windows host verification is deferred to cross-platform CI.
 
 #![forbid(unsafe_code)]
 
@@ -69,7 +74,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use harness_caps::Cap;
-pub use harness_host_fs::MAX_TMP_CREATE_ATTEMPTS;
+pub use harness_host_fs::{
+    DEFAULT_LOCK_WAIT_MS, FILE_LOCK_TIMEOUT_CODE, MAX_LOCK_WAIT_MS, MAX_TMP_CREATE_ATTEMPTS,
+};
+use harness_host_fs::FileLockOptions;
 pub use harness_settings_form::{
     FormSchemaMeta, FormSchemaNode, FormSchemaType, FormValue, LegacyPlatform, SettingsConflict,
     SettingsFormErrorCode, SettingsPathOpView, MAX_KEY_BYTES, MAX_LEGACY_SECTIONS, MAX_NAMESPACES,
@@ -259,6 +267,7 @@ pub struct SettingsDocumentStore {
     path: PathBuf,
     max_document_bytes: usize,
     json_limits: JsonLimits,
+    lock_wait_ms: u64,
     revisions: BTreeMap<String, TrackedNamespace>,
 }
 
@@ -268,6 +277,7 @@ impl fmt::Debug for SettingsDocumentStore {
             .field("path_bytes", &self.path.as_os_str().as_encoded_bytes().len())
             .field("tracked_namespaces", &self.revisions.len())
             .field("max_document_bytes", &self.max_document_bytes)
+            .field("lock_wait_ms", &self.lock_wait_ms)
             .finish()
     }
 }
@@ -285,8 +295,26 @@ impl SettingsDocumentStore {
             path,
             max_document_bytes: MAX_DOCUMENT_BYTES,
             json_limits: JsonLimits::default(),
+            lock_wait_ms: DEFAULT_LOCK_WAIT_MS,
             revisions: BTreeMap::new(),
         })
+    }
+
+    /// Override the bounded writer lock wait duration (`0..=MAX_LOCK_WAIT_MS`,
+    /// default [`DEFAULT_LOCK_WAIT_MS`]).
+    pub fn with_lock_wait_ms(mut self, wait_ms: u64) -> Result<Self, SettingsHostError> {
+        let location = "harness-settings-host::SettingsDocumentStore::with_lock_wait_ms";
+        if wait_ms > MAX_LOCK_WAIT_MS {
+            return Err(SettingsHostError::new(
+                SettingsHostErrorCode::LimitExceeded,
+                format!("lock_wait_ms <= {MAX_LOCK_WAIT_MS}"),
+                format!("lock_wait_ms={wait_ms}"),
+                location,
+                "configure lock_wait_ms within 0..=MAX_LOCK_WAIT_MS",
+            ));
+        }
+        self.lock_wait_ms = wait_ms;
+        Ok(self)
     }
 
     /// Override Bar v2 document byte and JSON parsing limits.
@@ -546,73 +574,106 @@ impl SettingsDocumentStore {
         harness_host_fs::reject_symlink_parent(legacy_parent, location)
             .map_err(|err| SettingsHostError::from_host_fs_err(err, location))?;
 
-        let lmeta = match fs::symlink_metadata(legacy_path) {
-            Ok(m) => m,
+        match fs::symlink_metadata(legacy_parent) {
+            Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(LegacyImportReport::empty()),
             Err(e) => {
                 return Err(SettingsHostError::from_io(
-                    "lstat legacy settings file",
+                    "lstat legacy parent directory",
                     &e,
                     location,
                     "verify legacy parent directory permissions and filesystem health",
                 ));
             }
+        }
+
+        // Hold the legacy writer lock across probe + rename + read, then release it
+        // BEFORE per-section `self.update` calls (which acquire `self.path`'s lock),
+        // preventing self-deadlock when `legacy_path == self.path`.
+        let legacy_lock = harness_host_fs::acquire_file_lock(
+            legacy_path,
+            FileLockOptions::with_wait_ms(self.lock_wait_ms),
+            location,
+        )
+        .map_err(|err| SettingsHostError::from_host_fs_err(err, location))?;
+
+        let legacy_read_result: Result<Option<(PathBuf, Option<String>)>, SettingsHostError> =
+            (|| {
+                let lmeta = match fs::symlink_metadata(legacy_path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                    Err(e) => {
+                        return Err(SettingsHostError::from_io(
+                            "lstat legacy settings file",
+                            &e,
+                            location,
+                            "verify legacy parent directory permissions and filesystem health",
+                        ));
+                    }
+                };
+
+                if lmeta.file_type().is_symlink() {
+                    return Err(SettingsHostError::new(
+                        SettingsHostErrorCode::SymlinkRejected,
+                        "regular non-symlink legacy settings file",
+                        "is_symlink=true",
+                        location,
+                        "replace the symlinked legacy settings file with a regular file",
+                    ));
+                }
+                if !lmeta.is_file() {
+                    return Err(SettingsHostError::new(
+                        SettingsHostErrorCode::IoError,
+                        "regular legacy settings file",
+                        "is_file=false",
+                        location,
+                        "ensure the legacy settings path points to a regular file",
+                    ));
+                }
+
+                let imported_path = build_imported_path(legacy_path, location)?;
+                match fs::symlink_metadata(&imported_path) {
+                    Ok(_) => {
+                        return Err(SettingsHostError::new(
+                            SettingsHostErrorCode::ImportedFileExists,
+                            "absent <legacy_path>.imported file",
+                            "imported_file_exists=true",
+                            location,
+                            "inspect or remove the existing .imported file before retrying legacy import",
+                        ));
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(SettingsHostError::from_io(
+                            "lstat legacy .imported target",
+                            &e,
+                            location,
+                            "verify legacy parent directory permissions",
+                        ));
+                    }
+                }
+
+                // Rename BEFORE reading so partial imports never repeat (`index.ts:241-245`).
+                fs::rename(legacy_path, &imported_path).map_err(|e| {
+                    SettingsHostError::from_io(
+                        "rename legacy settings file to .imported",
+                        &e,
+                        location,
+                        "verify legacy parent directory is writable",
+                    )
+                })?;
+                harness_host_fs::fsync_directory(legacy_parent, location)
+                    .map_err(|err| SettingsHostError::from_host_fs_err(err, location))?;
+
+                let text = self.read_bounded_utf8(&imported_path, location)?;
+                Ok(Some((imported_path, text)))
+            })();
+        legacy_lock.release();
+
+        let Some((imported_path, maybe_text)) = legacy_read_result? else {
+            return Ok(LegacyImportReport::empty());
         };
-
-        if lmeta.file_type().is_symlink() {
-            return Err(SettingsHostError::new(
-                SettingsHostErrorCode::SymlinkRejected,
-                "regular non-symlink legacy settings file",
-                "is_symlink=true",
-                location,
-                "replace the symlinked legacy settings file with a regular file",
-            ));
-        }
-        if !lmeta.is_file() {
-            return Err(SettingsHostError::new(
-                SettingsHostErrorCode::IoError,
-                "regular legacy settings file",
-                "is_file=false",
-                location,
-                "ensure the legacy settings path points to a regular file",
-            ));
-        }
-
-        let imported_path = build_imported_path(legacy_path, location)?;
-        match fs::symlink_metadata(&imported_path) {
-            Ok(_) => {
-                return Err(SettingsHostError::new(
-                    SettingsHostErrorCode::ImportedFileExists,
-                    "absent <legacy_path>.imported file",
-                    "imported_file_exists=true",
-                    location,
-                    "inspect or remove the existing .imported file before retrying legacy import",
-                ));
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(SettingsHostError::from_io(
-                    "lstat legacy .imported target",
-                    &e,
-                    location,
-                    "verify legacy parent directory permissions",
-                ));
-            }
-        }
-
-        // Rename BEFORE reading so partial imports never repeat (`index.ts:241-245`).
-        fs::rename(legacy_path, &imported_path).map_err(|e| {
-            SettingsHostError::from_io(
-                "rename legacy settings file to .imported",
-                &e,
-                location,
-                "verify legacy parent directory is writable",
-            )
-        })?;
-        harness_host_fs::fsync_directory(legacy_parent, location)
-            .map_err(|err| SettingsHostError::from_host_fs_err(err, location))?;
-
-        let Some(text) = self.read_bounded_utf8(&imported_path, location)? else {
+        let Some(text) = maybe_text else {
             return Ok(LegacyImportReport {
                 imported_path: Some(imported_path),
                 imported: Vec::new(),
@@ -680,6 +741,57 @@ impl SettingsDocumentStore {
 
     fn apply_write<F>(
         &mut self,
+        ns: &str,
+        schema: Option<&FormSchemaNode>,
+        inherited: &FormValue,
+        expected_revision: Option<u64>,
+        location: &'static str,
+        planner: F,
+    ) -> Result<u64, SettingsHostError>
+    where
+        F: FnOnce(&WriteEntryContext, Option<u64>) -> Result<FormValue, SettingsFormError>,
+    {
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| {
+                SettingsHostError::new(
+                    SettingsHostErrorCode::InvalidPath,
+                    "settings path with explicit parent directory",
+                    "parent=none",
+                    location,
+                    "construct SettingsDocumentStore with an explicit parent directory",
+                )
+            })?
+            .to_path_buf();
+
+        harness_host_fs::ensure_owner_only_dir(&parent, location)
+            .map_err(|err| SettingsHostError::from_host_fs_err(err, location))?;
+
+        let lock = harness_host_fs::acquire_file_lock(
+            &self.path,
+            FileLockOptions::with_wait_ms(self.lock_wait_ms),
+            location,
+        )
+        .map_err(|err| SettingsHostError::from_host_fs_err(err, location))?;
+
+        let result = self.apply_write_locked(
+            &parent,
+            ns,
+            schema,
+            inherited,
+            expected_revision,
+            location,
+            planner,
+        );
+        lock.release();
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_write_locked<F>(
+        &mut self,
+        parent: &Path,
         ns: &str,
         schema: Option<&FormSchemaNode>,
         inherited: &FormValue,
@@ -809,16 +921,6 @@ impl SettingsDocumentStore {
             self.max_document_bytes,
             location,
         )?;
-
-        let parent = self.path.parent().ok_or_else(|| {
-            SettingsHostError::new(
-                SettingsHostErrorCode::InvalidPath,
-                "settings path with explicit parent directory",
-                "parent=none",
-                location,
-                "construct SettingsDocumentStore with an explicit parent directory",
-            )
-        })?;
 
         harness_host_fs::write_owner_only_atomic(
             &self.path,

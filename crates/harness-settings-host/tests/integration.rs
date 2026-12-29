@@ -12,8 +12,8 @@ use harness_settings_form::{member, SettingsFormErrorCode};
 use harness_settings_host::{
     declared_caps, FormSchemaNode, FormValue, LegacyImportReport, LegacyPlatform,
     LegacySkipReason, SettingsDocumentStore, SettingsDocumentView, SettingsHostErrorCode,
-    SettingsPathOpView, LEGACY_IMPORTED_SUFFIX, MAX_DOCUMENT_BYTES, MAX_KEY_BYTES,
-    MAX_NAMESPACES, MAX_PATH_BYTES, SETTINGS_CONFLICT_CODE,
+    SettingsPathOpView, FILE_LOCK_TIMEOUT_CODE, LEGACY_IMPORTED_SUFFIX, MAX_DOCUMENT_BYTES,
+    MAX_KEY_BYTES, MAX_LOCK_WAIT_MS, MAX_NAMESPACES, MAX_PATH_BYTES, SETTINGS_CONFLICT_CODE,
 };
 use harness_types::{ErrorCode, JsonLimits};
 
@@ -948,4 +948,149 @@ fn boundary_paths_limits_caps_and_non_ascii_roundtrip() {
         SettingsHostErrorCode::LimitExceeded
     );
     cap_store.close();
+}
+
+#[test]
+fn settings_concurrent_writers_serialize_without_losing_sections() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let tmp = TempDir::new("concurrent-writers");
+    let path = tmp.path().join("settings.json");
+    let worker_count = 6usize;
+    let barrier = Arc::new(Barrier::new(worker_count));
+
+    let mut handles = Vec::with_capacity(worker_count);
+    for idx in 0..worker_count {
+        let path = path.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let schema = FormSchemaNode::object([("liveText", FormSchemaNode::string().volatile())]);
+            let empty = FormValue::empty_object();
+            let mut store = SettingsDocumentStore::new(&path)
+                .unwrap()
+                .with_lock_wait_ms(2_000)
+                .unwrap();
+            barrier.wait();
+            store
+                .update(
+                    &format!("ns{idx}"),
+                    Some(&schema),
+                    FormValue::object([("liveText", FormValue::String(format!("val-{idx}")))]),
+                    &empty,
+                    None,
+                )
+                .expect("concurrent update should serialize under writer lock");
+            store.close();
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("writer thread should not panic");
+    }
+
+    let mut verifier = SettingsDocumentStore::new(&path).unwrap();
+    let view = verifier.load().unwrap();
+    assert_eq!(view.len(), worker_count);
+    for idx in 0..worker_count {
+        assert_eq!(
+            view.section(&format!("ns{idx}")),
+            Some(&FormValue::object([(
+                "liveText",
+                FormValue::String(format!("val-{idx}"))
+            )]))
+        );
+    }
+    verifier.close();
+}
+
+#[test]
+fn settings_lock_timeout_wait_bounds_and_same_path_legacy_import_no_deadlock() {
+    let tmp = TempDir::new("lock-timeout-and-same-path");
+    let path = tmp.path().join("settings.json");
+    let original = "{\"ns\":{\"liveText\":\"keep\"}}\n";
+    fs::write(&path, original).unwrap();
+
+    // Oversized lock_wait_ms rejected.
+    let bad_wait = SettingsDocumentStore::new(&path)
+        .unwrap()
+        .with_lock_wait_ms(MAX_LOCK_WAIT_MS + 1)
+        .unwrap_err();
+    assert_eq!(bad_wait.code, SettingsHostErrorCode::LimitExceeded);
+
+    let schema = sample_schema();
+    let empty = FormValue::empty_object();
+    let mut store = SettingsDocumentStore::new(&path)
+        .unwrap()
+        .with_lock_wait_ms(120)
+        .unwrap();
+
+    // External lock causes update to fail closed with LockTimeout (FILE_LOCK_TIMEOUT).
+    let ext_lock = harness_host_fs::acquire_file_lock(
+        &path,
+        harness_host_fs::FileLockOptions::with_wait_ms(100),
+        "test::settings_ext_lock",
+    )
+    .unwrap();
+    let err = store
+        .update(
+            "ns",
+            Some(&schema),
+            FormValue::object([("liveText", FormValue::String("blocked".to_owned()))]),
+            &empty,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, SettingsHostErrorCode::LockTimeout);
+    assert_eq!(err.code.as_str(), FILE_LOCK_TIMEOUT_CODE);
+    assert_eq!(err.found, "wait_ms=120");
+    assert!(!err
+        .to_string()
+        .contains(&tmp.path().to_string_lossy().to_string()));
+    assert_eq!(err.into_harness_error().code, ErrorCode::IoError);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    ext_lock.release();
+
+    // External lock on legacy_path causes import_legacy to time out without renaming.
+    let legacy_path = tmp.path().join("legacy.json");
+    fs::write(&legacy_path, "{\"ui-onboarding\":{\"liveText\":\"v1\"}}\n").unwrap();
+    let mut schemas = BTreeMap::new();
+    schemas.insert("ui-settings-general".to_owned(), schema.clone());
+
+    let legacy_ext_lock = harness_host_fs::acquire_file_lock(
+        &legacy_path,
+        harness_host_fs::FileLockOptions::with_wait_ms(100),
+        "test::legacy_ext_lock",
+    )
+    .unwrap();
+    let legacy_err = store
+        .import_legacy(&legacy_path, LegacyPlatform::NonWin32, &schemas)
+        .unwrap_err();
+    assert_eq!(legacy_err.code, SettingsHostErrorCode::LockTimeout);
+    assert!(legacy_path.exists());
+    assert!(!tmp.path().join("legacy.json.imported").exists());
+    legacy_ext_lock.release();
+
+    // import_legacy when legacy_path == store.path() releases legacy lock before update (no self-deadlock).
+    let same_path = tmp.path().join("same.json");
+    fs::write(&same_path, "{\"ui-onboarding\":{\"liveText\":\"migrated\"}}\n").unwrap();
+    let mut same_store = SettingsDocumentStore::new(&same_path)
+        .unwrap()
+        .with_lock_wait_ms(200)
+        .unwrap();
+    let report = same_store
+        .import_legacy(&same_path, LegacyPlatform::NonWin32, &schemas)
+        .unwrap();
+    assert_eq!(report.imported.len(), 1);
+    assert!(tmp.path().join("same.json.imported").exists());
+    let loaded = same_store.load().unwrap();
+    assert_eq!(
+        loaded.section("ui-settings-general"),
+        Some(&FormValue::object([(
+            "liveText",
+            FormValue::String("migrated".to_owned())
+        )]))
+    );
+    same_store.close();
+    store.close();
 }

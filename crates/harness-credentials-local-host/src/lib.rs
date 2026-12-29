@@ -1,7 +1,8 @@
 //! `harness-credentials-local-host` — Host-filesystem shape-only local
 //! credentials document store (`.credentials.yaml`) for HarnessX:
 //! [`CredentialsFileStore`], [`CredentialsShape`], `load_shape`, `write_shape`,
-//! `reset_aside`, and consuming `close(self)`.
+//! `reset_aside`, `watch_shape` ([`ShapeWatchHandle`]), and consuming
+//! `close(self)`.
 //!
 //! This crate intentionally accepts and persists ONLY non-secret ambient
 //! `api-key` record shapes (`CredentialKey` sets). It never accepts secret
@@ -13,23 +14,29 @@
 //! # Provenance
 //! - **DSH baseline** (`dsh-v0.4.0-rc.1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`):
 //!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:36-109`
-//!     (`CREDENTIALS_FILENAME`, `GROUP_OTHER_BITS`, `assertOwnerOnly` POSIX mode
-//!     `0o077` check)
+//!     (`CREDENTIALS_FILENAME`, `GROUP_OTHER_BITS`, `DOCUMENT_LOCK_WAIT_MS`,
+//!     `assertOwnerOnly` POSIX mode `0o077` check)
 //!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:115-266,901-917`
 //!     (`describeYamlError` secret-safe diagnostics, `DOCUMENT_VERSION`,
 //!     `parseCredentialsDocument` `uniqueKeys: true` / alias resolution /
 //!     version checks, `loadInitial` ENOENT = empty store, document validation
 //!     reused via `harness_credentials_local::validate_credentials_document`)
-//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:818,839,882,939`
-//!     (atomic write `mode: 0o600`, `dirMode: 0o700`)
+//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:692-740,950-970`
+//!     (watcher debounce/ready-reconcile/self-write suppression/last-good on
+//!     error/delete->empty/quiesce on close, projected to shape-only pure-`std`
+//!     polling in `watch.rs`)
+//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:803-945`
+//!     (writer lock `withFileLock` with `DOCUMENT_LOCK_WAIT_MS = 30_000` around
+//!     reconcile/inspect + render + atomic write `mode: 0o600`, `dirMode: 0o700`)
 //!   - `upstream/dsh/packages/credentials/credentials-local/src/document-recovery.ts:216-237`
-//!     (`resetCredentialsDocument`: rename to `<path>.bak-<stamp_ms>[-<ordinal>]`,
-//!     content and permission bits unchanged, missing = `None`)
-//!   - `upstream/dsh/packages/util/atomic-write/src/index.ts:47-84` &
+//!     (`resetCredentialsDocument`: writer lock around probe + rename to
+//!     `<path>.bak-<stamp_ms>[-<ordinal>]`, content and permission bits
+//!     unchanged, missing = `None`)
+//!   - `upstream/dsh/packages/util/atomic-write/src/index.ts:47-84,87-287` &
 //!     `upstream/dsh/packages/storage/storage-json/src/atomic.ts:18-51`
-//!     (`writeFileAtomic` with `O_EXCL` `0o600` sibling tmp + `dirMode: 0o700` +
-//!     rename + POSIX parent fsync, shared via `harness-host-fs` in
-//!     `docs/tasks/M2-batch37.yaml` M2-086)
+//!     (`writeFileAtomic` + `withFileLock` + POSIX parent fsync, shared via
+//!     `harness-host-fs` in `docs/tasks/M2-batch37.yaml` M2-086 and
+//!     `docs/tasks/M2-batch38.yaml` M2-088)
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/packages.txt:27-30` & `AGENTS.md` §4 Invariant #2
 //!     (`declared_caps() -> vec![Cap::Fs]`; pure logic crate
@@ -37,53 +44,46 @@
 //!   - `upstream/blood-guide/effects.txt:5-23` & Invariant #3 (explicit `path` /
 //!     `home` and `stamp_ms` injection; zero `env`, `cwd`, or wall-clock reads)
 //!   - `upstream/blood-guide/ownership.txt:39-48` & Invariant #4 (`#[must_use]`
-//!     consuming `close(self)` on [`CredentialsFileStore`] and linear-style
-//!     `TmpFileGuard` cleanup)
+//!     consuming `close(self)` on [`CredentialsFileStore`] and
+//!     [`ShapeWatchHandle`], linear-style `FileLockGuard` / `TmpFileGuard`)
 //!   - `upstream/blood-guide/style.txt:36-46` & `traps.txt:19-28` (closed error
 //!     enum, Bar v2 stat-before-read + `take(max+1)` size cap, checked
 //!     arithmetic, redacted `Debug`/errors, zero panics on public APIs)
-//! - **Known differences** (`docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch37.yaml`):
+//! - **Known differences** (`docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch37.yaml`, `docs/tasks/M2-batch38.yaml`):
 //!   - Shape-only subset: secret value read/write (`refs`, `grant` payloads,
-//!     key/env values), full comment-preserving YAML AST renderer, `chokidar`
-//!     watcher, `withFileLock` cross-process locking, and `launch-environment`
-//!     resolution are deferred to later host batches.
-//!   - `load_shape` parses strict JSON first (`strict_duplicate_keys = true`)
-//!     and falls back to bounded YAML 1.2 subset parsing via
-//!     `harness_config::parse_yaml_bounded` (block mappings, plain/single/double
-//!     quoted scalars, comments, empty/comment-only documents, bounded
-//!     anchor/alias expansion with unresolved aliases rejected, duplicate
-//!     mapping keys rejected in both JSON and YAML). All `yaml_safe` diagnostic
-//!     text is discarded and mapped to code-only diagnostics so secret values,
-//!     keys, and alias names never leak. `write_shape` still persists canonical
-//!     JSON-subset output (valid YAML 1.2) and refuses to overwrite any YAML or
-//!     JSON document containing `refs`, non-ambient records, or unknown keys.
-//!   - `load_shape` uses `harness_host_fs::reject_symlink_parent` for the parent
-//!     check and keeps direct `lstat` -> `check_owner_only` -> `open` -> `fstat`
-//!     -> `check_owner_only` -> `take(max+1)` locally so Unix `0o077` mode
-//!     enforcement stays ordered between stat and read.
+//!     key/env values), full comment-preserving YAML AST renderer, and
+//!     `launch-environment` resolution are deferred to later host batches.
+//!   - `watch_shape` uses pure-`std` bounded polling (`10..=60_000ms`) +
+//!     debounce (`0..=60_000ms`) with one-way SHA-256 content fingerprinting
+//!     instead of `chokidar` + raw text cache (zero new third-party deps, zero
+//!     retained secret text, latency <= `poll + debounce`).
+//!   - `load_shape` uses `harness_host_fs::reject_symlink_parent` +
+//!     `harness_host_fs::open_readonly_nofollow` (`O_NOFOLLOW` on Linux/macOS,
+//!     `ELOOP -> SymlinkRejected`) while keeping `lstat -> check_owner_only ->
+//!     open_nofollow -> fstat -> check_owner_only -> take(max+1)` ordered so
+//!     Unix `0o077` mode enforcement always precedes reading bytes.
+//!   - `write_shape` and `reset_aside` hold the cross-process sibling writer
+//!     lock (`<path>.lock`, default wait `DOCUMENT_LOCK_WAIT_MS = 30_000`,
+//!     configurable via [`CredentialsFileStore::with_lock_wait_ms`]). Dead-holder
+//!     takeover probes `/proc/<pid>` on Linux only; non-Linux waits until timeout.
 //!   - [`CredentialsFileStore::reset_aside`] takes caller-injected `stamp_ms: u64`
-//!     instead of reading `Date.now()` and omits cross-process file locking
-//!     (deferred), keeping `declared_caps() == [Cap::Fs]`.
-//!   - Symlink hardening (batch34 Advisory A2 + batch35 Advisory A1): both
-//!     symlink targets and immediate parent-directory symlinks are rejected
-//!     fail-closed on `load_shape`, `write_shape`, and `reset_aside` without
-//!     following or writing through (`O_NOFOLLOW`/`openat` deferred to host-lock
-//!     batch).
-//!   - Windows `fsync_directory` is a no-op (aligned with `atomic.ts:42-50`), and
-//!     rename failure runs `TmpFileGuard` cleanup via `harness-host-fs`; real
-//!     Windows host verification is tracked in cross-platform CI/host batches.
+//!     instead of reading `Date.now()`, keeping `declared_caps() == [Cap::Fs]`.
+//!   - `O_NOFOLLOW` on other Unix targets/Windows and Windows `fsync_directory`
+//!     no-op remain tracked in cross-platform CI.
 
 #![forbid(unsafe_code)]
 
 pub mod atomic;
 pub mod error;
+pub mod watch;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -92,19 +92,29 @@ use harness_caps::Cap;
 use harness_config::{parse_yaml_bounded, ConfigValue, YamlLimits};
 use harness_credentials::{CredentialKey, CredentialRecordShape};
 pub use harness_credentials_local::{
-    CredentialsDocumentIssue, ValidatedCredentialsDocument, CREDENTIALS_FILENAME, DOCUMENT_VERSION,
-    MAX_DOCUMENT_BYTES, MAX_RECORDS_ENTRIES, MAX_SPEC_PATH_BYTES,
+    CredentialsDocumentIssue, ValidatedCredentialsDocument, CREDENTIALS_FILENAME,
+    DOCUMENT_LOCK_WAIT_MS, DOCUMENT_VERSION, MAX_DOCUMENT_BYTES, MAX_RECORDS_ENTRIES,
+    MAX_SPEC_PATH_BYTES,
 };
 #[cfg(unix)]
 use harness_credentials_local::{check_owner_only, PlatformKind};
 use harness_credentials_local::{format_backup_path_candidate, validate_credentials_document};
-pub use harness_host_fs::MAX_TMP_CREATE_ATTEMPTS;
+pub use harness_host_fs::{
+    DEFAULT_LOCK_WAIT_MS, FILE_LOCK_TIMEOUT_CODE, MAX_LOCK_WAIT_MS, MAX_TMP_CREATE_ATTEMPTS,
+};
+use harness_host_fs::FileLockOptions;
 use harness_types::{
     parse_json_with_limits, push_checked_json, push_escaped_json, JsonErrorKind, JsonLimits,
     JsonValue,
 };
 
 pub use error::{CredentialsHostError, CredentialsHostErrorCode};
+pub use watch::{
+    validate_watch_options, ShapeWatchCallback, ShapeWatchEvent, ShapeWatchHandle,
+    ShapeWatchOptions, DEFAULT_WATCH_DEBOUNCE_MS, DEFAULT_WATCH_POLL_INTERVAL_MS,
+    MAX_WATCH_DEBOUNCE_MS, MAX_WATCH_POLL_INTERVAL_MS, MIN_WATCH_POLL_INTERVAL_MS,
+};
+use watch::{spawn_shape_watcher, ContentFingerprint, WatcherBaseline};
 
 /// Constant source label passed to `harness_config::parse_yaml_bounded` (never the file path).
 const YAML_SOURCE_LABEL: &str = "credentials";
@@ -218,6 +228,8 @@ pub struct CredentialsFileStore {
     path: PathBuf,
     max_document_bytes: usize,
     json_limits: JsonLimits,
+    lock_wait_ms: u64,
+    watcher_baselines: Mutex<Vec<Weak<WatcherBaseline>>>,
 }
 
 impl fmt::Debug for CredentialsFileStore {
@@ -225,6 +237,7 @@ impl fmt::Debug for CredentialsFileStore {
         f.debug_struct("CredentialsFileStore")
             .field("path_bytes", &self.path.as_os_str().as_encoded_bytes().len())
             .field("max_document_bytes", &self.max_document_bytes)
+            .field("lock_wait_ms", &self.lock_wait_ms)
             .finish()
     }
 }
@@ -241,6 +254,8 @@ impl CredentialsFileStore {
             path,
             max_document_bytes: MAX_DOCUMENT_BYTES,
             json_limits: JsonLimits::default(),
+            lock_wait_ms: DOCUMENT_LOCK_WAIT_MS,
+            watcher_baselines: Mutex::new(Vec::new()),
         })
     }
 
@@ -257,6 +272,8 @@ impl CredentialsFileStore {
             path: joined,
             max_document_bytes: MAX_DOCUMENT_BYTES,
             json_limits: JsonLimits::default(),
+            lock_wait_ms: DOCUMENT_LOCK_WAIT_MS,
+            watcher_baselines: Mutex::new(Vec::new()),
         })
     }
 
@@ -284,6 +301,23 @@ impl CredentialsFileStore {
         Ok(self)
     }
 
+    /// Override the bounded writer lock wait duration (`0..=MAX_LOCK_WAIT_MS`,
+    /// default [`DOCUMENT_LOCK_WAIT_MS`] = `30_000`).
+    pub fn with_lock_wait_ms(mut self, wait_ms: u64) -> Result<Self, CredentialsHostError> {
+        let location = "harness-credentials-local-host::CredentialsFileStore::with_lock_wait_ms";
+        if wait_ms > MAX_LOCK_WAIT_MS {
+            return Err(CredentialsHostError::new(
+                CredentialsHostErrorCode::LimitExceeded,
+                format!("lock_wait_ms <= {MAX_LOCK_WAIT_MS}"),
+                format!("lock_wait_ms={wait_ms}"),
+                location,
+                "configure lock_wait_ms within 0..=MAX_LOCK_WAIT_MS",
+            ));
+        }
+        self.lock_wait_ms = wait_ms;
+        Ok(self)
+    }
+
     /// Borrow the configured credentials document path.
     pub fn path(&self) -> &Path {
         &self.path
@@ -307,211 +341,127 @@ impl CredentialsFileStore {
     pub fn load_shape(&self) -> Result<ValidatedCredentialsDocument, CredentialsHostError> {
         let location =
             "harness-credentials-local-host::CredentialsFileStore::load_shape (credentials-local/src/index.ts:88-107,115-266,901-917)";
-        if let Some(parent) = self.path.parent() {
-            harness_host_fs::reject_symlink_parent(parent, location)
-                .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?;
-        }
-        // Keep lstat -> check_owner_only -> open -> fstat -> check_owner_only -> take(max+1)
-        // inline here rather than calling harness_host_fs::read_bounded_file so Unix 0o077
-        // mode enforcement always runs before any bytes are read.
-        let lmeta = match fs::symlink_metadata(&self.path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Ok(ValidatedCredentialsDocument::empty());
-            }
-            Err(e) => {
-                return Err(CredentialsHostError::from_io(
-                    "lstat credentials document",
-                    &e,
-                    location,
-                    "verify parent directory permissions and filesystem health",
-                ));
-            }
-        };
-
-        if lmeta.file_type().is_symlink() {
-            return Err(CredentialsHostError::new(
-                CredentialsHostErrorCode::SymlinkRejected,
-                "regular non-symlink credentials file",
-                "is_symlink=true",
-                location,
-                "replace the symlink with a regular owner-only (0600) credentials file",
-            ));
-        }
-        if !lmeta.is_file() {
-            return Err(CredentialsHostError::new(
-                CredentialsHostErrorCode::IoError,
-                "regular credentials file",
-                "is_file=false",
-                location,
-                "ensure the credentials path points to a regular file, not a directory",
-            ));
-        }
-
-        #[cfg(unix)]
-        check_owner_only(lmeta.permissions().mode(), PlatformKind::Posix)
-            .map_err(|e| CredentialsHostError::from_local_err(e, location))?;
-
-        let max_u64 = self.max_document_bytes as u64;
-        if lmeta.len() > max_u64 {
-            return Err(CredentialsHostError::new(
-                CredentialsHostErrorCode::LimitExceeded,
-                format!("credentials document <= {} bytes", self.max_document_bytes),
-                format!("file_bytes={}", lmeta.len()),
-                location,
-                "reduce credentials document size within MAX_DOCUMENT_BYTES",
-            ));
-        }
-
-        let file = match File::open(&self.path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Ok(ValidatedCredentialsDocument::empty());
-            }
-            Err(e) => {
-                return Err(CredentialsHostError::from_io(
-                    "open credentials document",
-                    &e,
-                    location,
-                    "verify credentials file permissions",
-                ));
-            }
-        };
-
-        let meta = file.metadata().map_err(|e| {
-            CredentialsHostError::from_io(
-                "stat opened credentials document",
-                &e,
-                location,
-                "verify credentials file metadata is readable",
-            )
-        })?;
-        if !meta.is_file() {
-            return Err(CredentialsHostError::new(
-                CredentialsHostErrorCode::IoError,
-                "regular credentials file",
-                "is_file=false",
-                location,
-                "ensure the credentials path points to a regular file",
-            ));
-        }
-
-        #[cfg(unix)]
-        check_owner_only(meta.permissions().mode(), PlatformKind::Posix)
-            .map_err(|e| CredentialsHostError::from_local_err(e, location))?;
-
-        if meta.len() > max_u64 {
-            return Err(CredentialsHostError::new(
-                CredentialsHostErrorCode::LimitExceeded,
-                format!("credentials document <= {} bytes", self.max_document_bytes),
-                format!("file_bytes={}", meta.len()),
-                location,
-                "reduce credentials document size within MAX_DOCUMENT_BYTES",
-            ));
-        }
-
-        let initial_cap = usize::try_from(meta.len())
-            .unwrap_or(self.max_document_bytes)
-            .min(self.max_document_bytes);
-        let mut bytes = Vec::with_capacity(initial_cap);
-        file.take(max_u64.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|e| {
-                CredentialsHostError::from_io(
-                    "read credentials document",
-                    &e,
-                    location,
-                    "verify credentials file is readable",
-                )
-            })?;
-        if bytes.len() > self.max_document_bytes {
-            return Err(CredentialsHostError::new(
-                CredentialsHostErrorCode::LimitExceeded,
-                format!("credentials document <= {} bytes", self.max_document_bytes),
-                format!("file_bytes>{}", self.max_document_bytes),
-                location,
-                "reduce credentials document size within MAX_DOCUMENT_BYTES",
-            ));
-        }
-
-        let text = String::from_utf8(bytes).map_err(|e| {
-            CredentialsHostError::invalid_document(
-                CredentialsDocumentIssue::Syntax {
-                    line: None,
-                    column: None,
-                },
-                "valid UTF-8 credentials document",
-                format!("invalid_utf8_at={}", e.utf8_error().valid_up_to()),
-                location,
-            )
-        })?;
-
-        if text.trim().is_empty() {
-            return Ok(ValidatedCredentialsDocument::empty());
-        }
-
-        let parsed = self.parse_credentials_text(&text, location)?;
-
-        let validated = validate_credentials_document(&parsed, None)
-            .map_err(|err| CredentialsHostError::from_local_err(err, location))?;
-        Ok(validated)
+        let (doc, _) = self.load_shape_with_fingerprint(location)?;
+        Ok(doc)
     }
 
-    fn parse_credentials_text(
+    fn load_shape_with_fingerprint(
         &self,
-        text: &str,
         location: &'static str,
-    ) -> Result<JsonValue, CredentialsHostError> {
-        let strict_limits = self.json_limits.with_strict_duplicate_keys(true);
-        match parse_json_with_limits(text, strict_limits) {
-            Ok(json) => return Ok(json),
-            Err(err)
-                if matches!(
-                    err.kind,
-                    JsonErrorKind::ByteLimitExceeded { .. }
-                        | JsonErrorKind::DepthLimitExceeded { .. }
-                        | JsonErrorKind::NodeLimitExceeded { .. }
-                        | JsonErrorKind::DuplicateKey { .. }
-                ) =>
-            {
-                return Err(map_json_parse_error(text, err.kind, location));
-            }
-            Err(_) => {}
-        }
-
-        let yaml_limits = YamlLimits {
-            max_bytes: self.max_document_bytes.min(self.json_limits.max_bytes),
-            max_depth: self.json_limits.max_depth,
-            max_aliases: DEFAULT_YAML_MAX_ALIASES,
-            max_expanded_nodes: self.json_limits.max_nodes,
+    ) -> Result<(ValidatedCredentialsDocument, Option<ContentFingerprint>), CredentialsHostError> {
+        let Some((bytes, fp)) = probe_raw_bytes(&self.path, self.max_document_bytes, location)?
+        else {
+            return Ok((ValidatedCredentialsDocument::empty(), None));
         };
-        let config_val = parse_yaml_bounded(YAML_SOURCE_LABEL, text, yaml_limits).map_err(|err| {
-            // Secret hygiene: discard yaml_safe expected/found/location/fix_hint completely
-            // because yaml_safe may echo duplicate key text, tags, alias names, or scalars.
-            CredentialsHostError::invalid_document(
-                CredentialsDocumentIssue::Syntax {
-                    line: None,
-                    column: None,
-                },
-                "valid YAML or JSON credentials document",
-                format!("yaml_parse_error_code={}", err.code),
-                location,
-            )
-        })?;
-        config_value_to_json(config_val, self.json_limits, location)
+        let validated =
+            parse_and_validate_bytes(bytes, self.max_document_bytes, self.json_limits, location)?;
+        Ok((validated, Some(fp)))
+    }
+
+    /// Watch the credentials document and deliver non-secret shape projections
+    /// ([`ShapeWatchEvent::Changed`]) or code-only reload errors
+    /// ([`ShapeWatchEvent::Error`]) (`index.ts:692-740,950-970`).
+    ///
+    /// - Validates `options` (`poll_interval_ms` in `10..=60_000`, `debounce_ms`
+    ///   in `0..=60_000`) before touching the filesystem.
+    /// - Performs synchronous initial load (`loadInitial` semantics); an invalid
+    ///   or insecure existing file fails immediately without spawning a thread.
+    /// - Runs one `ready` reconcile pass before returning [`ShapeWatchHandle`] to
+    ///   close the race between initial load and watcher startup.
+    /// - Suppresses unchanged content and self-writes from [`Self::write_shape`]
+    ///   using a one-way SHA-256 content fingerprint (never caching raw secrets).
+    /// - Preserves the last-good baseline on reload errors so subsequent repairs
+    ///   emit `Changed`; deletion emits `Changed(empty)` and recreation emits
+    ///   `Changed`.
+    /// - Callback panics are isolated via `catch_unwind` so the watcher thread is
+    ///   never poisoned and continues observing until [`ShapeWatchHandle::close`].
+    pub fn watch_shape(
+        &self,
+        options: ShapeWatchOptions,
+        callback: impl Fn(ShapeWatchEvent) + Send + Sync + 'static,
+    ) -> Result<ShapeWatchHandle, CredentialsHostError> {
+        let location =
+            "harness-credentials-local-host::CredentialsFileStore::watch_shape (credentials-local/src/index.ts:692-740,950-970)";
+        validate_watch_options(options, location)?;
+
+        let (_initial_doc, initial_fp) = self.load_shape_with_fingerprint(location)?;
+        let baseline = Arc::new(WatcherBaseline::new(initial_fp));
+        self.register_watcher_baseline(&baseline);
+
+        spawn_shape_watcher(
+            self.path.clone(),
+            self.max_document_bytes,
+            self.json_limits,
+            options,
+            baseline,
+            Box::new(callback),
+            location,
+        )
+    }
+
+    fn register_watcher_baseline(&self, baseline: &Arc<WatcherBaseline>) {
+        let mut guard = self
+            .watcher_baselines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(Arc::downgrade(baseline));
+    }
+
+    fn notify_watchers_begin_self_write(&self, fp: ContentFingerprint) {
+        let mut guard = self
+            .watcher_baselines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|w| match w.upgrade() {
+            Some(b) => {
+                b.begin_self_write(fp);
+                true
+            }
+            None => false,
+        });
+    }
+
+    fn notify_watchers_commit_self_write(&self, fp: ContentFingerprint) {
+        let mut guard = self
+            .watcher_baselines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|w| match w.upgrade() {
+            Some(b) => {
+                b.commit_self_write(fp);
+                true
+            }
+            None => false,
+        });
+    }
+
+    fn notify_watchers_abort_self_write(&self) {
+        let mut guard = self
+            .watcher_baselines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|w| match w.upgrade() {
+            Some(b) => {
+                b.abort_self_write();
+                true
+            }
+            None => false,
+        });
     }
 
     /// Atomically write a shape-only ambient credentials document (`0o600` file,
-    /// `0o700` parent directory on Unix) (`index.ts:818,839,882,939`,
-    /// `atomic-write/src/index.ts:47-84`).
+    /// `0o700` parent directory on Unix) while holding the cross-process sibling
+    /// writer lock (`index.ts:803-945`, `atomic-write/src/index.ts:47-84,252-287`).
     ///
     /// Overwrite protection: if a file already exists at `self.path`, it is
-    /// inspected first and refused fail-closed (leaving original bytes intact)
-    /// whenever it is a symlink, has insecure permissions, fails validation, or
-    /// contains any `refs`, non-ambient record, or unknown top-level key.
+    /// inspected under the writer lock before modifying anything and refused
+    /// fail-closed whenever it is a symlink, has insecure permissions, fails
+    /// validation, or contains any `refs`, non-ambient record, or unknown
+    /// top-level key.
     pub fn write_shape(&self, shape: &CredentialsShape) -> Result<(), CredentialsHostError> {
         let location =
-            "harness-credentials-local-host::CredentialsFileStore::write_shape (credentials-local/src/index.ts:818, atomic-write/src/index.ts:47-84)";
+            "harness-credentials-local-host::CredentialsFileStore::write_shape (credentials-local/src/index.ts:803-945, atomic-write/src/index.ts:47-84,252-287)";
         if shape.len() > MAX_RECORDS_ENTRIES {
             return Err(CredentialsHostError::new(
                 CredentialsHostErrorCode::LimitExceeded,
@@ -531,144 +481,218 @@ impl CredentialsFileStore {
                 "construct CredentialsFileStore with an explicit parent directory",
             )
         })?;
-        harness_host_fs::reject_symlink_parent(parent, location)
+        // Ensure parent exists (`mkdir(dirname, { recursive: true, mode: 0o700 })`,
+        // `index.ts:803,871`) while rejecting an immediate symlink parent first.
+        harness_host_fs::ensure_owner_only_dir(parent, location)
             .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?;
 
-        // Overwrite protection: inspect existing target before modifying anything.
-        if harness_host_fs::reject_symlink_file(&self.path, location)
-            .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?
-        {
-            let existing = self.load_shape()?;
-            let non_ambient_records = existing
-                .records
-                .values()
-                .filter(|rec| match rec {
-                    CredentialRecordShape::ApiKey(api) => !api.is_ambient_confirmed(),
-                    CredentialRecordShape::Grant(_) => true,
-                })
-                .count();
-            if !existing.refs.is_empty()
-                || non_ambient_records > 0
-                || !existing.ignored_keys.is_empty()
-            {
-                return Err(CredentialsHostError::new(
-                    CredentialsHostErrorCode::OverwriteProtected,
-                    "empty or shape-only ambient credentials document",
-                    format!(
-                        "refs_count={}, non_ambient_records={}, ignored_keys_count={}",
-                        existing.refs.len(),
-                        non_ambient_records,
-                        existing.ignored_keys.len()
-                    ),
-                    location,
-                    "refuse shape overwrite of a secret-bearing or foreign document; use load_shape or reset_aside instead",
-                ));
-            }
-        }
-
-        let rendered = render_shape_json(shape, self.max_document_bytes, location)?;
-
-        harness_host_fs::write_owner_only_atomic(
+        let lock = harness_host_fs::acquire_file_lock(
             &self.path,
-            parent,
-            rendered.as_bytes(),
+            FileLockOptions::with_wait_ms(self.lock_wait_ms),
             location,
         )
-        .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))
+        .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?;
+
+        let result = (|| -> Result<(), CredentialsHostError> {
+            // Overwrite protection: inspect existing target under lock before modifying anything.
+            if harness_host_fs::reject_symlink_file(&self.path, location)
+                .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?
+            {
+                let existing = self.load_shape()?;
+                let non_ambient_records = existing
+                    .records
+                    .values()
+                    .filter(|rec| match rec {
+                        CredentialRecordShape::ApiKey(api) => !api.is_ambient_confirmed(),
+                        CredentialRecordShape::Grant(_) => true,
+                    })
+                    .count();
+                if !existing.refs.is_empty()
+                    || non_ambient_records > 0
+                    || !existing.ignored_keys.is_empty()
+                {
+                    return Err(CredentialsHostError::new(
+                        CredentialsHostErrorCode::OverwriteProtected,
+                        "empty or shape-only ambient credentials document",
+                        format!(
+                            "refs_count={}, non_ambient_records={}, ignored_keys_count={}",
+                            existing.refs.len(),
+                            non_ambient_records,
+                            existing.ignored_keys.len()
+                        ),
+                        location,
+                        "refuse shape overwrite of a secret-bearing or foreign document; use load_shape or reset_aside instead",
+                    ));
+                }
+            }
+
+            let rendered = render_shape_json(shape, self.max_document_bytes, location)?;
+            let rendered_fp = ContentFingerprint::of(rendered.as_bytes());
+            self.notify_watchers_begin_self_write(rendered_fp);
+
+            match harness_host_fs::write_owner_only_atomic(
+                &self.path,
+                parent,
+                rendered.as_bytes(),
+                location,
+            ) {
+                Ok(()) => {
+                    self.notify_watchers_commit_self_write(rendered_fp);
+                    Ok(())
+                }
+                Err(e) => {
+                    self.notify_watchers_abort_self_write();
+                    Err(CredentialsHostError::from_host_fs_err(e, location))
+                }
+            }
+        })();
+        lock.release();
+        result
     }
 
     /// Move an existing credentials document aside to
     /// `<path>.bak-<stamp_ms>` (or `<path>.bak-<stamp_ms>-<ordinal>` on
-    /// collision), preserving file content and permission bits and syncing the
-    /// parent directory on POSIX (`document-recovery.ts:216-237`).
+    /// collision) while holding the cross-process sibling writer lock,
+    /// preserving file content and permission bits and syncing the parent
+    /// directory on POSIX (`document-recovery.ts:216-237`).
     ///
-    /// - Missing file returns `Ok(None)`.
-    /// - Symlink target fails closed with [`CredentialsHostErrorCode::SymlinkRejected`].
+    /// - Missing file (or missing parent directory) returns `Ok(None)`.
+    /// - Symlink target or parent fails closed with [`CredentialsHostErrorCode::SymlinkRejected`].
+    /// - Writer lock timeout fails closed with [`CredentialsHostErrorCode::LockTimeout`].
     /// - `stamp_ms` is caller-injected (no clock read).
     pub fn reset_aside(&self, stamp_ms: u64) -> Result<Option<PathBuf>, CredentialsHostError> {
         let location =
             "harness-credentials-local-host::CredentialsFileStore::reset_aside (credentials-local/src/document-recovery.ts:216-237)";
-        if let Some(parent) = self.path.parent() {
-            harness_host_fs::reject_symlink_parent(parent, location).map_err(|err| {
-                let mapped = CredentialsHostError::from_host_fs_err(err, location);
-                if mapped.code == CredentialsHostErrorCode::SymlinkRejected {
-                    mapped
-                } else {
-                    CredentialsHostError::new(
-                        CredentialsHostErrorCode::DocumentResetFailed,
-                        mapped.expected,
-                        mapped.found,
-                        location,
-                        "ensure the parent directory is accessible and rename the credentials file aside manually",
-                    )
-                }
-            })?;
-        }
-        let meta = match fs::symlink_metadata(&self.path) {
-            Ok(m) => m,
+        let parent = self.path.parent().ok_or_else(|| {
+            CredentialsHostError::new(
+                CredentialsHostErrorCode::InvalidPath,
+                "credentials path with explicit parent directory",
+                "parent=none",
+                location,
+                "construct CredentialsFileStore with an explicit parent directory",
+            )
+        })?;
+        harness_host_fs::reject_symlink_parent(parent, location).map_err(|err| {
+            let mapped = CredentialsHostError::from_host_fs_err(err, location);
+            if mapped.code == CredentialsHostErrorCode::SymlinkRejected {
+                mapped
+            } else {
+                CredentialsHostError::new(
+                    CredentialsHostErrorCode::DocumentResetFailed,
+                    mapped.expected,
+                    mapped.found,
+                    location,
+                    "ensure the parent directory is accessible and rename the credentials file aside manually",
+                )
+            }
+        })?;
+
+        match fs::symlink_metadata(parent) {
+            Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 return Err(CredentialsHostError::reset_failed_io(
-                    "lstat credentials document",
+                    "lstat credentials parent directory",
                     &e,
                     location,
                 ));
             }
-        };
-
-        if meta.file_type().is_symlink() {
-            return Err(CredentialsHostError::new(
-                CredentialsHostErrorCode::SymlinkRejected,
-                "regular non-symlink credentials file",
-                "is_symlink=true",
-                location,
-                "inspect and remove the symlink manually rather than resetting it",
-            ));
-        }
-        if !meta.is_file() {
-            return Err(CredentialsHostError::new(
-                CredentialsHostErrorCode::DocumentResetFailed,
-                "regular credentials file",
-                "is_file=false",
-                location,
-                "ensure the credentials path points to a regular file",
-            ));
         }
 
-        let mut chosen: Option<PathBuf> = None;
-        for ordinal in 0..=MAX_RESET_COLLISION_ATTEMPTS {
-            let candidate = build_backup_candidate(&self.path, stamp_ms, ordinal, location)?;
-            match fs::symlink_metadata(&candidate) {
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    chosen = Some(candidate);
-                    break;
-                }
-                Ok(_) => continue,
+        let lock = harness_host_fs::acquire_file_lock(
+            &self.path,
+            FileLockOptions::with_wait_ms(self.lock_wait_ms),
+            location,
+        )
+        .map_err(|err| {
+            let mapped = CredentialsHostError::from_host_fs_err(err, location);
+            if matches!(
+                mapped.code,
+                CredentialsHostErrorCode::SymlinkRejected | CredentialsHostErrorCode::LockTimeout
+            ) {
+                mapped
+            } else {
+                CredentialsHostError::new(
+                    CredentialsHostErrorCode::DocumentResetFailed,
+                    mapped.expected,
+                    mapped.found,
+                    location,
+                    "ensure the parent directory is writable and rename the credentials file aside manually",
+                )
+            }
+        })?;
+
+        let result = (|| -> Result<Option<PathBuf>, CredentialsHostError> {
+            let meta = match fs::symlink_metadata(&self.path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
                 Err(e) => {
                     return Err(CredentialsHostError::reset_failed_io(
-                        "probe backup candidate path",
+                        "lstat credentials document",
                         &e,
                         location,
                     ));
                 }
+            };
+
+            if meta.file_type().is_symlink() {
+                return Err(CredentialsHostError::new(
+                    CredentialsHostErrorCode::SymlinkRejected,
+                    "regular non-symlink credentials file",
+                    "is_symlink=true",
+                    location,
+                    "inspect and remove the symlink manually rather than resetting it",
+                ));
             }
-        }
+            if !meta.is_file() {
+                return Err(CredentialsHostError::new(
+                    CredentialsHostErrorCode::DocumentResetFailed,
+                    "regular credentials file",
+                    "is_file=false",
+                    location,
+                    "ensure the credentials path points to a regular file",
+                ));
+            }
 
-        let Some(backup) = chosen else {
-            return Err(CredentialsHostError::new(
-                CredentialsHostErrorCode::DocumentResetFailed,
-                format!("free backup path within {MAX_RESET_COLLISION_ATTEMPTS} collision retries"),
-                format!("collision_attempts={MAX_RESET_COLLISION_ATTEMPTS}"),
-                location,
-                "clean stale .bak files in the credentials directory or use a newer stamp_ms",
-            ));
-        };
+            let mut chosen: Option<PathBuf> = None;
+            for ordinal in 0..=MAX_RESET_COLLISION_ATTEMPTS {
+                let candidate = build_backup_candidate(&self.path, stamp_ms, ordinal, location)?;
+                match fs::symlink_metadata(&candidate) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        chosen = Some(candidate);
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(e) => {
+                        return Err(CredentialsHostError::reset_failed_io(
+                            "probe backup candidate path",
+                            &e,
+                            location,
+                        ));
+                    }
+                }
+            }
 
-        fs::rename(&self.path, &backup).map_err(|e| {
-            CredentialsHostError::reset_failed_io("rename credentials document aside", &e, location)
-        })?;
+            let Some(backup) = chosen else {
+                return Err(CredentialsHostError::new(
+                    CredentialsHostErrorCode::DocumentResetFailed,
+                    format!(
+                        "free backup path within {MAX_RESET_COLLISION_ATTEMPTS} collision retries"
+                    ),
+                    format!("collision_attempts={MAX_RESET_COLLISION_ATTEMPTS}"),
+                    location,
+                    "clean stale .bak files in the credentials directory or use a newer stamp_ms",
+                ));
+            };
 
-        if let Some(parent) = self.path.parent() {
+            fs::rename(&self.path, &backup).map_err(|e| {
+                CredentialsHostError::reset_failed_io(
+                    "rename credentials document aside",
+                    &e,
+                    location,
+                )
+            })?;
+
             harness_host_fs::fsync_directory(parent, location).map_err(|err| {
                 CredentialsHostError::new(
                     CredentialsHostErrorCode::DocumentResetFailed,
@@ -678,13 +702,221 @@ impl CredentialsFileStore {
                     "backup rename succeeded but parent directory fsync failed; inspect host filesystem",
                 )
             })?;
-        }
 
-        Ok(Some(backup))
+            Ok(Some(backup))
+        })();
+        lock.release();
+        result
     }
 
     /// Explicitly consume this store handle (Blood `ownership.txt:39-48` Invariant #4).
     pub fn close(self) {}
+}
+
+/// Bounded read of raw credentials bytes preserving strict `reject_symlink_parent`
+/// -> `lstat` -> `check_owner_only` -> `open_readonly_nofollow` (`O_NOFOLLOW`) ->
+/// `fstat` -> `check_owner_only` -> `take(max + 1)` ordering.
+pub(crate) fn probe_raw_bytes(
+    path: &Path,
+    max_document_bytes: usize,
+    location: &'static str,
+) -> Result<Option<(Vec<u8>, ContentFingerprint)>, CredentialsHostError> {
+    if let Some(parent) = path.parent() {
+        harness_host_fs::reject_symlink_parent(parent, location)
+            .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?;
+    }
+    let lmeta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(CredentialsHostError::from_io(
+                "lstat credentials document",
+                &e,
+                location,
+                "verify parent directory permissions and filesystem health",
+            ));
+        }
+    };
+
+    if lmeta.file_type().is_symlink() {
+        return Err(CredentialsHostError::new(
+            CredentialsHostErrorCode::SymlinkRejected,
+            "regular non-symlink credentials file",
+            "is_symlink=true",
+            location,
+            "replace the symlink with a regular owner-only (0600) credentials file",
+        ));
+    }
+    if !lmeta.is_file() {
+        return Err(CredentialsHostError::new(
+            CredentialsHostErrorCode::IoError,
+            "regular credentials file",
+            "is_file=false",
+            location,
+            "ensure the credentials path points to a regular file, not a directory",
+        ));
+    }
+
+    #[cfg(unix)]
+    check_owner_only(lmeta.permissions().mode(), PlatformKind::Posix)
+        .map_err(|e| CredentialsHostError::from_local_err(e, location))?;
+
+    let max_u64 = max_document_bytes as u64;
+    if lmeta.len() > max_u64 {
+        return Err(CredentialsHostError::new(
+            CredentialsHostErrorCode::LimitExceeded,
+            format!("credentials document <= {max_document_bytes} bytes"),
+            format!("file_bytes={}", lmeta.len()),
+            location,
+            "reduce credentials document size within MAX_DOCUMENT_BYTES",
+        ));
+    }
+
+    let Some(file) = harness_host_fs::open_readonly_nofollow(path, location)
+        .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?
+    else {
+        return Ok(None);
+    };
+
+    let meta = file.metadata().map_err(|e| {
+        CredentialsHostError::from_io(
+            "stat opened credentials document",
+            &e,
+            location,
+            "verify credentials file metadata is readable",
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(CredentialsHostError::new(
+            CredentialsHostErrorCode::IoError,
+            "regular credentials file",
+            "is_file=false",
+            location,
+            "ensure the credentials path points to a regular file",
+        ));
+    }
+
+    #[cfg(unix)]
+    check_owner_only(meta.permissions().mode(), PlatformKind::Posix)
+        .map_err(|e| CredentialsHostError::from_local_err(e, location))?;
+
+    if meta.len() > max_u64 {
+        return Err(CredentialsHostError::new(
+            CredentialsHostErrorCode::LimitExceeded,
+            format!("credentials document <= {max_document_bytes} bytes"),
+            format!("file_bytes={}", meta.len()),
+            location,
+            "reduce credentials document size within MAX_DOCUMENT_BYTES",
+        ));
+    }
+
+    let read_cap = max_u64.checked_add(1).ok_or_else(|| {
+        CredentialsHostError::new(
+            CredentialsHostErrorCode::LimitExceeded,
+            "max_document_bytes < u64::MAX",
+            "max_document_bytes=u64::MAX",
+            location,
+            "configure max_document_bytes below u64::MAX",
+        )
+    })?;
+    let initial_cap = usize::try_from(meta.len())
+        .unwrap_or(max_document_bytes)
+        .min(max_document_bytes);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(read_cap)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            CredentialsHostError::from_io(
+                "read credentials document",
+                &e,
+                location,
+                "verify credentials file is readable",
+            )
+        })?;
+    if bytes.len() > max_document_bytes {
+        return Err(CredentialsHostError::new(
+            CredentialsHostErrorCode::LimitExceeded,
+            format!("credentials document <= {max_document_bytes} bytes"),
+            format!("file_bytes>{max_document_bytes}"),
+            location,
+            "reduce credentials document size within MAX_DOCUMENT_BYTES",
+        ));
+    }
+
+    let fp = ContentFingerprint::of(&bytes);
+    Ok(Some((bytes, fp)))
+}
+
+pub(crate) fn parse_and_validate_bytes(
+    bytes: Vec<u8>,
+    max_document_bytes: usize,
+    json_limits: JsonLimits,
+    location: &'static str,
+) -> Result<ValidatedCredentialsDocument, CredentialsHostError> {
+    let text = String::from_utf8(bytes).map_err(|e| {
+        CredentialsHostError::invalid_document(
+            CredentialsDocumentIssue::Syntax {
+                line: None,
+                column: None,
+            },
+            "valid UTF-8 credentials document",
+            format!("invalid_utf8_at={}", e.utf8_error().valid_up_to()),
+            location,
+        )
+    })?;
+
+    if text.trim().is_empty() {
+        return Ok(ValidatedCredentialsDocument::empty());
+    }
+
+    let parsed = parse_credentials_text(&text, max_document_bytes, json_limits, location)?;
+    validate_credentials_document(&parsed, None)
+        .map_err(|err| CredentialsHostError::from_local_err(err, location))
+}
+
+fn parse_credentials_text(
+    text: &str,
+    max_document_bytes: usize,
+    json_limits: JsonLimits,
+    location: &'static str,
+) -> Result<JsonValue, CredentialsHostError> {
+    let strict_limits = json_limits.with_strict_duplicate_keys(true);
+    match parse_json_with_limits(text, strict_limits) {
+        Ok(json) => return Ok(json),
+        Err(err)
+            if matches!(
+                err.kind,
+                JsonErrorKind::ByteLimitExceeded { .. }
+                    | JsonErrorKind::DepthLimitExceeded { .. }
+                    | JsonErrorKind::NodeLimitExceeded { .. }
+                    | JsonErrorKind::DuplicateKey { .. }
+            ) =>
+        {
+            return Err(map_json_parse_error(text, err.kind, location));
+        }
+        Err(_) => {}
+    }
+
+    let yaml_limits = YamlLimits {
+        max_bytes: max_document_bytes.min(json_limits.max_bytes),
+        max_depth: json_limits.max_depth,
+        max_aliases: DEFAULT_YAML_MAX_ALIASES,
+        max_expanded_nodes: json_limits.max_nodes,
+    };
+    let config_val = parse_yaml_bounded(YAML_SOURCE_LABEL, text, yaml_limits).map_err(|err| {
+        // Secret hygiene: discard yaml_safe expected/found/location/fix_hint completely
+        // because yaml_safe may echo duplicate key text, tags, alias names, or scalars.
+        CredentialsHostError::invalid_document(
+            CredentialsDocumentIssue::Syntax {
+                line: None,
+                column: None,
+            },
+            "valid YAML or JSON credentials document",
+            format!("yaml_parse_error_code={}", err.code),
+            location,
+        )
+    })?;
+    config_value_to_json(config_val, json_limits, location)
 }
 
 fn validate_raw_path(path: &Path, location: &'static str) -> Result<(), CredentialsHostError> {

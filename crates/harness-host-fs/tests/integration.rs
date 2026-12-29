@@ -8,9 +8,11 @@ use std::os::unix::fs::PermissionsExt;
 
 use harness_caps::Cap;
 use harness_host_fs::{
-    declared_caps, ensure_owner_only_dir, fsync_directory, read_bounded_file,
-    reject_symlink_file, reject_symlink_parent, write_owner_only_atomic, HostFsError,
-    HostFsErrorCode, MAX_TMP_CREATE_ATTEMPTS,
+    acquire_file_lock, declared_caps, ensure_owner_only_dir, fsync_directory,
+    open_readonly_nofollow, read_bounded_file, reject_symlink_file, reject_symlink_parent,
+    with_file_lock, write_owner_only_atomic, FileLockOptions, HostFsError, HostFsErrorCode,
+    DEFAULT_LOCK_WAIT_MS, FILE_LOCK_TIMEOUT_CODE, LOCK_RETRY_INITIAL_MS, LOCK_RETRY_MAX_MS,
+    MAX_LOCK_WAIT_MS, MAX_TMP_CREATE_ATTEMPTS,
 };
 use harness_types::{ErrorCode, HarnessError};
 
@@ -267,4 +269,229 @@ fn unix_symlink_parent_and_symlink_file_are_rejected() {
             .code,
         HostFsErrorCode::SymlinkRejected
     );
+
+    // Direct O_NOFOLLOW open on symlink file & symlink dir maps ELOOP -> SymlinkRejected.
+    assert_eq!(
+        open_readonly_nofollow(&link_file, "test::nofollow_file")
+            .unwrap_err()
+            .code,
+        HostFsErrorCode::SymlinkRejected
+    );
+    assert_eq!(
+        fsync_directory(&linked_dir, "test::nofollow_dir")
+            .unwrap_err()
+            .code,
+        HostFsErrorCode::SymlinkRejected
+    );
+    assert_eq!(
+        acquire_file_lock(
+            &linked_dir.join("victim.txt"),
+            FileLockOptions::with_wait_ms(50),
+            "test::lock_symlink_parent",
+        )
+        .unwrap_err()
+        .code,
+        HostFsErrorCode::SymlinkRejected
+    );
+}
+
+#[test]
+fn file_lock_exclusivity_release_permissions_and_bounds() {
+    assert_eq!(DEFAULT_LOCK_WAIT_MS, 2_000);
+    assert_eq!(MAX_LOCK_WAIT_MS, 30_000);
+    assert_eq!(LOCK_RETRY_INITIAL_MS, 20);
+    assert_eq!(LOCK_RETRY_MAX_MS, 200);
+    assert_eq!(FILE_LOCK_TIMEOUT_CODE, "FILE_LOCK_TIMEOUT");
+    assert_eq!(
+        HostFsErrorCode::LockTimeout.as_str(),
+        FILE_LOCK_TIMEOUT_CODE
+    );
+
+    let tmp = TempDir::new("file-lock-basic");
+    let target = tmp.path().join("doc.json");
+    let lock_path = tmp.path().join("doc.json.lock");
+
+    // 1. wait_ms > MAX_LOCK_WAIT_MS fails closed with LimitExceeded without creating lock.
+    let over = acquire_file_lock(
+        &target,
+        FileLockOptions::with_wait_ms(MAX_LOCK_WAIT_MS + 1),
+        "test::wait_over",
+    )
+    .unwrap_err();
+    assert_eq!(over.code, HostFsErrorCode::LimitExceeded);
+    assert!(!lock_path.exists());
+
+    // 2. Missing parent directory fails closed with IoError without creating parent.
+    let missing_parent = tmp.path().join("absent_parent");
+    let missing_err = acquire_file_lock(
+        &missing_parent.join("doc.json"),
+        FileLockOptions::with_wait_ms(50),
+        "test::missing_parent",
+    )
+    .unwrap_err();
+    assert_eq!(missing_err.code, HostFsErrorCode::IoError);
+    assert!(!missing_parent.exists());
+
+    // 3. Acquire creates 0o600 sibling lock containing `<pid>\n`.
+    let guard = acquire_file_lock(&target, FileLockOptions::with_wait_ms(100), "test::acq1")
+        .expect("acquire first lock");
+    assert!(guard.is_held());
+    assert_eq!(guard.wait_ms(), 100);
+    assert_eq!(
+        fs::read_to_string(&lock_path).unwrap(),
+        format!("{}\n", std::process::id())
+    );
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Debug redacts path and PID, printing only wait_ms and held.
+    let guard_dbg = format!("{guard:?}");
+    assert!(guard_dbg.contains("wait_ms: 100"));
+    assert!(guard_dbg.contains("held: true"));
+    assert!(!guard_dbg.contains(&tmp.path().to_string_lossy().to_string()));
+    assert!(!guard_dbg.contains(&std::process::id().to_string()));
+
+    // 4. Second acquisition in same process contends and times out with FILE_LOCK_TIMEOUT.
+    let timeout_err = acquire_file_lock(&target, FileLockOptions::with_wait_ms(120), "test::acq2")
+        .unwrap_err();
+    assert_eq!(timeout_err.code, HostFsErrorCode::LockTimeout);
+    assert_eq!(timeout_err.found, "wait_ms=120");
+    assert!(!timeout_err
+        .to_string()
+        .contains(&tmp.path().to_string_lossy().to_string()));
+    assert!(!format!("{timeout_err:?}").contains(&tmp.path().to_string_lossy().to_string()));
+    assert_eq!(timeout_err.into_harness_error().code, ErrorCode::IoError);
+
+    // 5. Release removes lock and permits immediate re-acquisition (including wait_ms=0).
+    guard.release();
+    assert!(!lock_path.exists());
+
+    let val = with_file_lock(
+        &target,
+        FileLockOptions::with_wait_ms(0),
+        "test::with_lock",
+        |e| e,
+        || {
+            assert!(lock_path.exists());
+            Ok::<usize, HostFsError>(42)
+        },
+    )
+    .unwrap();
+    assert_eq!(val, 42);
+    assert!(!lock_path.exists());
+
+    // 6. Release never deletes a successor's lock recording a different PID.
+    let guard_stale = acquire_file_lock(&target, FileLockOptions::with_wait_ms(100), "test::stale")
+        .expect("acquire stale test lock");
+    let other_pid = if std::process::id() == 1 { 2 } else { 1 };
+    fs::write(&lock_path, format!("{other_pid}\n")).unwrap();
+    guard_stale.release();
+    assert_eq!(
+        fs::read_to_string(&lock_path).unwrap(),
+        format!("{other_pid}\n")
+    );
+    let _ = fs::remove_file(&lock_path);
+}
+
+#[test]
+fn file_lock_live_pid_and_incomplete_records_do_not_take_over() {
+    let tmp = TempDir::new("file-lock-no-takeover");
+    let target = tmp.path().join("doc.json");
+    let lock_path = tmp.path().join("doc.json.lock");
+
+    // Incomplete record (missing trailing newline) must be waited for, not taken over.
+    fs::write(&lock_path, "999999").unwrap();
+    let err_incomplete = acquire_file_lock(
+        &target,
+        FileLockOptions::with_wait_ms(100),
+        "test::incomplete",
+    )
+    .unwrap_err();
+    assert_eq!(err_incomplete.code, HostFsErrorCode::LockTimeout);
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), "999999");
+
+    // Non-digit / PID 0 records must not be taken over.
+    for bad_record in ["0\n", "not-a-pid\n", "2147483648\n"] {
+        fs::write(&lock_path, bad_record).unwrap();
+        let err = acquire_file_lock(
+            &target,
+            FileLockOptions::with_wait_ms(60),
+            "test::bad_record",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, HostFsErrorCode::LockTimeout);
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), bad_record);
+    }
+
+    // Live PID (current process) must not be taken over.
+    let self_rec = format!("{}\n", std::process::id());
+    fs::write(&lock_path, &self_rec).unwrap();
+    let err_live = acquire_file_lock(&target, FileLockOptions::with_wait_ms(80), "test::live_pid")
+        .unwrap_err();
+    assert_eq!(err_live.code, HostFsErrorCode::LockTimeout);
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), self_rec);
+    let _ = fs::remove_file(&lock_path);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_dead_pid_lock_is_taken_over_cleanly() {
+    use std::process::Command;
+
+    let tmp = TempDir::new("file-lock-dead-pid");
+    let target = tmp.path().join("doc.json");
+    let lock_path = tmp.path().join("doc.json.lock");
+
+    // Spawn and reap a short-lived child to obtain a guaranteed-exited PID.
+    let mut child = Command::new("true").spawn().expect("spawn true child");
+    let dead_pid = child.id();
+    let status = child.wait().expect("reap true child");
+    assert!(status.success());
+
+    fs::write(&lock_path, format!("{dead_pid}\n")).unwrap();
+
+    let guard = acquire_file_lock(
+        &target,
+        FileLockOptions::with_wait_ms(200),
+        "test::takeover",
+    )
+    .expect("dead holder lock should be taken over");
+    assert_eq!(
+        fs::read_to_string(&lock_path).unwrap(),
+        format!("{}\n", std::process::id())
+    );
+    guard.release();
+    assert!(!lock_path.exists());
+
+    // Claim file must be cleaned up after takeover.
+    let claim_files: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.contains(".takeover-"))
+        })
+        .collect();
+    assert!(claim_files.is_empty());
+}
+
+#[test]
+fn file_lock_parent_not_a_directory_fails_closed() {
+    // batch38 Gemini Advisory A6: lock creation IO failure (parent is a
+    // regular file, standing in for readonly/full parent) must fail closed
+    // with IoError, never silently proceed unlocked.
+    let tmp = TempDir::new("file-lock-parent-file");
+    let parent_file = tmp.path().join("not-a-dir");
+    fs::write(&parent_file, b"x").unwrap();
+    let err = acquire_file_lock(
+        &parent_file.join("doc.json"),
+        FileLockOptions::with_wait_ms(50),
+        "test::parent_not_dir",
+    )
+    .unwrap_err();
+    assert_eq!(err.code, HostFsErrorCode::IoError);
 }
