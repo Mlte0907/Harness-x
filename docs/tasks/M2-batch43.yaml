@@ -46,7 +46,7 @@ known_differences:
   - "Cordis emit 同步 contained 投影上游 sync throw + async rejection 双 contained (index.ts:317-334); Rust 无 async 监听器, 登记"
 review_record:
   author: "agy 主写 (写完实现与测试后额度耗尽 429, 约 1h44m 后重置); Muse 审核补修 (集成测试三重复块去重保留一份/指纹深度下限取 grant 上限/扇出逐监听器 closed 检查/Gemini A1 指纹用途文档注明)"
-  status: "已完成, 待推送确认 (推送后回填 commit)"
+  status: "已推送 main commit 018b0d3 (本地回填, 下批 snapshot 携带)"
   claude_audit: "独立重跑 1054 全绿 (1046+8: 2 单测+6 集成), 73 crates 不变, RUSTFLAGS=-D warnings 零警告; 出处标注核实 (types.ts:77-101/index.ts:150-341/credentials-local:606-618,632-1031); 生产零 panic/unsafe (unwrap 仅测试); secret 零回显哨兵断言核实 (事件/Debug/错误); 远程 head 核对 007fb5e 无半成品"
   gemini_review: "gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox/evaluator 可降档): APPROVE 0 Blocking/5 Advisory (A1 无盐指纹仅变更检测非安全存储已文档注明采纳, A2-A5 扇出顺序/自写抑制/env None 区分/监听上限均为肯定项登记)"
   next_batch_suggestion: "configEditor/profile 真实装配 (loader/app-boot 活接线) 或 storage Cordis 注册/skill Cordis 装配; sandbox/evaluator 仍等 Gemini 最高档; 不发 0.1.1"

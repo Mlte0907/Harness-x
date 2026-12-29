@@ -8,3 +8,4 @@ description = "Workspace entities and non-session KV storage hub/backends over i
 [dependencies]
 harness-types = { path = "../harness-types" }
 harness-caps = { path = "../harness-caps" }
+harness-cordis = { path = "../harness-cordis" }

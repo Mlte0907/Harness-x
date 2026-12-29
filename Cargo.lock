@@ -544,6 +544,7 @@ name = "harness-storage"
 version = "0.1.0"
 dependencies = [
  "harness-caps",
+ "harness-cordis",
  "harness-types",
 ]
 
@@ -560,6 +561,8 @@ name = "harness-storage-json"
 version = "0.1.0"
 dependencies = [
  "harness-caps",
+ "harness-cordis",
+ "harness-storage",
  "harness-storage-domain",
  "harness-types",
 ]

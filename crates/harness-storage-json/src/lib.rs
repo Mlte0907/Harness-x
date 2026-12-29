@@ -17,11 +17,12 @@
 //!     `loadAll` re-reading tree, `bootstrapLegacyUnit`, staged batch deletion
 //!     with restore / `unknown-state` quarantine, `backupRecord`, `setGlobal`,
 //!     `close`)
-//!   - `upstream/dsh/packages/storage/storage-json/src/index.ts:24-103`
-//!     (`Config.root` explicit with no default, `JsonStorageBackend`, `open`,
-//!     `openPerRecordUnit` dispatch, duplicate-open rejection,
-//!     `mkdir(root, { recursive: true, mode: 0o700 })`, `onClose`, `close`,
-//!     `validateDescriptor`)
+//!   - `upstream/dsh/packages/storage/storage-json/src/index.ts:17-119`
+//!     (`name = 'storage-json'`, `inject = ['storage']`, `Config.root` explicit
+//!     with no default, `JsonStorageBackend`, `open`, `openPerRecordUnit`
+//!     dispatch, duplicate-open rejection, `mkdir(root, { recursive: true, mode: 0o700 })`,
+//!     `onClose`, `close`, `validateDescriptor`, `apply` Cordis plugin registration
+//!     & `storage.backend.json` provision)
 //!   - `upstream/dsh/packages/storage/storage-json/src/format.ts:15-129`
 //!     (reused via `harness_storage_domain::{UnitState, parse, serialize, parse_record, serialize_record}`)
 //! - **Blood discipline** (`blood 0.0.23`):
@@ -31,18 +32,21 @@
 //!     I/O confined to this crate; `root` and `backup_record` `stamp` explicitly
 //!     injected, zero `env`/`cwd`/clock reads)
 //!   - `upstream/blood-guide/ownership.txt:39-48` & Invariant #4 (`#[must_use]`
-//!     consuming `close(self)` on [`JsonStorageBackend`], [`SingleJsonUnit`],
-//!     and [`PerRecordJsonUnit`], plus linear-style temp-file guard)
+//!     consuming `close(self)` on [`JsonStorageBackend`], [`JsonStorageService`],
+//!     [`SingleJsonUnit`], and [`PerRecordJsonUnit`], plus linear-style temp-file guard)
 //!   - `upstream/blood-guide/style.txt:36-46` & `traps.txt:19-28` (closed error
 //!     enum, Bar v2 stat-before-read size cap, checked arithmetic, directory scan
 //!     and total record caps, zero panics on public APIs, redacted `Debug` and
 //!     error fields)
-//! - **Known differences** (`docs/tasks/M2-batch34.yaml`, `docs/tasks/M2-batch35.yaml`):
+//! - **Known differences** (`docs/tasks/M2-batch34.yaml`, `docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch44.yaml`):
 //!   - Synchronous pure-`std` API rather than upstream async/Promise + `inFlight`
 //!     drain; consuming `close(self)` typestate replaces the `closed` flag on the
-//!     handle itself, and `&mut JsonStorageBackend` excludes concurrent `open`
-//!     races without an `opening` promise map.
-//!   - Cordis registration (`apply`/`inject`) is deferred to a later host batch.
+//!     handle itself, `&mut JsonStorageBackend` excludes concurrent `open` races
+//!     without an `opening` promise map, and [`JsonStorageService`] adapts the
+//!     backend behind `Mutex<Option<JsonStorageBackend>>` for shared Cordis access.
+//!   - Cordis registration (`apply`/`inject` -> `JsonStorageService::plugin`,
+//!     `STORAGE_JSON_PLUGIN_NAME`, `JSON_BACKEND_NAME`, `STORAGE_JSON_INJECT`)
+//!     landed in M2-batch44 (`docs/tasks/M2-batch44.yaml`).
 //!   - Sibling temp names use `pid + atomic sequence + attempt (no clock read)`
 //!     with bounded `O_EXCL` retries instead of `crypto.randomUUID()`, avoiding
 //!     new third-party dependencies and without claiming cryptographic randomness.
@@ -65,6 +69,7 @@ pub mod atomic;
 pub mod backend;
 pub mod error;
 pub mod per_record;
+pub mod service;
 
 use harness_caps::Cap;
 
@@ -77,6 +82,9 @@ pub use backend::{
 };
 pub use error::{StorageJsonError, StorageJsonErrorCode};
 pub use per_record::{PerRecordJsonUnit, BACKUP_STAMP_LEN, MAX_DIR_SCAN_ENTRIES};
+pub use service::{
+    JsonStorageService, JSON_BACKEND_NAME, STORAGE_JSON_INJECT, STORAGE_JSON_PLUGIN_NAME,
+};
 
 /// Host capabilities required by this I/O-boundary crate (Invariant #2).
 pub fn declared_caps() -> Vec<Cap> {

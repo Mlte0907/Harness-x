@@ -7,5 +7,7 @@ description = "Host-filesystem atomic JSON storage backend (single and per-recor
 
 [dependencies]
 harness-caps = { path = "../harness-caps" }
+harness-cordis = { path = "../harness-cordis" }
+harness-storage = { path = "../harness-storage" }
 harness-storage-domain = { path = "../harness-storage-domain" }
 harness-types = { path = "../harness-types" }

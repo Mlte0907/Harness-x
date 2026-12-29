@@ -1,0 +1,46 @@
+# M2 第四十四批 storage hub Cordis 服务 + storage-json Cordis 插件装配
+batch: M2-batch44
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch43 复审 Advisory 条数核实: 任务口径记 3 条, 仓库 docs/tasks/M2-batch43.yaml review_record 记 Gemini flash 档 APPROVE 0 Blocking/5 Advisory (A1 无盐指纹仅变更检测非安全存储已文档注明采纳, A2-A5 扇出顺序/自写抑制/env None 区分/监听上限均为肯定项登记); 以仓库记录为准按 5 条处置, A1 已采纳不重复改, A2-A5 肯定项延续登记不阻塞, 本批不冒充新解决"
+  - "本批选型: storage Cordis 装配独立验收 (storage-json lib.rs 明记 Cordis registration apply/inject 延后 host 批; 上游 storage hub 无 IO + storage-json inject=['storage'] 注册 'json' 并 provide storage.backend.json, 依赖边界清晰); configEditor/profileContext 真实装配依赖 loader entries 活快照 + app-boot profile 目录/composeEntries + hmr runExclusive + reconcile 回滚全套活接线, 上游依赖过重继续延后; skill Cordis fs/observed 装配依赖 FileSystemSkillProvider 全量接线 (1155 行上游) 延后; sandbox/evaluator 等 Gemini 最高档不做"
+remaining_after_batch:
+  - "configEditor/profileContext 真实 profile patch YAML 编辑与 loader 活快照/app-boot/config-reload 事件源、skill Cordis fs/observed + FileSystemSkillProvider 装配、storage-domain Cordis form 装配 (mount('domain') 消费方)、credentials 完整 YAML AST 注释保留渲染、dotenv fallback 与 launch-environment 活接线、legacy flat-layout 自动迁移触发、session-search sqlite 依赖决策、sandbox/evaluator (等 Gemini 最高档) 延后"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 公开 API 输入不可 panic; checked 算术; 注册表/名称长度上限防 DoS; 生产零 unwrap/expect/panic (测试除外, 锁毒化恢复不 panic); close/shutdown 终态既有语义不回归"
+  - "零新第三方依赖; 不新增 crate (crates 数保持 73), 扩展既有 harness-storage (hub 服务) 与 harness-storage-json (json 插件服务), forbid(unsafe_code) 保持; 新增 workspace 内依赖仅 harness-cordis (两 crate) 与 harness-storage (storage-json), 无循环依赖"
+  - "显式注入 root, 无 env/cwd/clock 默认读取; hub 本体零 IO (storage/src/index.ts:2-4), declared_caps: hub 插件 [] / json 插件 [Cap::Fs] 不变"
+  - "既有公开 API 不回归 (1054 测试只增不减); 既有 harness-storage own-design StorageHub/KvBackend 与 harness-storage-json JsonStorageBackend 语义不动, 新服务为叠加装配层; 模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/storage/storage/src/{index,registry,backend,error}.ts 全文, upstream/dsh/packages/storage/storage-json/src/index.ts 全文, upstream/blood-guide/, crates/harness-storage/src/{lib,hub}.rs, crates/harness-storage-json/src/{lib,backend,error}.rs, crates/harness-settings-forms/src/lib.rs (Service/FnPlugin 装配先例 382-445), crates/harness-credentials-local-host/src/service.rs (plugin 先例 466-560), crates/harness-cordis/src/{context,service,registry}.rs (locate/provide_arc/effect_fn/FnPlugin/Inject/Service)"
+cards:
+  - card_id: M2-095
+    title: "storage hub Cordis 服务 (backend registry + form mount) + storage-json Cordis 插件装配 (inject storage, 注册 json, provide storage.backend.json)"
+    upstream_group: "packages/storage/storage + storage-json (hub 服务与后端插件装配)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: "harness-storage + harness-storage-json"
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "hub 服务 (storage/src/index.ts:20-97): 常量 STORAGE_SERVICE_NAME='storage', storage_backend_service_key(name)='storage.backend.{name}' 与上游逐字一致 (index.ts:20-28); StorageService impl harness_cordis::Service (name='storage', check=!closed); plugin(Arc<Self>) -> FnPlugin provide 'storage' + effect disposal 调 shutdown, 无 inject (hub 无上游依赖), declared_caps=[] (hub 零 IO index.ts:2-4); 无 Grant 亦可挂载 (caps 为空), locate::<StorageService>('storage') 可用, fiber dispose 后 closed 且 check=false"
+      - "backend registry (registry.ts:14-62): register_backend(name, Arc<T>) 重名拒绝 duplicate-backend (registry.ts:25-28), get_backend::<T>(name) 未注册拒绝 backend-not-found 且错误含已注册名列表或 none (registry.ts:45-54), names() 快照 (registry.ts:58-61, 确定性排序登记); 类型擦除存储 (多后端类型并存 registry.ts:8-12), get 类型不符结构化拒绝不 panic; 返回注册 guard, guard.unregister() 仅移除自身注册 (stale guard 不误删后继 registry.ts:30-36), 重复 unregister 幂等; 注销不关闭 backend 本体 (registry.ts:20-22, 关闭归 owning plugin)"
+      - "form mount (index.ts:50-97): mount_form(name, Arc<T>) 重名拒绝 duplicate-mount (index.ts:70-73), form::<T>(name) 未挂载拒绝 form-not-mounted (index.ts:84-87), guard 注销 stale 安全 (index.ts:74-79); domain form 本体 (storage-domain facility) 本批不装配, 仅 hub mount/form 机制, 登记延后"
+      - "hub 校验与上限 (Bar v2): backend/form 名称非空有界 (长度上限登记, 字符集限制登记 known_differences, 上游任意字符串), backend/form 注册数上限防 DoS 登记; 错误类型结构化 (code 镜像上游 StorageErrorCode 子集 duplicate-backend/backend-not-found/duplicate-mount/form-not-mounted + 本地 invalid/limit/closed/type-mismatch 登记, error.ts:11-19), Debug/错误不含完整路径; shutdown() 幂等终态: 清空 registry/forms, 之后 register/mount 结构化拒绝, 既有 guard unregister 仍幂等安全, close(self) 消费型终结 (Invariant #4)"
+      - "json 服务本体 (storage-json/src/index.ts:24-89): JsonStorageService 显式注入 root 构造 (Config.root 无默认 index.ts:24-35), 内部 Mutex<Option<JsonStorageBackend>> 适配 &mut open/close(self) 既有语义; open(descriptor)/open_per_record(descriptor) 委托既有 backend 不回归 (重复打开/布局不符/非法 descriptor 错误透传), open_unit_count/is_closed 查询; shutdown() 幂等 (take backend 后 close, 已开 unit 后续操作 Closed 既有语义), shutdown 后 open 结构化拒绝 closed (index.ts:49,77), close(self) 消费型终结; Debug 只报 root 字节数/open 数/closed 不含完整路径"
+      - "json 插件装配 (storage-json/src/index.ts:17-20,104-119): 常量 STORAGE_JSON_PLUGIN_NAME='storage-json', JSON_BACKEND_NAME='json', STORAGE_JSON_INJECT=['storage']; plugin(Arc<JsonStorageService>) -> FnPlugin name='storage-json' + inject required ['storage'] + provide ['storage.backend.json'] + declared_caps=[Cap::Fs]; apply 时 locate StorageService 并 register_backend('json', service) 后 provide_arc('storage.backend.json', service) (index.ts:109-119 顺序登记); fiber dispose 先 unregister 再 shutdown 关闭 backend (index.ts:111-117); 无 Cap::Fs Grant 挂载被拒 (Invariant #2), 无 storage hub 时 inject 未满足挂载失败不半注册, 重复挂载第二个 json 插件 duplicate-backend 失败且首个注册不受影响、失败方 service 不被误关 (登记语义并测试)"
+      - "端到端集成测试 (临时目录): hub+json 两插件挂载后经 hub get_backend::<JsonStorageService>('json') 与 ctx locate 'storage.backend.json' 拿到同一实例 (Arc ptr eq), open single unit 写读往返, dispose json fiber 后 hub names 不含 json 且 service closed/open 拒绝/已开 unit Closed, dispose hub 后 register 拒绝; form mount/get/duplicate/stale guard; backend duplicate/not-found 错误码; 名称校验与上限; 无 Grant 拒绝与有 Grant 成功"
+      - "cargo test --workspace 全绿 (基线 1054 只增不减), RUSTFLAGS='-D warnings' 零警告; AGENTS.md 状态行同步; crates 数不变 73; storage-json lib.rs known_differences 中 Cordis registration 延后条目更新为已落地"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, new-crate, sandbox-implementation, js-evaluator, env-or-cwd-defaults, profile-yaml-editing, config-editor-assembly, skill-provider-assembly, storage-domain-form-assembly]
+known_differences:
+  - "同步 API 替代 async backend close/open Promise 链 (index.ts:49-89); JsonStorageService 以 Mutex<Option<JsonStorageBackend>> 串行化 open, 与既有 &mut 语义等价登记"
+  - "backend/form 注册表类型擦除为 Arc<dyn Any> + downcast, 替代 TS 结构类型 StorageBackend/StorageForms 声明合并 (index.ts:38-48); get/form 需显式类型参数, 类型不符结构化拒绝"
+  - "名称字符集与注册数上限为 Bar v2 本地硬化, 上游 registry 接受任意字符串且无上限 (registry.ts:25-36)"
+  - "names() 确定性排序, 上游为 Map 插入序 (registry.ts:58-61)"
+  - "hub shutdown/closed 为本地生命周期投影 (上游 Storage 无 close, 靠 Cordis fiber 回收 index.ts:50-97); shutdown 清空注册表但不关闭 backend 本体 (registry.ts:20-22 关闭归 owning plugin)"
+  - "storage-domain 'domain' form 装配与 sqlite backend 延后; 本批仅 hub 机制 + json 后端"
+review_record:
+  author: "agy 主写 (gemini-4-neon-high, 五小时额度恢复 100% 后开工); Muse 审核小修 (harness-storage lib.rs deps 口径)"
+  status: "本地就绪待推送 main (推送批准卡等主人确认)"
+  claude_audit: "独立重跑 1065 全绿 (1054+11: hub 6 + json 插件 5), 73 crates 不变, RUSTFLAGS=-D warnings 零警告; 出处标注核实 (storage index/registry/error + storage-json index); 生产零 panic/unsafe (unwrap 仅毒化恢复/测试); 改动面核对仅 2 新 service.rs + 2 测试 + 2 Cargo.toml + 2 lib.rs + AGENTS.md + 任务卡 + Cargo.lock"
+  gemini_review: "gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox/evaluator 可降档): APPROVE 0 Blocking/5 Advisory (A1-A5 均为肯定项: 名称校验最小泄漏/BTree 确定序/毒化恢复/类型擦除诊断/Debug 脱敏, 登记不阻塞)"
+  next_batch_suggestion: "storage-domain form 装配 (mount domain 消费 hub) 或 skill Cordis fs/observed 装配; configEditor/profile 仍依赖 loader/app-boot 全套; sandbox/evaluator 仍等 Gemini 最高档; 不发 0.1.1"
