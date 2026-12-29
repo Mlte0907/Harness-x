@@ -461,7 +461,7 @@ impl CredentialsFileStore {
         result
     }
 
-    fn read_validated_config_tree(
+    pub(crate) fn read_validated_config_tree(
         &self,
         location: &'static str,
     ) -> Result<Option<BTreeMap<String, ConfigValue>>, CredentialsHostError> {
@@ -495,7 +495,7 @@ impl CredentialsFileStore {
         }
     }
 
-    fn render_verify_and_commit(
+    pub(crate) fn render_verify_and_commit(
         &self,
         root: &BTreeMap<String, ConfigValue>,
         parent: &std::path::Path,

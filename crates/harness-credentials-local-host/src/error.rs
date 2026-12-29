@@ -44,13 +44,15 @@ pub enum CredentialsHostErrorCode {
     LockTimeout,
     /// Caller supplied an empty secret value (`credentials-local/src/index.ts:760-765`); use `unset_ref` instead.
     EmptyCredentialValue,
+    /// Caller-supplied `modify_record` mutator callback panicked; isolated without poisoning lock or disk.
+    MutatorPanicked,
     /// Host filesystem operation failed (`open`, `stat`, `read`, `write`, `sync`, `rename`, `mkdir`).
     IoError,
 }
 
 impl CredentialsHostErrorCode {
     /// All error code variants in declaration order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::InvalidPath,
         Self::SymlinkRejected,
         Self::InsecureFilePermissions,
@@ -60,6 +62,7 @@ impl CredentialsHostErrorCode {
         Self::LimitExceeded,
         Self::LockTimeout,
         Self::EmptyCredentialValue,
+        Self::MutatorPanicked,
         Self::IoError,
     ];
 
@@ -75,6 +78,7 @@ impl CredentialsHostErrorCode {
             Self::LimitExceeded => "LIMIT_EXCEEDED",
             Self::LockTimeout => "FILE_LOCK_TIMEOUT",
             Self::EmptyCredentialValue => "EMPTY_CREDENTIAL_VALUE",
+            Self::MutatorPanicked => "MUTATOR_PANICKED",
             Self::IoError => "IO_ERROR",
         }
     }
@@ -91,6 +95,7 @@ impl CredentialsHostErrorCode {
             "LIMIT_EXCEEDED" => Some(Self::LimitExceeded),
             "FILE_LOCK_TIMEOUT" => Some(Self::LockTimeout),
             "EMPTY_CREDENTIAL_VALUE" => Some(Self::EmptyCredentialValue),
+            "MUTATOR_PANICKED" => Some(Self::MutatorPanicked),
             "IO_ERROR" => Some(Self::IoError),
             _ => None,
         }
@@ -247,6 +252,7 @@ impl CredentialsHostError {
             CredentialsHostErrorCode::DocumentInvalid
             | CredentialsHostErrorCode::LimitExceeded
             | CredentialsHostErrorCode::EmptyCredentialValue => ErrorCode::InvalidInput,
+            CredentialsHostErrorCode::MutatorPanicked => ErrorCode::EffectFailed,
             CredentialsHostErrorCode::DocumentResetFailed
             | CredentialsHostErrorCode::LockTimeout
             | CredentialsHostErrorCode::IoError => ErrorCode::IoError,

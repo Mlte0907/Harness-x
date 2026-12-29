@@ -10,8 +10,8 @@ use std::os::unix::fs::PermissionsExt;
 use harness_caps::Cap;
 use harness_config::{parse_yaml_bounded, ConfigValue, YamlLimits};
 use harness_credentials::{
-    credential_key, credential_ref, parse_credential_key, CredentialRecordKind,
-    CredentialRecordShape,
+    credential_key, credential_ref, parse_credential_key, CredentialRecordEntry,
+    CredentialRecordInfo, CredentialRecordKind, CredentialRecordShape,
 };
 use harness_credentials_local::{
     CredentialsDocumentIssue, DocumentSection, LocalCredentialSource, ValidatedCredentialsDocument,
@@ -19,12 +19,13 @@ use harness_credentials_local::{
     MAX_SPEC_PATH_BYTES,
 };
 use harness_credentials_local_host::{
-    declared_caps, CredentialsFileStore, CredentialsHostErrorCode, CredentialsShape,
-    ResolvedSecret, SecretValue, ShapeWatchEvent, ShapeWatchOptions, FILE_LOCK_TIMEOUT_CODE,
-    MAX_CREDENTIAL_VALUE_BYTES, MAX_LOCK_WAIT_MS, MAX_WATCH_DEBOUNCE_MS,
+    declared_caps, CredentialRecord, CredentialsFileStore, CredentialsHostError,
+    CredentialsHostErrorCode, CredentialsShape, ResolvedSecret, SecretValue, ShapeWatchEvent,
+    ShapeWatchOptions, DEFAULT_GRANT_JSON_LIMITS, FILE_LOCK_TIMEOUT_CODE,
+    MAX_CREDENTIAL_VALUE_BYTES, MAX_LOCK_WAIT_MS, MAX_RECORD_ENV_ENTRIES, MAX_WATCH_DEBOUNCE_MS,
     MAX_WATCH_POLL_INTERVAL_MS, MIN_WATCH_POLL_INTERVAL_MS,
 };
-use harness_types::{ErrorCode, JsonLimits};
+use harness_types::{ErrorCode, JsonLimits, JsonValue};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1789,6 +1790,930 @@ fn refs_set_and_unset_suppress_watcher_self_writes() {
         ShapeWatchEvent::Changed(doc) => {
             assert_eq!(doc.refs[&r].value_len, ext_secret.len());
             assert!(!doc.refs[&r].masked.contains(ext_secret));
+        }
+        other => panic!("expected Changed event, got {other:?}"),
+    }
+
+    handle.close();
+    store.close();
+}
+
+#[test]
+fn records_api_key_and_ambient_lifecycle_read_describe_list_and_permissions() {
+    let tmp = TempDir::new("records-api-key");
+    let home = tmp.path().join("home");
+    let store = CredentialsFileStore::in_home(&home).unwrap();
+
+    let k_api = credential_key("llm-pi-ai", "anthropic").unwrap();
+    let k_ambient = credential_key("llm-pi-ai", "ambient-route").unwrap();
+    let k_empty_env = credential_key("alpha-plugin", "empty-env").unwrap();
+
+    // Missing file: read=None, describe=unconfigured/writable, list=empty, home not created.
+    assert_eq!(store.read_record(&k_api).unwrap(), None);
+    assert_eq!(
+        store.describe_record(&k_api).unwrap(),
+        CredentialRecordInfo {
+            configured: false,
+            kind: None,
+            writable: true,
+        }
+    );
+    assert!(store.list_records().unwrap().is_empty());
+    assert!(!home.exists());
+
+    // Store an api-key record with key + env.
+    let key_sentinel = "FAKE_RECORD_API_KEY_SENTINEL_1234567890";
+    let env_val_1 = "FAKE_AWS_PROFILE_SENTINEL_ABCDEF";
+    let env_val_2 = "FAKE_AWS_REGION_SENTINEL_US_WEST_2";
+    let mut env = BTreeMap::new();
+    env.insert(
+        credential_ref("AWS_PROFILE").unwrap(),
+        SecretValue::new(env_val_1.to_string()).unwrap(),
+    );
+    env.insert(
+        credential_ref("AWS_REGION").unwrap(),
+        SecretValue::new(env_val_2.to_string()).unwrap(),
+    );
+    let expected_api = CredentialRecord::api_key(
+        Some(SecretValue::new(key_sentinel.to_string()).unwrap()),
+        Some(env),
+    )
+    .unwrap();
+
+    let written = store
+        .modify_record(&k_api, |cur| {
+            assert!(cur.is_none());
+            Ok(Some(expected_api.clone()))
+        })
+        .unwrap()
+        .expect("modify_record should return written record");
+    assert_eq!(written, expected_api);
+
+    // Verify 0700 dir / 0600 file permissions and zero leftover .tmp files.
+    #[cfg(unix)]
+    {
+        let dir_mode = fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+    }
+    assert_eq!(count_tmp_files(&home), 0);
+
+    // Read back exact secret values and check Debug redaction.
+    let read_back = store
+        .read_record(&k_api)
+        .unwrap()
+        .expect("stored api-key record should read back");
+    assert_eq!(read_back, expected_api);
+    match &read_back {
+        CredentialRecord::ApiKey { key, env } => {
+            assert_eq!(key.as_ref().unwrap().expose_secret(), key_sentinel);
+            let env_map = env.as_ref().unwrap();
+            assert_eq!(
+                env_map[&credential_ref("AWS_PROFILE").unwrap()].expose_secret(),
+                env_val_1
+            );
+            assert_eq!(
+                env_map[&credential_ref("AWS_REGION").unwrap()].expose_secret(),
+                env_val_2
+            );
+        }
+        other => panic!("expected ApiKey record, got {other:?}"),
+    }
+    let rec_dbg = format!("{read_back:?}");
+    assert!(!rec_dbg.contains(key_sentinel));
+    assert!(!rec_dbg.contains("AWS_PROFILE"));
+    assert!(!rec_dbg.contains(env_val_1));
+    assert!(!rec_dbg.contains(env_val_2));
+
+    assert_eq!(
+        store.describe_record(&k_api).unwrap(),
+        CredentialRecordInfo {
+            configured: true,
+            kind: Some(CredentialRecordKind::ApiKey),
+            writable: true,
+        }
+    );
+
+    // Store an ambient api-key record (neither key nor env): presence alone = configured=true.
+    let ambient = CredentialRecord::api_key(None, None).unwrap();
+    store
+        .modify_record(&k_ambient, |cur| {
+            assert!(cur.is_none());
+            Ok(Some(ambient.clone()))
+        })
+        .unwrap();
+    assert_eq!(store.read_record(&k_ambient).unwrap(), Some(ambient));
+    assert_eq!(
+        store.describe_record(&k_ambient).unwrap(),
+        CredentialRecordInfo {
+            configured: true,
+            kind: Some(CredentialRecordKind::ApiKey),
+            writable: true,
+        }
+    );
+
+    // Store an api-key record with an explicit empty env map (`env: {}`).
+    let empty_env_rec = CredentialRecord::api_key(None, Some(BTreeMap::new())).unwrap();
+    store
+        .modify_record(&k_empty_env, |_| Ok(Some(empty_env_rec.clone())))
+        .unwrap();
+    assert_eq!(
+        store.read_record(&k_empty_env).unwrap(),
+        Some(empty_env_rec)
+    );
+
+    // list_records returns deterministic BTreeMap ordering without values.
+    let listed = store.list_records().unwrap();
+    assert_eq!(
+        listed,
+        vec![
+            CredentialRecordEntry {
+                key: k_empty_env,
+                kind: CredentialRecordKind::ApiKey,
+            },
+            CredentialRecordEntry {
+                key: k_ambient,
+                kind: CredentialRecordKind::ApiKey,
+            },
+            CredentialRecordEntry {
+                key: k_api,
+                kind: CredentialRecordKind::ApiKey,
+            },
+        ]
+    );
+    let list_dbg = format!("{listed:?}");
+    assert!(!list_dbg.contains(key_sentinel));
+    assert!(!list_dbg.contains(env_val_1));
+
+    store.close();
+}
+
+#[test]
+fn records_grant_nested_roundtrip_floats_ints_unicode_and_sentinel_redaction() {
+    let tmp = TempDir::new("records-grant");
+    let store = CredentialsFileStore::in_home(tmp.path()).unwrap();
+    let k_nested = credential_key("llm-pi-ai", "openai-codex").unwrap();
+    let k_null = credential_key("llm-pi-ai", "grant-null").unwrap();
+    let k_scalar = credential_key("llm-pi-ai", "grant-scalar").unwrap();
+
+    let token_sentinel = "FAKE_OAUTH_ACCESS_TOKEN_SENTINEL_99887766";
+    let refresh_sentinel = "FAKE_OAUTH_REFRESH_TOKEN_SENTINEL_11223344";
+    let key_sentinel = "FAKE_SECRET_OBJECT_KEY_SENTINEL";
+
+    let mut inner = BTreeMap::new();
+    inner.insert(
+        "refresh".to_string(),
+        JsonValue::String(refresh_sentinel.to_string()),
+    );
+    inner.insert(
+        "unicode".to_string(),
+        JsonValue::String("FAKE_你好世界_🔑_café\nline2\t\"quoted\"\\slash".to_string()),
+    );
+    inner.insert("yaml_bool_str".to_string(), JsonValue::String("true".to_string()));
+    inner.insert("yaml_null_str".to_string(), JsonValue::String("null".to_string()));
+    inner.insert(
+        "yaml_alias_str".to_string(),
+        JsonValue::String("*anchor &def --- ... : #".to_string()),
+    );
+    inner.insert("".to_string(), JsonValue::String("empty-key-val".to_string()));
+    inner.insert("true".to_string(), JsonValue::Bool(false));
+    inner.insert("0".to_string(), JsonValue::Int(0));
+    inner.insert("key: with spaces".to_string(), JsonValue::Null);
+
+    let mut payload_map = BTreeMap::new();
+    payload_map.insert(
+        "access_token".to_string(),
+        JsonValue::String(token_sentinel.to_string()),
+    );
+    payload_map.insert(
+        key_sentinel.to_string(),
+        JsonValue::String("FAKE_HIDDEN_VALUE_5566".to_string()),
+    );
+    payload_map.insert("int_max".to_string(), JsonValue::Int(i64::MAX));
+    payload_map.insert("int_min".to_string(), JsonValue::Int(i64::MIN));
+    payload_map.insert("int_neg".to_string(), JsonValue::Int(-42));
+    payload_map.insert("float_zero".to_string(), JsonValue::Float(0.0));
+    payload_map.insert("float_frac".to_string(), JsonValue::Float(-42.25));
+    payload_map.insert("float_small".to_string(), JsonValue::Float(1e-10));
+    payload_map.insert("float_large".to_string(), JsonValue::Float(1e20));
+    payload_map.insert("flag_true".to_string(), JsonValue::Bool(true));
+    payload_map.insert("flag_false".to_string(), JsonValue::Bool(false));
+    payload_map.insert("nothing".to_string(), JsonValue::Null);
+    payload_map.insert("empty_arr".to_string(), JsonValue::Array(vec![]));
+    payload_map.insert("empty_obj".to_string(), JsonValue::Object(BTreeMap::new()));
+    payload_map.insert(
+        "nested".to_string(),
+        JsonValue::Array(vec![
+            JsonValue::Object(inner),
+            JsonValue::Array(vec![
+                JsonValue::Int(1),
+                JsonValue::Float(2.5),
+                JsonValue::String("leaf".to_string()),
+            ]),
+            JsonValue::Object(BTreeMap::new()),
+            JsonValue::Array(vec![]),
+        ]),
+    );
+    let grant = CredentialRecord::grant(JsonValue::Object(payload_map)).unwrap();
+
+    store
+        .modify_record(&k_nested, |_| Ok(Some(grant.clone())))
+        .unwrap();
+    let loaded = store
+        .read_record(&k_nested)
+        .unwrap()
+        .expect("grant record should read back");
+    assert_eq!(loaded, grant);
+    assert_eq!(
+        store.describe_record(&k_nested).unwrap(),
+        CredentialRecordInfo {
+            configured: true,
+            kind: Some(CredentialRecordKind::Grant),
+            writable: true,
+        }
+    );
+
+    // Scalar & null grant payloads also round-trip cleanly.
+    let grant_null = CredentialRecord::grant(JsonValue::Null).unwrap();
+    let grant_scalar = CredentialRecord::grant(JsonValue::String(
+        "FAKE_SCALAR_GRANT_SENTINEL_777".to_string(),
+    ))
+    .unwrap();
+    store
+        .modify_record(&k_null, |_| Ok(Some(grant_null.clone())))
+        .unwrap();
+    store
+        .modify_record(&k_scalar, |_| Ok(Some(grant_scalar.clone())))
+        .unwrap();
+    assert_eq!(store.read_record(&k_null).unwrap(), Some(grant_null));
+    assert_eq!(store.read_record(&k_scalar).unwrap(), Some(grant_scalar));
+
+    // Sentinel zero-echo across Debug of CredentialRecord and load_shape.
+    let grant_dbg = format!("{loaded:?}");
+    let shape = store.load_shape().unwrap();
+    let shape_dbg = format!("{shape:?}");
+    for sentinel in [
+        token_sentinel,
+        refresh_sentinel,
+        key_sentinel,
+        "FAKE_HIDDEN_VALUE_5566",
+        "FAKE_SCALAR_GRANT_SENTINEL_777",
+    ] {
+        assert!(!grant_dbg.contains(sentinel));
+        assert!(!shape_dbg.contains(sentinel));
+    }
+
+    store.close();
+}
+
+#[test]
+fn records_modify_sees_current_none_noop_error_passthrough_and_panic_isolation() {
+    let tmp = TempDir::new("records-modify-semantics");
+    let store = CredentialsFileStore::in_home(tmp.path()).unwrap();
+    let key = credential_key("llm-pi-ai", "oauth-rotate").unwrap();
+
+    // 1. mutate returning Ok(None) on missing file returns Ok(None) and does NOT create file.
+    let absent_res = store
+        .modify_record(&key, |cur| {
+            assert!(cur.is_none());
+            Ok(None)
+        })
+        .unwrap();
+    assert!(absent_res.is_none());
+    assert!(!store.path().exists());
+
+    // 2. First write v1; second write sees v1 and rotates to v2.
+    let v1 = CredentialRecord::grant(JsonValue::object([
+        ("token", JsonValue::String("FAKE_TOKEN_V1".to_string())),
+        ("gen", JsonValue::Int(1)),
+    ]))
+    .unwrap();
+    let v2 = CredentialRecord::grant(JsonValue::object([
+        ("token", JsonValue::String("FAKE_TOKEN_V2".to_string())),
+        ("gen", JsonValue::Int(2)),
+    ]))
+    .unwrap();
+
+    let out1 = store
+        .modify_record(&key, |cur| {
+            assert!(cur.is_none());
+            Ok(Some(v1.clone()))
+        })
+        .unwrap();
+    assert_eq!(out1, Some(v1.clone()));
+
+    let out2 = store
+        .modify_record(&key, |cur| {
+            assert_eq!(cur, Some(v1.clone()));
+            Ok(Some(v2.clone()))
+        })
+        .unwrap();
+    assert_eq!(out2, Some(v2.clone()));
+
+    let disk_before_noop = fs::read(store.path()).unwrap();
+
+    // 3. mutate returning Ok(None) on existing record returns current without writing file.
+    let out_noop = store
+        .modify_record(&key, |cur| {
+            assert_eq!(cur, Some(v2.clone()));
+            Ok(None)
+        })
+        .unwrap();
+    assert_eq!(out_noop, Some(v2.clone()));
+    assert_eq!(fs::read(store.path()).unwrap(), disk_before_noop);
+
+    // 4. mutate returning Err(...) propagates error verbatim and does not touch disk.
+    let caller_err = CredentialsHostError::new(
+        CredentialsHostErrorCode::OverwriteProtected,
+        "fresh oauth token",
+        "token_exchange_aborted",
+        "test::caller_mutate",
+        "retry authorization",
+    );
+    let err = store
+        .modify_record(&key, |cur| {
+            assert_eq!(cur, Some(v2.clone()));
+            Err(caller_err.clone())
+        })
+        .unwrap_err();
+    assert_eq!(err, caller_err);
+    assert_eq!(fs::read(store.path()).unwrap(), disk_before_noop);
+
+    // 5. mutate panicking is caught, returns MutatorPanicked without echoing panic payload,
+    //    leaves disk intact, and releases the writer lock so the next modify_record succeeds.
+    let panic_secret = "FAKE_PANIC_PAYLOAD_SECRET_DO_NOT_LEAK";
+    let panic_err = store
+        .modify_record(&key, |_cur| -> Result<Option<CredentialRecord>, CredentialsHostError> {
+            panic!("mutator boom: {panic_secret}");
+        })
+        .unwrap_err();
+    assert_eq!(panic_err.code, CredentialsHostErrorCode::MutatorPanicked);
+    assert_eq!(panic_err.into_harness_error().code, ErrorCode::EffectFailed);
+    let panic_err2 = store
+        .modify_record(&key, |_cur| -> Result<Option<CredentialRecord>, CredentialsHostError> {
+            panic!("{panic_secret}");
+        })
+        .unwrap_err();
+    assert!(!format!("{panic_err2:?}").contains(panic_secret));
+    assert!(!panic_err2.to_string().contains(panic_secret));
+    assert_eq!(fs::read(store.path()).unwrap(), disk_before_noop);
+
+    // Lock was cleanly released after panic -> immediate follow-up write succeeds.
+    let v3 = CredentialRecord::grant(JsonValue::object([
+        ("token", JsonValue::String("FAKE_TOKEN_V3".to_string())),
+        ("gen", JsonValue::Int(3)),
+    ]))
+    .unwrap();
+    let out3 = store
+        .modify_record(&key, |cur| {
+            assert_eq!(cur, Some(v2.clone()));
+            Ok(Some(v3.clone()))
+        })
+        .unwrap();
+    assert_eq!(out3, Some(v3.clone()));
+    assert_eq!(store.read_record(&key).unwrap(), Some(v3));
+
+    store.close();
+}
+
+#[test]
+fn records_delete_noop_preserves_refs_ignored_and_overwrite_protection() {
+    let tmp = TempDir::new("records-delete-preserve");
+    let absent_home = tmp.path().join("never_created_home");
+    let absent_store = CredentialsFileStore::in_home(&absent_home).unwrap();
+    let k1 = credential_key("llm-pi-ai", "route-one").unwrap();
+    let k2 = credential_key("llm-pi-ai", "route-two").unwrap();
+    let k_missing = credential_key("llm-pi-ai", "not-present").unwrap();
+
+    // Delete when parent dir does not exist -> Ok(()), does not create dir or file.
+    absent_store.delete_record(&k1).unwrap();
+    assert!(!absent_home.exists());
+    absent_store.close();
+
+    // Delete when parent exists but file does not -> Ok(()), does not create file.
+    let store = CredentialsFileStore::in_home(tmp.path()).unwrap();
+    store.delete_record(&k1).unwrap();
+    assert!(!store.path().exists());
+
+    // Seed file containing version, refs, records, and unknown top-level keys.
+    let keep_ref = credential_ref("KEEP_REF_KEY").unwrap();
+    let keep_ref_val = "FAKE_KEPT_REF_SECRET_12345";
+    let k1_secret = "FAKE_K1_API_KEY_SECRET_67890";
+    let k2_secret = "FAKE_K2_GRANT_SECRET_ABCDE";
+    let initial = format!(
+        concat!(
+            "version: 1\n",
+            "refs:\n",
+            "  KEEP_REF_KEY: \"{keep_ref_val}\"\n",
+            "records:\n",
+            "  llm-pi-ai/route-one:\n",
+            "    kind: api-key\n",
+            "    key: \"{k1_secret}\"\n",
+            "foreign_tool:\n",
+            "  enabled: true\n",
+            "  tags:\n",
+            "    - alpha\n",
+            "    - beta\n",
+            "\"foreign:spaced key\": \"keep-me\"\n",
+        ),
+        keep_ref_val = keep_ref_val,
+        k1_secret = k1_secret,
+    );
+    write_owner_only_file(store.path(), initial.as_bytes());
+    let empty_env = BTreeMap::new();
+
+    // Add k2 via modify_record; verify refs, k1, and ignored keys survive.
+    let rec2 = CredentialRecord::grant(JsonValue::object([(
+        "token",
+        JsonValue::String(k2_secret.to_string()),
+    )]))
+    .unwrap();
+    store
+        .modify_record(&k2, |cur| {
+            assert!(cur.is_none());
+            Ok(Some(rec2.clone()))
+        })
+        .unwrap();
+
+    // write_shape must still refuse to overwrite secret-bearing records.
+    let ow_err = store
+        .write_shape(&CredentialsShape::new())
+        .unwrap_err();
+    assert_eq!(ow_err.code, CredentialsHostErrorCode::OverwriteProtected);
+
+    // set_ref / unset_ref must preserve both secret records verbatim.
+    let temp_ref = credential_ref("TEMP_REF_KEY").unwrap();
+    store
+        .set_ref(
+            &temp_ref,
+            SecretValue::new("FAKE_TEMP_REF_VAL".to_string()).unwrap(),
+        )
+        .unwrap();
+    store.unset_ref(&temp_ref).unwrap();
+    assert_eq!(store.read_record(&k2).unwrap(), Some(rec2.clone()));
+    match store.read_record(&k1).unwrap().unwrap() {
+        CredentialRecord::ApiKey { key, .. } => {
+            assert_eq!(key.unwrap().expose_secret(), k1_secret);
+        }
+        other => panic!("expected ApiKey, got {other:?}"),
+    }
+
+    // load_shape reports shapes only, zero secrets.
+    let shape = store.load_shape().unwrap();
+    assert_eq!(shape.refs.len(), 1);
+    assert_eq!(shape.records.len(), 2);
+    assert_eq!(shape.ignored_keys.len(), 2);
+    let shape_dbg = format!("{shape:?}");
+    assert!(!shape_dbg.contains(k1_secret));
+    assert!(!shape_dbg.contains(k2_secret));
+    assert!(!shape_dbg.contains(keep_ref_val));
+
+    // Deleting an absent key in an existing file is a no-op (disk untouched).
+    let before_noop_del = fs::read(store.path()).unwrap();
+    store.delete_record(&k_missing).unwrap();
+    assert_eq!(fs::read(store.path()).unwrap(), before_noop_del);
+
+    // Delete k1 -> k1 absent, k2/refs/ignored intact.
+    store.delete_record(&k1).unwrap();
+    assert_eq!(store.read_record(&k1).unwrap(), None);
+    assert_eq!(
+        store.describe_record(&k1).unwrap(),
+        CredentialRecordInfo {
+            configured: false,
+            kind: None,
+            writable: true,
+        }
+    );
+    assert_eq!(store.read_record(&k2).unwrap(), Some(rec2));
+    assert_eq!(
+        store
+            .resolve_ref(&keep_ref, &empty_env)
+            .unwrap()
+            .unwrap()
+            .value
+            .expose_secret(),
+        keep_ref_val
+    );
+
+    // Delete k2 (last record) -> records: {} retained matching upstream deleteIn,
+    // refs and ignored keys remain intact.
+    store.delete_record(&k2).unwrap();
+    assert_eq!(store.read_record(&k2).unwrap(), None);
+    assert!(store.list_records().unwrap().is_empty());
+    let disk_after_empty = fs::read_to_string(store.path()).unwrap();
+    assert!(disk_after_empty.contains("records: {}\n"));
+    let parsed = parse_yaml_bounded("after-del", &disk_after_empty, YamlLimits::default()).unwrap();
+    let ConfigValue::Map(root_map) = parsed else {
+        panic!("expected root mapping");
+    };
+    assert_eq!(root_map.get("version"), Some(&ConfigValue::Int(1)));
+    assert!(root_map.contains_key("foreign_tool"));
+    assert!(root_map.contains_key("foreign:spaced key"));
+    assert_eq!(
+        store
+            .resolve_ref(&keep_ref, &empty_env)
+            .unwrap()
+            .unwrap()
+            .value
+            .expose_secret(),
+        keep_ref_val
+    );
+
+    // Upgrading a JSON shape-only file via modify_record preserves ambient records.
+    let json_path = tmp.path().join("from_shape.yaml");
+    let shape_store = CredentialsFileStore::new(&json_path).unwrap();
+    let amb = credential_key("llm-pi-ai", "ambient-kept").unwrap();
+    shape_store
+        .write_shape(&CredentialsShape::from_ambient_keys([amb.clone()]).unwrap())
+        .unwrap();
+    shape_store
+        .modify_record(&k1, |_| {
+            Ok(Some(
+                CredentialRecord::api_key(
+                    Some(SecretValue::new("FAKE_ADDED_AFTER_SHAPE".to_string()).unwrap()),
+                    None,
+                )
+                .unwrap(),
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        shape_store.read_record(&amb).unwrap(),
+        Some(CredentialRecord::ApiKey {
+            key: None,
+            env: None,
+        })
+    );
+    assert!(shape_store.read_record(&k1).unwrap().is_some());
+
+    shape_store.close();
+    store.close();
+}
+
+#[test]
+fn records_reject_invalid_docs_record_fields_limits_permissions_symlinks_and_lock() {
+    let tmp = TempDir::new("records-failures");
+    let key = credential_key("llm-pi-ai", "broken").unwrap();
+    let sentinel = "FAKE_INVALID_RECORD_SENTINEL_XYZ987";
+
+    // 1. All malformed record shapes on disk must fail closed on all 5 methods without overwriting or leaking.
+    let malformed_cases: [(&str, String); 12] = [
+        (
+            "unknown_kind",
+            format!("version: 1\nrecords:\n  llm-pi-ai/broken:\n    kind: token\n    key: \"{sentinel}\"\n"),
+        ),
+        (
+            "missing_kind",
+            format!("version: 1\nrecords:\n  llm-pi-ai/broken:\n    key: \"{sentinel}\"\n"),
+        ),
+        (
+            "unknown_api_field",
+            format!("version: 1\nrecords:\n  llm-pi-ai/broken:\n    kind: api-key\n    extra_secret: \"{sentinel}\"\n"),
+        ),
+        (
+            "unknown_grant_field",
+            format!("version: 1\nrecords:\n  llm-pi-ai/broken:\n    kind: grant\n    payload: \"{sentinel}\"\n    extra: true\n"),
+        ),
+        (
+            "empty_api_key",
+            "version: 1\nrecords:\n  llm-pi-ai/broken:\n    kind: api-key\n    key: \"\"\n".to_string(),
+        ),
+        (
+            "non_string_api_key",
+            "version: 1\nrecords:\n  llm-pi-ai/broken:\n    kind: api-key\n    key: 12345\n".to_string(),
+        ),
+        (
+            "non_mapping_env_str",
+            format!("version: 1\nrecords:\n  llm-pi-ai/broken:\n    kind: api-key\n    env: \"{sentinel}\"\n"),
+        ),
+        (
+            "non_mapping_env_null",
+            "version: 1\nrecords:\n  llm-pi-ai/broken:\n    kind: api-key\n    env: null\n".to_string(),
+        ),
+        (
+            "invalid_env_name",
+            format!("version: 1\nrecords:\n  llm-pi-ai/broken:\n    kind: api-key\n    env:\n      bad-env-name: \"{sentinel}\"\n"),
+        ),
+        (
+            "empty_env_value",
+            "version: 1\nrecords:\n  llm-pi-ai/broken:\n    kind: api-key\n    env:\n      VALID_ENV: \"\"\n".to_string(),
+        ),
+        (
+            "missing_grant_payload",
+            "version: 1\nrecords:\n  llm-pi-ai/broken:\n    kind: grant\n".to_string(),
+        ),
+        (
+            "non_finite_grant_payload",
+            format!("version: 1\nrecords:\n  llm-pi-ai/broken:\n    kind: grant\n    payload:\n      bad: .inf\n      secret: \"{sentinel}\"\n"),
+        ),
+    ];
+
+    for (label, body) in malformed_cases {
+        let path = tmp.path().join(format!("bad_{label}.yaml"));
+        write_owner_only_file(&path, body.as_bytes());
+        let store = CredentialsFileStore::new(&path).unwrap();
+
+        let read_err = store.read_record(&key).unwrap_err();
+        let desc_err = store.describe_record(&key).unwrap_err();
+        let list_err = store.list_records().unwrap_err();
+        let mod_err = store
+            .modify_record(&key, |_| {
+                panic!("mutate must not be invoked when existing document is invalid ({label})");
+            })
+            .unwrap_err();
+        let del_err = store.delete_record(&key).unwrap_err();
+
+        for err in [read_err, desc_err, list_err, mod_err, del_err] {
+            assert_eq!(
+                err.code,
+                CredentialsHostErrorCode::DocumentInvalid,
+                "case {label} must fail with DocumentInvalid"
+            );
+            assert!(!format!("{err:?}").contains(sentinel));
+            assert!(!err.to_string().contains(sentinel));
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        store.close();
+    }
+
+    // 2. modify_record validates returned record BEFORE writing to disk.
+    let clean_path = tmp.path().join("validate_next.yaml");
+    let clean_store = CredentialsFileStore::new(&clean_path).unwrap();
+
+    // Non-finite floats in Grant payload rejected with DocumentInvalid.
+    for bad_float in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let err = clean_store
+            .modify_record(&key, |_| {
+                Ok(Some(CredentialRecord::Grant {
+                    payload: JsonValue::object([
+                        ("n", JsonValue::Float(bad_float)),
+                        ("s", JsonValue::String(sentinel.to_string())),
+                    ]),
+                }))
+            })
+            .unwrap_err();
+        assert_eq!(err.code, CredentialsHostErrorCode::DocumentInvalid);
+        assert!(!format!("{err:?}").contains(sentinel));
+        assert!(!err.to_string().contains(sentinel));
+        assert!(!clean_path.exists());
+    }
+
+    // Grant exceeding DEFAULT_GRANT_JSON_LIMITS rejected with LimitExceeded.
+    let mut too_deep = JsonValue::Int(1);
+    for _ in 0..=DEFAULT_GRANT_JSON_LIMITS.max_depth {
+        too_deep = JsonValue::Array(vec![too_deep]);
+    }
+    let deep_err = clean_store
+        .modify_record(&key, |_| Ok(Some(CredentialRecord::Grant { payload: too_deep })))
+        .unwrap_err();
+    assert_eq!(deep_err.code, CredentialsHostErrorCode::LimitExceeded);
+    assert!(!clean_path.exists());
+
+    // ApiKey exceeding MAX_RECORD_ENV_ENTRIES rejected with LimitExceeded.
+    let mut too_many_env = BTreeMap::new();
+    for i in 0..=MAX_RECORD_ENV_ENTRIES {
+        too_many_env.insert(
+            credential_ref(&format!("ENV_{i}")).unwrap(),
+            SecretValue::new("v".to_string()).unwrap(),
+        );
+    }
+    let env_cap_err = clean_store
+        .modify_record(&key, |_| {
+            Ok(Some(CredentialRecord::ApiKey {
+                key: None,
+                env: Some(too_many_env),
+            }))
+        })
+        .unwrap_err();
+    assert_eq!(env_cap_err.code, CredentialsHostErrorCode::LimitExceeded);
+    assert!(!clean_path.exists());
+    clean_store.close();
+
+    // 3. max_document_bytes cap on modify_record fails closed without echoing secret.
+    let capped_path = tmp.path().join("capped_rec.yaml");
+    let capped_store = CredentialsFileStore::new(&capped_path)
+        .unwrap()
+        .with_limits(48, JsonLimits::default())
+        .unwrap();
+    let big_secret = "FAKE_RECORD_EXCEEDS_CAPPED_BYTES_0123456789ABCDEF";
+    let cap_err = capped_store
+        .modify_record(&key, |_| {
+            Ok(Some(
+                CredentialRecord::api_key(
+                    Some(SecretValue::new(big_secret.to_string()).unwrap()),
+                    None,
+                )
+                .unwrap(),
+            ))
+        })
+        .unwrap_err();
+    assert_eq!(cap_err.code, CredentialsHostErrorCode::LimitExceeded);
+    assert!(!format!("{cap_err:?}").contains(big_secret));
+    assert!(!cap_err.to_string().contains(big_secret));
+    assert!(!capped_path.exists());
+    capped_store.close();
+
+    // 4. MAX_RECORDS_ENTRIES cap: updating an existing record at 1024 succeeds, adding 1025th fails.
+    let full_path = tmp.path().join("max_records.yaml");
+    let mut full_yaml = String::from("version: 1\nrecords:\n");
+    for i in 0..MAX_RECORDS_ENTRIES {
+        full_yaml.push_str(&format!("  p/r-{i}:\n    kind: api-key\n"));
+    }
+    write_owner_only_file(&full_path, full_yaml.as_bytes());
+    let full_store = CredentialsFileStore::new(&full_path).unwrap();
+    let existing_key = credential_key("p", "r-0").unwrap();
+    full_store
+        .modify_record(&existing_key, |cur| {
+            assert_eq!(
+                cur,
+                Some(CredentialRecord::ApiKey {
+                    key: None,
+                    env: None
+                })
+            );
+            Ok(Some(
+                CredentialRecord::api_key(
+                    Some(SecretValue::new("FAKE_UPDATED_RECORD_AT_CAP".to_string()).unwrap()),
+                    None,
+                )
+                .unwrap(),
+            ))
+        })
+        .unwrap();
+    let overflow_key = credential_key("p", "r-overflow").unwrap();
+    let overflow_err = full_store
+        .modify_record(&overflow_key, |_| {
+            Ok(Some(
+                CredentialRecord::api_key(
+                    Some(SecretValue::new("FAKE_1025TH_RECORD_SECRET".to_string()).unwrap()),
+                    None,
+                )
+                .unwrap(),
+            ))
+        })
+        .unwrap_err();
+    assert_eq!(overflow_err.code, CredentialsHostErrorCode::LimitExceeded);
+    assert!(!format!("{overflow_err:?}").contains("FAKE_1025TH_RECORD_SECRET"));
+    full_store.close();
+
+    // 5. Unix 0644 permissions and symlinks fail closed on all 5 record operations.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let loose_path = tmp.path().join("loose_records.yaml");
+        let loose_body = format!(
+            "version: 1\nrecords:\n  llm-pi-ai/broken:\n    kind: api-key\n    key: \"{sentinel}\"\n"
+        );
+        fs::write(&loose_path, &loose_body).unwrap();
+        fs::set_permissions(&loose_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let loose_store = CredentialsFileStore::new(&loose_path).unwrap();
+        for err in [
+            loose_store.read_record(&key).unwrap_err(),
+            loose_store.describe_record(&key).unwrap_err(),
+            loose_store.list_records().unwrap_err(),
+            loose_store
+                .modify_record(&key, |_| Ok(Some(CredentialRecord::api_key(None, None).unwrap())))
+                .unwrap_err(),
+            loose_store.delete_record(&key).unwrap_err(),
+        ] {
+            assert_eq!(err.code, CredentialsHostErrorCode::InsecureFilePermissions);
+            assert!(!format!("{err:?}").contains(sentinel));
+            assert!(!err.to_string().contains("loose_records.yaml"));
+        }
+        assert_eq!(fs::read_to_string(&loose_path).unwrap(), loose_body);
+        loose_store.close();
+
+        let real_target = tmp.path().join("real_target_records.yaml");
+        write_owner_only_file(&real_target, b"version: 1\nrecords: {}\n");
+        let link_file = tmp.path().join("link_records.yaml");
+        symlink(&real_target, &link_file).unwrap();
+        let link_store = CredentialsFileStore::new(&link_file).unwrap();
+        for err in [
+            link_store.read_record(&key).unwrap_err(),
+            link_store.describe_record(&key).unwrap_err(),
+            link_store.list_records().unwrap_err(),
+            link_store
+                .modify_record(&key, |_| Ok(Some(CredentialRecord::api_key(None, None).unwrap())))
+                .unwrap_err(),
+            link_store.delete_record(&key).unwrap_err(),
+        ] {
+            assert_eq!(err.code, CredentialsHostErrorCode::SymlinkRejected);
+        }
+        link_store.close();
+
+        let real_dir = tmp.path().join("real_dir_records");
+        fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = tmp.path().join("link_dir_records");
+        symlink(&real_dir, &link_dir).unwrap();
+        let parent_link_store = CredentialsFileStore::in_home(&link_dir).unwrap();
+        for err in [
+            parent_link_store.read_record(&key).unwrap_err(),
+            parent_link_store.describe_record(&key).unwrap_err(),
+            parent_link_store.list_records().unwrap_err(),
+            parent_link_store
+                .modify_record(&key, |_| Ok(Some(CredentialRecord::api_key(None, None).unwrap())))
+                .unwrap_err(),
+            parent_link_store.delete_record(&key).unwrap_err(),
+        ] {
+            assert_eq!(err.code, CredentialsHostErrorCode::SymlinkRejected);
+        }
+        parent_link_store.close();
+    }
+
+    // 6. Writer lock contention times out cleanly for modify_record and delete_record.
+    let locked_path = tmp.path().join("locked_records.yaml");
+    write_owner_only_file(
+        &locked_path,
+        b"version: 1\nrecords:\n  llm-pi-ai/broken:\n    kind: api-key\n",
+    );
+    let held_lock = harness_host_fs::acquire_file_lock(
+        &locked_path,
+        harness_host_fs::FileLockOptions::with_wait_ms(1_000),
+        "test-hold-record-lock",
+    )
+    .expect("acquire external lock");
+    let locked_store = CredentialsFileStore::new(&locked_path)
+        .unwrap()
+        .with_lock_wait_ms(30)
+        .unwrap();
+    assert_eq!(
+        locked_store
+            .modify_record(&key, |_| Ok(Some(CredentialRecord::api_key(None, None).unwrap())))
+            .unwrap_err()
+            .code,
+        CredentialsHostErrorCode::LockTimeout
+    );
+    assert_eq!(
+        locked_store.delete_record(&key).unwrap_err().code,
+        CredentialsHostErrorCode::LockTimeout
+    );
+    held_lock.release();
+    locked_store.close();
+}
+
+#[test]
+fn records_modify_and_delete_suppress_watcher_self_writes() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = TempDir::new("records-watch-self");
+    let store = CredentialsFileStore::in_home(tmp.path()).unwrap();
+    let key = credential_key("llm-pi-ai", "watched-route").unwrap();
+    let (tx, rx) = mpsc::channel::<ShapeWatchEvent>();
+
+    let handle = store
+        .watch_shape(
+            ShapeWatchOptions {
+                poll_interval_ms: 15,
+                debounce_ms: 20,
+            },
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        )
+        .expect("start watcher");
+
+    // Self-writes via modify_record and delete_record must be suppressed.
+    store
+        .modify_record(&key, |_| {
+            Ok(Some(
+                CredentialRecord::api_key(
+                    Some(SecretValue::new("FAKE_SELF_RECORD_SECRET_12345".to_string()).unwrap()),
+                    None,
+                )
+                .unwrap(),
+            ))
+        })
+        .unwrap();
+    assert!(
+        rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "modify_record self-write must not trigger watcher Changed event"
+    );
+
+    store.delete_record(&key).unwrap();
+    assert!(
+        rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "delete_record self-write must not trigger watcher Changed event"
+    );
+
+    // External write with a grant secret notifies watcher with redacted shape.
+    let ext_secret = "FAKE_EXTERNAL_GRANT_SECRET_999888";
+    let ext_doc = format!(
+        "version: 1\nrecords:\n  llm-pi-ai/watched-route:\n    kind: grant\n    payload:\n      token: \"{ext_secret}\"\n"
+    );
+    write_owner_only_file(store.path(), ext_doc.as_bytes());
+    let ev = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("external record edit should notify watcher");
+    assert!(!format!("{ev:?}").contains(ext_secret));
+    match ev {
+        ShapeWatchEvent::Changed(doc) => {
+            assert_eq!(
+                doc.records.get(&key).map(CredentialRecordShape::kind),
+                Some(CredentialRecordKind::Grant)
+            );
         }
         other => panic!("expected Changed event, got {other:?}"),
     }

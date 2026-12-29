@@ -1,15 +1,18 @@
 //! `harness-credentials-local-host` — Host-filesystem local credentials
 //! document store (`.credentials.yaml`) for HarnessX:
 //! [`CredentialsFileStore`], [`CredentialsShape`], [`SecretValue`],
-//! [`ResolvedSecret`], `load_shape`, `write_shape`, `reset_aside`,
-//! `watch_shape` ([`ShapeWatchHandle`]), `resolve_ref`, `describe_ref`,
-//! `set_ref`, `unset_ref`, and consuming `close(self)`.
+//! [`ResolvedSecret`], [`CredentialRecord`], `load_shape`, `write_shape`,
+//! `reset_aside`, `watch_shape` ([`ShapeWatchHandle`]), `resolve_ref`,
+//! `describe_ref`, `set_ref`, `unset_ref`, `read_record`, `describe_record`,
+//! `list_records`, `modify_record`, `delete_record`, and consuming `close(self)`.
 //!
 //! `write_shape` intentionally accepts and persists ONLY non-secret ambient
 //! `api-key` record shapes (`CredentialKey` sets) and refuses to overwrite any
 //! existing document that contains `refs`, non-ambient records, or unknown
 //! top-level keys. `resolve_ref`/`describe_ref`/`set_ref`/`unset_ref` (in
-//! `secret.rs`) handle `refs` secret values through redacted [`SecretValue`]
+//! `secret.rs`) handle `refs` secret values and `read_record`/`describe_record`/
+//! `list_records`/`modify_record`/`delete_record` (in `records.rs`) handle
+//! `records` secret payloads through redacted [`SecretValue`] / [`CredentialRecord`]
 //! without ever caching raw document text in structs or echoing secrets or
 //! full paths into `Debug` or errors.
 //!
@@ -30,6 +33,13 @@
 //!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:739-770,860-895`
 //!     (`resolve`, `describe`, `set`, `unset`, writer-lock read-modify-write for
 //!     `refs` secret values, implemented in `secret.rs` under `M2-batch41` M2-092)
+//!   - `upstream/dsh/packages/credentials/credentials/src/types.ts:34-60`,
+//!     `upstream/dsh/packages/credentials/credentials/src/index.ts:127-149,246-290`,
+//!     & `upstream/dsh/packages/credentials/credentials-local/src/index.ts:364-566,772-838`
+//!     (`CredentialRecord`, `parseRecords`/`parseRecord`/`assertStorableApiKey`/
+//!     `assertJsonValue`/`renderRecord`, `readRecord`/`describeRecord`/
+//!     `listRecords`/`modifyRecord`/`deleteRecord`, implemented in `records.rs`
+//!     under `M2-batch42` M2-093)
 //!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:803-945`
 //!     (writer lock `withFileLock` with `DOCUMENT_LOCK_WAIT_MS = 30_000` around
 //!     reconcile/inspect + render + atomic write `mode: 0o600`, `dirMode: 0o700`)
@@ -54,12 +64,12 @@
 //!   - `upstream/blood-guide/style.txt:36-46` & `traps.txt:19-28` (closed error
 //!     enum, Bar v2 stat-before-read + `take(max+1)` size cap, checked
 //!     arithmetic, redacted `Debug`/errors, zero panics on public APIs)
-//! - **Known differences** (`docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch37.yaml`, `docs/tasks/M2-batch38.yaml`, `docs/tasks/M2-batch41.yaml`):
-//!   - `refs` secret values are supported via `resolve_ref`/`describe_ref`/
-//!     `set_ref`/`unset_ref` (`secret.rs`) with explicit `env_fallback` table
+//! - **Known differences** (`docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch37.yaml`, `docs/tasks/M2-batch38.yaml`, `docs/tasks/M2-batch41.yaml`, `docs/tasks/M2-batch42.yaml`):
+//!   - `refs` secret values (`secret.rs`) and `records` secret payloads
+//!     (`records.rs`) use synchronous APIs with explicit `env_fallback` table
 //!     injection and parsed-tree YAML subset rendering (comments/anchors/key
-//!     order not preserved; dotenv fallback, `records` secret payload writes,
-//!     and full comment-preserving YAML AST rendering remain deferred).
+//!     order not preserved; dotenv fallback, `credentials/record-updated` event
+//!     fan-out, and full comment-preserving YAML AST rendering remain deferred).
 //!   - `watch_shape` uses pure-`std` bounded polling (`10..=60_000ms`) +
 //!     debounce (`0..=60_000ms`) with one-way SHA-256 content fingerprinting
 //!     instead of `chokidar` + raw text cache (zero new third-party deps, zero
@@ -82,6 +92,7 @@
 
 pub mod atomic;
 pub mod error;
+pub mod records;
 pub mod secret;
 pub mod watch;
 
@@ -99,7 +110,10 @@ use std::os::unix::fs::PermissionsExt;
 use harness_caps::Cap;
 use harness_config::{parse_yaml_bounded, ConfigValue, YamlLimits};
 use harness_credentials::{CredentialKey, CredentialRecordShape};
-pub use harness_credentials::{CredentialInfo, MAX_CREDENTIAL_VALUE_BYTES};
+pub use harness_credentials::{
+    CredentialInfo, CredentialRecordEntry, CredentialRecordInfo, CredentialRecordKind,
+    DEFAULT_GRANT_JSON_LIMITS, MAX_CREDENTIAL_VALUE_BYTES, MAX_RECORD_ENV_ENTRIES,
+};
 pub use harness_credentials_local::{
     CredentialsDocumentIssue, LocalCredentialSource, ValidatedCredentialsDocument,
     CREDENTIALS_FILENAME, DOCUMENT_LOCK_WAIT_MS, DOCUMENT_VERSION, MAX_DOCUMENT_BYTES,
@@ -118,6 +132,7 @@ use harness_types::{
 };
 
 pub use error::{CredentialsHostError, CredentialsHostErrorCode};
+pub use records::CredentialRecord;
 pub use secret::{ResolvedSecret, SecretValue};
 pub use watch::{
     validate_watch_options, ShapeWatchCallback, ShapeWatchEvent, ShapeWatchHandle,
@@ -1128,7 +1143,7 @@ fn parse_yaml_real(raw: &str) -> f64 {
     }
 }
 
-fn config_value_to_json(
+pub(crate) fn config_value_to_json(
     value: &ConfigValue,
     limits: JsonLimits,
     location: &'static str,
@@ -1239,7 +1254,7 @@ fn config_value_to_json_inner(
     }
 }
 
-fn json_value_to_config(
+pub(crate) fn json_value_to_config(
     value: &JsonValue,
     limits: JsonLimits,
     location: &'static str,

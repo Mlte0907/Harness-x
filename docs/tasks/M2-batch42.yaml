@@ -1,0 +1,48 @@
+# M2 第四十二批 credentials records secret payload (read/describe/list/modify/delete)
+batch: M2-batch42
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch41 复审附件 harness-x-m2-batch41-review.md 本地未找到; 不编造附件内容, 按仓库 batch41.yaml review_record 登记处置: 4 条 Advisory (Drop 覆写 DCE 已用 black_box 核实/YAML 渲染边界 round-trip 失败显式报错/父目录 fsync host-fs 原子写已含/watcher 抑制为内容指纹非文件名) 均登记不阻塞, 本批不冒充新解决; AGENTS.md 状态行 batch41 已复审放行 (flash 档 APPROVE 0 Blocking/4 Advisory)"
+  - "本批二选一: configEditor/profileContext 真实装配依赖 loader entries 活快照 + app-boot profile 目录/composeEntries + hmr runExclusive + reconcile 回滚全套活接线, 上游依赖过重延后; 选 credentials records secret payload 独立验收 (batch41 已预留 records 段语义保留)"
+remaining_after_batch:
+  - "configEditor/profileContext 真实 profile patch YAML 编辑与 loader 活快照/app-boot/config-reload 事件源、credentials 完整 YAML AST 注释保留渲染与 record-updated 事件扇出、legacy 自动导入触发、session-search sqlite 依赖决策、sandbox/evaluator (等 Gemini 最高档) 延后"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 公开 API 输入不可 panic; checked 算术; 条目/字符串/值上限防 DoS; 生产零 unwrap/expect/panic (测试除外); close(self) 终态既有语义不回归"
+  - "零新第三方依赖; 扩展既有 crate harness-credentials-local-host (不新增 crate, crates 数保持 73), forbid(unsafe_code) 保持, declared_caps()=[Cap::Fs] 不变; 依赖仅既有 workspace 内 crate (harness-credentials/harness-credentials-local/harness-config/harness-types 既有类型)"
+  - "secret 零回显: api-key key 与 env 值用既有 SecretValue 包装, grant payload 不进 Debug (只报 kind 与结构指标)/Display/错误/日志/事件; 哨兵测试断言 Debug/错误不含哨兵原文 (含 grant payload 内嵌哨兵字符串)"
+  - "显式注入 path, 无 env/cwd/clock 默认读取; 写路径持既有 writer lock + 原子写 0600/目录 0700 + symlink 拒绝 + owner-only 校验, 与 set_ref 同纪律; watcher 自写抑制指纹同步; 渲染后 round-trip 校验才落盘"
+  - "既有公开 API 不回归 (1038 测试只增不减); 模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/credentials/credentials/src/types.ts (ApiKeyRecord/GrantRecord/CredentialRecord 34-60), upstream/dsh/packages/credentials/credentials/src/index.ts (readRecord/describeRecord/listRecords/modifyRecord/deleteRecord 246-290, CredentialRecordInfo/Entry 127-149), upstream/dsh/packages/credentials/credentials-local/src/index.ts (parseRecords/parseRecord/parseRecordEnv/assertStorableApiKey/assertJsonValue/renderRecord 364-528, readRecord/describeRecord/listRecords/modifyRecord/deleteRecord 772-838), upstream/blood-guide/, crates/harness-credentials-local-host/src/{lib,secret,error}.rs 全文, crates/harness-credentials/src/records.rs (validate_api_key_record/validate_grant_record/CredentialRecordInfo/Entry), crates/harness-credentials-local/src/document.rs (records 校验/MAX_RECORDS_ENTRIES)"
+cards:
+  - card_id: M2-093
+    title: "credentials-local-host: records secret payload read/describe/list/modify/delete (SecretValue 零回显 + 锁内 read-modify-write)"
+    upstream_group: "packages/credentials/credentials-local (records secret payload)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-credentials-local-host
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "CredentialRecord 新类型 (host 侧 secret 承载版, types.ts:38-60): ApiKey { key: Option<SecretValue>, env: Option<BTreeMap<CredentialRef, SecretValue>> } 与 Grant { payload: JsonValue }; kind() 返回 CredentialRecordKind; Debug 脱敏 (api-key 只报 key_len/env 条数与 env 名长, grant 只报 kind 与 payload 结构指标, 绝不含原文); 无 Display/Serialize; 构造校验复用 validate_api_key_record/validate_grant_record 语义 (空 key/env 值拒绝 omit instead index.ts:386-395, env 名 POSIX 语法, env 条数 <=MAX_RECORD_ENV_ENTRIES, 值 <=MAX_CREDENTIAL_VALUE_BYTES, grant payload 有限数/深度/节点/字节上限 DEFAULT_GRANT_JSON_LIMITS)"
+      - "read_record(&self, key: &CredentialKey) -> Result<Option<CredentialRecord>, _> (index.ts:772-774): 文件缺失/空 store 返回 None; 命中返回 secret 承载记录 (api-key key/env 值可经 SecretValue::expose_secret 显式借出, grant payload 原样 JsonValue); 文档非法/权限过宽/symlink fail-closed 结构化错误且不含 secret; 记录字段非法 (未知 kind/未知字段/空 key/env 非映射) 按 parseRecord 语义拒绝 (index.ts:415-459), 不静默丢弃"
+      - "describe_record(&self, key) -> Result<CredentialRecordInfo, _> (index.ts:776-783): 命中 configured=true/kind/writable=true (含既无 key 又无 env 的 ambient api-key 记录, presence 即事实); 未命中 configured=false/kind=None/writable=true; 不含任何 secret"
+      - "list_records(&self) -> Result<Vec<CredentialRecordEntry>, _> (index.ts:785-791): 全部记录 key+kind, 确定性排序 (BTreeMap 序), 不含值; 文件缺失返回空"
+      - "modify_record(&self, key, mutate: FnOnce(Option<CredentialRecord>) -> Result<Option<CredentialRecord>, CredentialsHostError>) -> Result<Option<CredentialRecord>, _> (index.ts:793-818): 锁内重读后 mutate 见当前记录; mutate 返回 None 表示不改, 返回当前记录且不写文件; 返回 Some(next) 先 assertStorable 校验 (api-key 空 key/env 名/空 env 值拒绝, grant assertJsonValue 有限数) 再渲染落盘并返回 next; 新 key 时 records 条数 <=MAX_RECORDS_ENTRIES; 仅改 records[key] 保留 refs/ignored_keys/version 语义; mutate 报错透传且不写文件; mutate panic 不得毒化锁/留下半写 (catch_unwind 隔离转结构化错误或登记并测试锁可再获)"
+      - "delete_record(&self, key) (index.ts:820-838): 锁内删除 records[key]; 不存在 no-op 成功且不写文件不建目录; 删除后保留 refs/ignored/version, records 空段语义与上游 deleteIn 一致并登记; 非法文档拒绝覆写"
+      - "渲染: 记录节点整体替换 (index.ts:558-566 renderRecord 注释: machine-written 无手写格式保留), 复用 batch41 render_yaml_document + round-trip 校验; grant payload JsonValue<->ConfigValue 转换有界递归 (深度上限, Float 有限校验, Real token 往返语义相等, Int 精确); 渲染字节 <=max_document_bytes 拒绝; 注释不保留登记 known_differences"
+      - "write_shape/set_ref 覆盖保护不回归: 已有 records secret 的文档仍拒绝 shape 覆写; set_ref/unset_ref 保留 records secret 语义不变; load_shape 仍只报形状不泄 secret"
+      - "临时目录集成测试: modify 写入 api-key (key+env) 后 read 值相等/describe/list 正确、ambient 空 api-key 记录 presence、grant payload 嵌套往返 (含 float/int/unicode/哨兵字符串)、mutate 见当前值与 None 不改不写、mutate 报错不写、delete 后 read None 与 delete 不存在 no-op、保留 refs 与 ignored 段、非法文档/未知字段/空 key/非法 env 名拒绝、条数上限、权限 0600、Debug/错误哨兵零回显断言"
+      - "cargo test --workspace 全绿 (基线 1038 只增不减), -D warnings 零警告; AGENTS.md 状态行同步; crates 数不变 73"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, sandbox-implementation, js-evaluator, env-or-cwd-defaults, profile-yaml-editing]
+known_differences:
+  - "同步 API + FnOnce mutate 替代 async modifyRecord + enqueue 串行链; 跨进程一致性靠既有 writer lock 锁内重读, 进程内并发调用方自行串行登记"
+  - "YAML 渲染为解析树子集渲染, 不保留注释/锚点/键序 (BTreeMap 排序), 非上游 renderRecord 注释保留树编辑; 完整 YAML AST 注释保留延后"
+  - "credentials/record-updated 事件扇出延后 (无 Cordis 服务装配), watcher shape 通知既有语义不变"
+  - "grant payload 以 harness-types JsonValue 承载 (Int i64/Float f64), 超 i64 整数与 YAML .inf/.nan 按 assertJsonValue 语义拒绝; 上游 intAsBigInt 外来顶层条目精确性不在 records 范围"
+  - "SecretValue Drop 覆写为 best-effort, 非密码学清零保证, 登记 (batch41 Advisory 延续)"
+review_record:
+  author: "agy 主写 (额度未耗尽); Muse 审核自跑验证"
+  status: "已完成, 待推送确认 (推送后回填 commit)"
+  claude_audit: "独立重跑 1046 全绿 (1038+8: 2 单测+6 集成), 73 crates 不变, 零警告; 出处标注核实; 生产零 panic/unsafe (unwrap 仅测试); secret 零回显哨兵断言核实"
+  gemini_review: "gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox/evaluator 可降档): APPROVE 0 Blocking/4 Advisory (Drop 覆写 best-effort 已登记/锁 stale 已有 batch38 dead-holder /proc 接管/YAML 注释丢失已登记 known_differences/panic payload 核实未记录未回显, 均登记不阻塞)"
+  next_batch_suggestion: "configEditor/profile 真实装配 (loader/app-boot 活接线) 或 credentials record-updated 事件/Cordis 装配; sandbox/evaluator 仍等 Gemini 最高档; 不发 0.1.1"
