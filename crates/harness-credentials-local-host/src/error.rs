@@ -42,13 +42,15 @@ pub enum CredentialsHostErrorCode {
     LimitExceeded,
     /// Cross-process writer lock remained held past `wait_ms` (`FILE_LOCK_TIMEOUT`, `atomic-write/src/index.ts:210-231`).
     LockTimeout,
+    /// Caller supplied an empty secret value (`credentials-local/src/index.ts:760-765`); use `unset_ref` instead.
+    EmptyCredentialValue,
     /// Host filesystem operation failed (`open`, `stat`, `read`, `write`, `sync`, `rename`, `mkdir`).
     IoError,
 }
 
 impl CredentialsHostErrorCode {
     /// All error code variants in declaration order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::InvalidPath,
         Self::SymlinkRejected,
         Self::InsecureFilePermissions,
@@ -57,6 +59,7 @@ impl CredentialsHostErrorCode {
         Self::DocumentResetFailed,
         Self::LimitExceeded,
         Self::LockTimeout,
+        Self::EmptyCredentialValue,
         Self::IoError,
     ];
 
@@ -71,6 +74,7 @@ impl CredentialsHostErrorCode {
             Self::DocumentResetFailed => "CREDENTIALS_DOCUMENT_RESET_FAILED",
             Self::LimitExceeded => "LIMIT_EXCEEDED",
             Self::LockTimeout => "FILE_LOCK_TIMEOUT",
+            Self::EmptyCredentialValue => "EMPTY_CREDENTIAL_VALUE",
             Self::IoError => "IO_ERROR",
         }
     }
@@ -86,6 +90,7 @@ impl CredentialsHostErrorCode {
             "CREDENTIALS_DOCUMENT_RESET_FAILED" => Some(Self::DocumentResetFailed),
             "LIMIT_EXCEEDED" => Some(Self::LimitExceeded),
             "FILE_LOCK_TIMEOUT" => Some(Self::LockTimeout),
+            "EMPTY_CREDENTIAL_VALUE" => Some(Self::EmptyCredentialValue),
             "IO_ERROR" => Some(Self::IoError),
             _ => None,
         }
@@ -239,9 +244,9 @@ impl CredentialsHostError {
             CredentialsHostErrorCode::SymlinkRejected
             | CredentialsHostErrorCode::InsecureFilePermissions => ErrorCode::CapabilityDenied,
             CredentialsHostErrorCode::OverwriteProtected => ErrorCode::InvalidState,
-            CredentialsHostErrorCode::DocumentInvalid | CredentialsHostErrorCode::LimitExceeded => {
-                ErrorCode::InvalidInput
-            }
+            CredentialsHostErrorCode::DocumentInvalid
+            | CredentialsHostErrorCode::LimitExceeded
+            | CredentialsHostErrorCode::EmptyCredentialValue => ErrorCode::InvalidInput,
             CredentialsHostErrorCode::DocumentResetFailed
             | CredentialsHostErrorCode::LockTimeout
             | CredentialsHostErrorCode::IoError => ErrorCode::IoError,

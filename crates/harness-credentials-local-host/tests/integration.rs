@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,18 +8,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::os::unix::fs::PermissionsExt;
 
 use harness_caps::Cap;
+use harness_config::{parse_yaml_bounded, ConfigValue, YamlLimits};
 use harness_credentials::{
     credential_key, credential_ref, parse_credential_key, CredentialRecordKind,
     CredentialRecordShape,
 };
 use harness_credentials_local::{
-    CredentialsDocumentIssue, DocumentSection, ValidatedCredentialsDocument, CREDENTIALS_FILENAME,
-    MAX_DOCUMENT_BYTES, MAX_RECORDS_ENTRIES, MAX_SPEC_PATH_BYTES,
+    CredentialsDocumentIssue, DocumentSection, LocalCredentialSource, ValidatedCredentialsDocument,
+    CREDENTIALS_FILENAME, MAX_DOCUMENT_BYTES, MAX_RECORDS_ENTRIES, MAX_REFS_ENTRIES,
+    MAX_SPEC_PATH_BYTES,
 };
 use harness_credentials_local_host::{
     declared_caps, CredentialsFileStore, CredentialsHostErrorCode, CredentialsShape,
-    ShapeWatchEvent, ShapeWatchOptions, FILE_LOCK_TIMEOUT_CODE, MAX_LOCK_WAIT_MS,
-    MAX_WATCH_DEBOUNCE_MS, MAX_WATCH_POLL_INTERVAL_MS, MIN_WATCH_POLL_INTERVAL_MS,
+    ResolvedSecret, SecretValue, ShapeWatchEvent, ShapeWatchOptions, FILE_LOCK_TIMEOUT_CODE,
+    MAX_CREDENTIAL_VALUE_BYTES, MAX_LOCK_WAIT_MS, MAX_WATCH_DEBOUNCE_MS,
+    MAX_WATCH_POLL_INTERVAL_MS, MIN_WATCH_POLL_INTERVAL_MS,
 };
 use harness_types::{ErrorCode, JsonLimits};
 
@@ -1206,6 +1210,587 @@ fn watcher_isolates_callback_panic_and_continues_observing() {
                 .contains_key(&credential_key("openai", "second").unwrap()));
         }
         other => panic!("expected Changed, got {other:?}"),
+    }
+
+    handle.close();
+    store.close();
+}
+
+#[test]
+fn refs_set_resolve_describe_env_fallback_and_unset_lifecycle() {
+    let tmp = TempDir::new("refs-lifecycle");
+    let home = tmp.path().join("nested").join("cred_home");
+    let store = CredentialsFileStore::in_home(&home).unwrap();
+    let api_ref = credential_ref("TEST_PROVIDER_API_KEY").unwrap();
+    let other_ref = credential_ref("OTHER_PROVIDER_KEY").unwrap();
+
+    let fake_env_secret = "FAKE_ENV_FALLBACK_TOKEN_0123456789";
+    let fake_file_secret = "FAKE_FILE_STORED_TOKEN_ABCDEFGHIJKLMN";
+    let fake_updated_secret = "FAKE_FILE_UPDATED_TOKEN_ZYXWVUTSRQPON";
+
+    let mut env_fallback = BTreeMap::new();
+    env_fallback.insert(api_ref.as_str().to_string(), fake_env_secret.to_string());
+    env_fallback.insert(other_ref.as_str().to_string(), String::new());
+    let empty_env = BTreeMap::new();
+
+    // 1. Missing file: unset_ref is a no-op without creating parent directory or file.
+    store.unset_ref(&api_ref).unwrap();
+    assert!(!home.exists());
+    assert!(!store.path().exists());
+
+    // 2. Missing file: resolve_ref falls back to non-empty env; empty env is absent.
+    let env_resolved = store
+        .resolve_ref(&api_ref, &env_fallback)
+        .unwrap()
+        .expect("env fallback should resolve");
+    assert_eq!(env_resolved.source, LocalCredentialSource::Env);
+    assert_eq!(env_resolved.value.expose_secret(), fake_env_secret);
+    assert!(!format!("{env_resolved:?}").contains(fake_env_secret));
+    assert!(!format!("{:?}", env_resolved.value).contains(fake_env_secret));
+    assert_eq!(store.resolve_ref(&other_ref, &env_fallback).unwrap(), None);
+    assert_eq!(store.resolve_ref(&api_ref, &empty_env).unwrap(), None);
+
+    // 3. Missing file: describe_ref reports env without masked, and unconfigured for empty/absent.
+    let env_info = store.describe_ref(&api_ref, &env_fallback).unwrap();
+    assert!(env_info.configured);
+    assert_eq!(env_info.source.as_deref(), Some("env"));
+    assert!(env_info.writable);
+    assert_eq!(env_info.masked, None);
+    assert!(!format!("{env_info:?}").contains(fake_env_secret));
+
+    let empty_env_info = store.describe_ref(&other_ref, &env_fallback).unwrap();
+    assert!(!empty_env_info.configured);
+    assert_eq!(empty_env_info.source, None);
+    assert!(empty_env_info.writable);
+    assert_eq!(empty_env_info.masked, None);
+
+    // 4. set_ref writes 0o700 dir + 0o600 file, outranks env_fallback, and masks in describe_ref.
+    store
+        .set_ref(&api_ref, SecretValue::new(fake_file_secret.to_string()).unwrap())
+        .unwrap();
+    assert!(store.path().is_file());
+    assert_eq!(count_tmp_files(&home), 0);
+    #[cfg(unix)]
+    {
+        let dir_mode = fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+    }
+
+    let file_resolved = store
+        .resolve_ref(&api_ref, &env_fallback)
+        .unwrap()
+        .expect("file secret should outrank env");
+    assert_eq!(file_resolved.source, LocalCredentialSource::File);
+    assert_eq!(file_resolved.value.expose_secret(), fake_file_secret);
+    assert!(!format!("{file_resolved:?}").contains(fake_file_secret));
+
+    let file_info = store.describe_ref(&api_ref, &env_fallback).unwrap();
+    assert!(file_info.configured);
+    assert_eq!(file_info.source.as_deref(), Some("file"));
+    assert!(file_info.writable);
+    let masked = file_info.masked.as_deref().expect("file ref should carry masked preview");
+    assert!(masked.contains('•'));
+    assert!(!masked.contains(fake_file_secret));
+    assert!(!format!("{file_info:?}").contains(fake_file_secret));
+
+    // 5. load_shape stays redacted and write_shape overwrite protection holds while refs exist.
+    let shape = store.load_shape().unwrap();
+    assert_eq!(shape.refs[&api_ref].value_len, fake_file_secret.len());
+    assert!(!shape.refs[&api_ref].masked.contains(fake_file_secret));
+    assert!(!format!("{shape:?}").contains(fake_file_secret));
+    let overwrite_err = store.write_shape(&CredentialsShape::new()).unwrap_err();
+    assert_eq!(overwrite_err.code, CredentialsHostErrorCode::OverwriteProtected);
+    assert!(!format!("{overwrite_err:?}").contains(fake_file_secret));
+
+    // 6. Updating existing ref replaces value.
+    store
+        .set_ref(
+            &api_ref,
+            SecretValue::new(fake_updated_secret.to_string()).unwrap(),
+        )
+        .unwrap();
+    let updated_resolved = store
+        .resolve_ref(&api_ref, &env_fallback)
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_resolved.value.expose_secret(), fake_updated_secret);
+
+    // 7. unset_ref on an absent key is a no-op (file bytes untouched).
+    let before_noop = fs::read(store.path()).unwrap();
+    store.unset_ref(&other_ref).unwrap();
+    assert_eq!(fs::read(store.path()).unwrap(), before_noop);
+
+    // 8. unset_ref on stored key removes it, restores env fallback, and unlocks write_shape.
+    store.unset_ref(&api_ref).unwrap();
+    let after_unset = store
+        .resolve_ref(&api_ref, &env_fallback)
+        .unwrap()
+        .expect("should fall back to env after unset");
+    assert_eq!(after_unset.source, LocalCredentialSource::Env);
+    assert_eq!(after_unset.value.expose_secret(), fake_env_secret);
+    assert_eq!(store.resolve_ref(&api_ref, &empty_env).unwrap(), None);
+
+    let info_after_unset = store.describe_ref(&api_ref, &empty_env).unwrap();
+    assert!(!info_after_unset.configured);
+    assert_eq!(info_after_unset.source, None);
+    assert!(info_after_unset.writable);
+    assert_eq!(info_after_unset.masked, None);
+
+    // Removing the last ref leaves empty refs (`refs: {}`), so shape-only write succeeds again.
+    store.write_shape(&CredentialsShape::new()).unwrap();
+    store.close();
+}
+
+#[test]
+fn refs_preserve_records_and_ignored_keys_across_set_and_unset() {
+    let tmp = TempDir::new("refs-preserve");
+    let doc_path = tmp.path().join(CREDENTIALS_FILENAME);
+    let fake_keep = "FAKE_KEEP_REF_TOKEN_112233445566";
+    let fake_record_key = "FAKE_RECORD_API_KEY_778899001122";
+    let fake_grant_tok = "FAKE_GRANT_REFRESH_334455667788";
+    let fake_added = "FAKE_ADDED_REF_TOKEN_AABBCCDDEEFF";
+
+    let initial_yaml = format!(
+        concat!(
+            "version: 1\n",
+            "refs:\n",
+            "  KEEP_REF: \"{fake_keep}\"\n",
+            "records:\n",
+            "  llm-pi-ai/ambient:\n",
+            "    kind: api-key\n",
+            "  llm-pi-ai/provider:\n",
+            "    kind: api-key\n",
+            "    key: \"{fake_record_key}\"\n",
+            "    env:\n",
+            "      AWS_PROFILE: \"dev-profile\"\n",
+            "  llm-pi-ai/oauth:\n",
+            "    kind: grant\n",
+            "    payload:\n",
+            "      token: \"{fake_grant_tok}\"\n",
+            "      expires: 1786000000000\n",
+            "      active: true\n",
+            "      ratio: 0.75\n",
+            "      note: null\n",
+            "      scopes:\n",
+            "        - \"read\"\n",
+            "        - \"write\"\n",
+            "foreign_tool:\n",
+            "  enabled: true\n",
+            "  count: 42\n",
+            "  empty_list: []\n",
+            "  empty_obj: {{}}\n",
+            "\"foreign:spaced key\": \"keep-me\"\n"
+        ),
+        fake_keep = fake_keep,
+        fake_record_key = fake_record_key,
+        fake_grant_tok = fake_grant_tok,
+    );
+    write_owner_only_file(&doc_path, initial_yaml.as_bytes());
+    let initial_tree =
+        parse_yaml_bounded("initial", &initial_yaml, YamlLimits::default()).unwrap();
+    let ConfigValue::Map(initial_map) = initial_tree else {
+        panic!("expected root map");
+    };
+
+    let store = CredentialsFileStore::new(&doc_path).unwrap();
+    let keep_ref = credential_ref("KEEP_REF").unwrap();
+    let added_ref = credential_ref("ADDED_REF").unwrap();
+    let empty_env = BTreeMap::new();
+
+    // Add a new ref and verify existing ref, records, and ignored sections survive verbatim.
+    store
+        .set_ref(&added_ref, SecretValue::new(fake_added.to_string()).unwrap())
+        .unwrap();
+    assert_eq!(
+        store
+            .resolve_ref(&keep_ref, &empty_env)
+            .unwrap()
+            .unwrap()
+            .value
+            .expose_secret(),
+        fake_keep
+    );
+    assert_eq!(
+        store
+            .resolve_ref(&added_ref, &empty_env)
+            .unwrap()
+            .unwrap()
+            .value
+            .expose_secret(),
+        fake_added
+    );
+
+    let after_set_text = fs::read_to_string(&doc_path).unwrap();
+    let after_set_tree =
+        parse_yaml_bounded("after-set", &after_set_text, YamlLimits::default()).unwrap();
+    let ConfigValue::Map(after_set_map) = after_set_tree else {
+        panic!("expected root map");
+    };
+    assert_eq!(after_set_map.get("version"), Some(&ConfigValue::Int(1)));
+    assert_eq!(after_set_map.get("records"), initial_map.get("records"));
+    assert_eq!(
+        after_set_map.get("foreign_tool"),
+        initial_map.get("foreign_tool")
+    );
+    assert_eq!(
+        after_set_map.get("foreign:spaced key"),
+        initial_map.get("foreign:spaced key")
+    );
+
+    // Unset the newly added ref and verify records, KEEP_REF, and ignored keys remain intact.
+    store.unset_ref(&added_ref).unwrap();
+    assert_eq!(store.resolve_ref(&added_ref, &empty_env).unwrap(), None);
+    assert_eq!(
+        store
+            .resolve_ref(&keep_ref, &empty_env)
+            .unwrap()
+            .unwrap()
+            .value
+            .expose_secret(),
+        fake_keep
+    );
+    let shape = store.load_shape().unwrap();
+    assert_eq!(shape.refs.len(), 1);
+    assert_eq!(shape.records.len(), 3);
+    assert_eq!(shape.ignored_keys.len(), 2);
+
+    let after_unset_text = fs::read_to_string(&doc_path).unwrap();
+    let after_unset_tree =
+        parse_yaml_bounded("after-unset", &after_unset_text, YamlLimits::default()).unwrap();
+    assert_eq!(after_unset_tree, ConfigValue::Map(initial_map));
+
+    // Also verify upgrading a JSON shape-only file (created by write_shape) preserves ambient records.
+    let json_path = tmp.path().join("from_shape.yaml");
+    let shape_store = CredentialsFileStore::new(&json_path).unwrap();
+    let amb = credential_key("llm-pi-ai", "ambient-kept").unwrap();
+    shape_store
+        .write_shape(&CredentialsShape::from_ambient_keys([amb.clone()]).unwrap())
+        .unwrap();
+    shape_store
+        .set_ref(&added_ref, SecretValue::new(fake_added.to_string()).unwrap())
+        .unwrap();
+    let loaded = shape_store.load_shape().unwrap();
+    assert!(loaded.records.contains_key(&amb));
+    assert!(loaded.refs.contains_key(&added_ref));
+
+    shape_store.close();
+    store.close();
+}
+
+#[test]
+fn refs_special_characters_unicode_and_keyword_keys_roundtrip() {
+    let tmp = TempDir::new("refs-special");
+    let store = CredentialsFileStore::in_home(tmp.path()).unwrap();
+    let empty_env = BTreeMap::new();
+
+    let max_len_secret = "M".repeat(MAX_CREDENTIAL_VALUE_BYTES);
+    let cases: Vec<(&str, &str)> = vec![
+        ("QUOTES_AND_SLASH", "FAKE_\"double\"_'single'_\\back\\\\slash"),
+        ("NEWLINES_TABS", "FAKE_line1\nline2\r\n\tindented\rline4"),
+        (
+            "CONTROL_CHARS",
+            "FAKE_ctrl_\0_\x01_\x07_\x08_\x0b_\x0c_\x1b_\x1f_\x7f_\u{0085}_\u{2028}_\u{2029}_end",
+        ),
+        ("UNICODE_EMOJI", "FAKE_你好世界_🔑_café_naïve"),
+        ("YAML_BOOL_TRAP", "true"),
+        ("YAML_NULL_TRAP", "null"),
+        ("YAML_INT_TRAP", "123456"),
+        ("YAML_ALIAS_TRAP", "*not_an_alias &not_an_anchor --- ... : #"),
+        ("SPACES_EDGES", "  FAKE_leading_and_trailing_spaces  "),
+        ("null", "FAKE_KEYWORD_KEY_NULL_SECRET"),
+        ("True", "FAKE_KEYWORD_KEY_TRUE_SECRET"),
+        ("MAX_LEN_KEY", &max_len_secret),
+    ];
+
+    for &(name, secret) in &cases {
+        let r = credential_ref(name).unwrap();
+        store
+            .set_ref(&r, SecretValue::new(secret.to_string()).unwrap())
+            .unwrap();
+    }
+
+    for &(name, expected) in &cases {
+        let r = credential_ref(name).unwrap();
+        let resolved: ResolvedSecret = store
+            .resolve_ref(&r, &empty_env)
+            .unwrap()
+            .expect("stored special ref should resolve");
+        assert_eq!(resolved.source, LocalCredentialSource::File);
+        assert_eq!(resolved.value.expose_secret(), expected);
+        assert!(!format!("{resolved:?}").contains(expected));
+
+        let info = store.describe_ref(&r, &empty_env).unwrap();
+        assert!(info.configured);
+        assert_eq!(info.source.as_deref(), Some("file"));
+        assert!(info.writable);
+        let masked = info.masked.as_deref().unwrap();
+        assert!(!masked.contains(expected));
+    }
+
+    // Verify rendered file double-quotes secret scalars (no bare `true` for YAML_BOOL_TRAP).
+    let raw_disk = fs::read_to_string(store.path()).unwrap();
+    assert!(raw_disk.contains("YAML_BOOL_TRAP: \"true\"\n"));
+    assert!(raw_disk.contains("YAML_NULL_TRAP: \"null\"\n"));
+    assert!(raw_disk.contains("\"null\": \"FAKE_KEYWORD_KEY_NULL_SECRET\"\n"));
+    assert!(raw_disk.contains("\"True\": \"FAKE_KEYWORD_KEY_TRUE_SECRET\"\n"));
+
+    store.close();
+}
+
+#[test]
+fn refs_reject_empty_oversize_limits_invalid_docs_permissions_symlinks_and_lock() {
+    let tmp = TempDir::new("refs-failures");
+    let empty_env = BTreeMap::new();
+    let r = credential_ref("TEST_SECRET_REF").unwrap();
+
+    // 1. Empty SecretValue rejected at construction.
+    let empty_err = SecretValue::new(String::new()).unwrap_err();
+    assert_eq!(empty_err.code, CredentialsHostErrorCode::EmptyCredentialValue);
+    assert_eq!(empty_err.into_harness_error().code, ErrorCode::InvalidInput);
+
+    // 2. Oversize SecretValue and oversize env_fallback rejected without echoing secret.
+    let overlong = format!("FAKE_OVERLONG_PREFIX_{}", "A".repeat(MAX_CREDENTIAL_VALUE_BYTES));
+    let over_err = SecretValue::new(overlong.clone()).unwrap_err();
+    assert_eq!(over_err.code, CredentialsHostErrorCode::LimitExceeded);
+    assert!(!format!("{over_err:?}").contains("FAKE_OVERLONG_PREFIX_"));
+    assert!(!over_err.to_string().contains("FAKE_OVERLONG_PREFIX_"));
+
+    let clean_store = CredentialsFileStore::new(tmp.path().join("clean.yaml")).unwrap();
+    let mut bad_env = BTreeMap::new();
+    bad_env.insert(r.as_str().to_string(), overlong.clone());
+    let env_res_err = clean_store.resolve_ref(&r, &bad_env).unwrap_err();
+    assert_eq!(env_res_err.code, CredentialsHostErrorCode::LimitExceeded);
+    assert!(!format!("{env_res_err:?}").contains("FAKE_OVERLONG_PREFIX_"));
+    let env_desc_err = clean_store.describe_ref(&r, &bad_env).unwrap_err();
+    assert_eq!(env_desc_err.code, CredentialsHostErrorCode::LimitExceeded);
+    assert!(!format!("{env_desc_err:?}").contains("FAKE_OVERLONG_PREFIX_"));
+    clean_store.close();
+
+    // 3. Invalid document fails closed on resolve_ref/describe_ref/set_ref/unset_ref without overwrite.
+    let invalid_path = tmp.path().join("invalid.yaml");
+    let fake_broken_secret = "FAKE_BROKEN_DOC_SECRET_99999";
+    let broken_body = format!("version: 2\nrefs:\n  TEST_SECRET_REF: \"{fake_broken_secret}\"\n");
+    write_owner_only_file(&invalid_path, broken_body.as_bytes());
+    let invalid_store = CredentialsFileStore::new(&invalid_path).unwrap();
+    let mut fallback_env = BTreeMap::new();
+    fallback_env.insert(
+        r.as_str().to_string(),
+        "FAKE_ENV_MUST_NOT_MASK_INVALID_FILE".to_string(),
+    );
+
+    for err in [
+        invalid_store.resolve_ref(&r, &fallback_env).unwrap_err(),
+        invalid_store.describe_ref(&r, &fallback_env).unwrap_err(),
+        invalid_store
+            .set_ref(&r, SecretValue::new("FAKE_NEW_VAL_12345".to_string()).unwrap())
+            .unwrap_err(),
+        invalid_store.unset_ref(&r).unwrap_err(),
+    ] {
+        assert_eq!(err.code, CredentialsHostErrorCode::DocumentInvalid);
+        assert!(!format!("{err:?}").contains(fake_broken_secret));
+        assert!(!err.to_string().contains(fake_broken_secret));
+    }
+    assert_eq!(fs::read_to_string(&invalid_path).unwrap(), broken_body);
+    invalid_store.close();
+
+    // 4. max_document_bytes cap on set_ref fails closed without writing or echoing secret.
+    let capped_path = tmp.path().join("capped.yaml");
+    let capped_store = CredentialsFileStore::new(&capped_path)
+        .unwrap()
+        .with_limits(48, JsonLimits::default())
+        .unwrap();
+    let fake_big = "FAKE_EXCEEDS_CAPPED_DOCUMENT_BYTES_0123456789ABCDEF";
+    let cap_err = capped_store
+        .set_ref(&r, SecretValue::new(fake_big.to_string()).unwrap())
+        .unwrap_err();
+    assert_eq!(cap_err.code, CredentialsHostErrorCode::LimitExceeded);
+    assert!(!format!("{cap_err:?}").contains(fake_big));
+    assert!(!cap_err.to_string().contains(fake_big));
+    assert!(!capped_path.exists());
+    capped_store.close();
+
+    // 5. MAX_REFS_ENTRIES cap: updating an existing entry at 1024 succeeds, adding 1025th fails.
+    let full_path = tmp.path().join("max_refs.yaml");
+    let mut full_yaml = String::from("version: 1\nrefs:\n");
+    for i in 0..MAX_REFS_ENTRIES {
+        full_yaml.push_str(&format!("  REF_{i}: \"v{i}\"\n"));
+    }
+    write_owner_only_file(&full_path, full_yaml.as_bytes());
+    let full_store = CredentialsFileStore::new(&full_path).unwrap();
+    let existing_ref = credential_ref("REF_0").unwrap();
+    full_store
+        .set_ref(
+            &existing_ref,
+            SecretValue::new("FAKE_UPDATED_AT_CAP".to_string()).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        full_store
+            .resolve_ref(&existing_ref, &empty_env)
+            .unwrap()
+            .unwrap()
+            .value
+            .expose_secret(),
+        "FAKE_UPDATED_AT_CAP"
+    );
+    let overflow_ref = credential_ref("REF_OVERFLOW").unwrap();
+    let overflow_err = full_store
+        .set_ref(
+            &overflow_ref,
+            SecretValue::new("FAKE_1025TH_SECRET".to_string()).unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(overflow_err.code, CredentialsHostErrorCode::LimitExceeded);
+    assert!(!format!("{overflow_err:?}").contains("FAKE_1025TH_SECRET"));
+    full_store.close();
+
+    // 6. Unix 0644 permissions and symlinks fail closed on all ref operations.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let loose_path = tmp.path().join("loose_refs.yaml");
+        let loose_body = "version: 1\nrefs:\n  TEST_SECRET_REF: \"FAKE_LOOSE_SECRET\"\n";
+        fs::write(&loose_path, loose_body).unwrap();
+        fs::set_permissions(&loose_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let loose_store = CredentialsFileStore::new(&loose_path).unwrap();
+        for err in [
+            loose_store.resolve_ref(&r, &fallback_env).unwrap_err(),
+            loose_store.describe_ref(&r, &fallback_env).unwrap_err(),
+            loose_store
+                .set_ref(&r, SecretValue::new("FAKE_TRY_WRITE".to_string()).unwrap())
+                .unwrap_err(),
+            loose_store.unset_ref(&r).unwrap_err(),
+        ] {
+            assert_eq!(err.code, CredentialsHostErrorCode::InsecureFilePermissions);
+            assert!(!format!("{err:?}").contains("FAKE_LOOSE_SECRET"));
+            assert!(!err.to_string().contains("loose_refs.yaml"));
+        }
+        assert_eq!(fs::read_to_string(&loose_path).unwrap(), loose_body);
+        loose_store.close();
+
+        let real_target = tmp.path().join("real_target_refs.yaml");
+        write_owner_only_file(&real_target, b"version: 1\nrefs: {}\n");
+        let link_file = tmp.path().join("link_refs.yaml");
+        symlink(&real_target, &link_file).unwrap();
+        let link_store = CredentialsFileStore::new(&link_file).unwrap();
+        for err in [
+            link_store.resolve_ref(&r, &empty_env).unwrap_err(),
+            link_store.describe_ref(&r, &empty_env).unwrap_err(),
+            link_store
+                .set_ref(&r, SecretValue::new("FAKE_LINK_WRITE".to_string()).unwrap())
+                .unwrap_err(),
+            link_store.unset_ref(&r).unwrap_err(),
+        ] {
+            assert_eq!(err.code, CredentialsHostErrorCode::SymlinkRejected);
+        }
+        link_store.close();
+
+        let real_dir = tmp.path().join("real_dir_refs");
+        fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = tmp.path().join("link_dir_refs");
+        symlink(&real_dir, &link_dir).unwrap();
+        let parent_link_store = CredentialsFileStore::in_home(&link_dir).unwrap();
+        for err in [
+            parent_link_store.resolve_ref(&r, &empty_env).unwrap_err(),
+            parent_link_store.describe_ref(&r, &empty_env).unwrap_err(),
+            parent_link_store
+                .set_ref(&r, SecretValue::new("FAKE_PARENT_LINK".to_string()).unwrap())
+                .unwrap_err(),
+            parent_link_store.unset_ref(&r).unwrap_err(),
+        ] {
+            assert_eq!(err.code, CredentialsHostErrorCode::SymlinkRejected);
+        }
+        parent_link_store.close();
+    }
+
+    // 7. Writer lock contention times out cleanly for set_ref and unset_ref.
+    let locked_path = tmp.path().join("locked_refs.yaml");
+    write_owner_only_file(
+        &locked_path,
+        b"version: 1\nrefs:\n  TEST_SECRET_REF: \"FAKE_LOCKED_VAL\"\n",
+    );
+    let held_lock = harness_host_fs::acquire_file_lock(
+        &locked_path,
+        harness_host_fs::FileLockOptions::with_wait_ms(1_000),
+        "test-hold-lock",
+    )
+    .expect("acquire external lock");
+    let locked_store = CredentialsFileStore::new(&locked_path)
+        .unwrap()
+        .with_lock_wait_ms(30)
+        .unwrap();
+    assert_eq!(
+        locked_store
+            .set_ref(&r, SecretValue::new("FAKE_BLOCKED_VAL".to_string()).unwrap())
+            .unwrap_err()
+            .code,
+        CredentialsHostErrorCode::LockTimeout
+    );
+    assert_eq!(
+        locked_store.unset_ref(&r).unwrap_err().code,
+        CredentialsHostErrorCode::LockTimeout
+    );
+    held_lock.release();
+    locked_store.close();
+}
+
+#[test]
+fn refs_set_and_unset_suppress_watcher_self_writes() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = TempDir::new("refs-watch-self");
+    let store = CredentialsFileStore::in_home(tmp.path()).unwrap();
+    let r = credential_ref("WATCHED_REF_KEY").unwrap();
+    let (tx, rx) = mpsc::channel::<ShapeWatchEvent>();
+
+    let handle = store
+        .watch_shape(
+            ShapeWatchOptions {
+                poll_interval_ms: 15,
+                debounce_ms: 20,
+            },
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        )
+        .expect("start watcher");
+
+    // Self-writes via set_ref and unset_ref must be suppressed.
+    store
+        .set_ref(
+            &r,
+            SecretValue::new("FAKE_SELF_WRITE_SECRET_1234567890".to_string()).unwrap(),
+        )
+        .unwrap();
+    assert!(
+        rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "set_ref self-write must not trigger watcher Changed event"
+    );
+
+    store.unset_ref(&r).unwrap();
+    assert!(
+        rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "unset_ref self-write must not trigger watcher Changed event"
+    );
+
+    // External write with a secret ref still triggers Changed with redacted shape.
+    let ext_secret = "FAKE_EXTERNAL_WATCH_SECRET_ABCDEF123456";
+    let ext_doc = format!("version: 1\nrefs:\n  WATCHED_REF_KEY: \"{ext_secret}\"\n");
+    write_owner_only_file(store.path(), ext_doc.as_bytes());
+    let ev = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("external edit should notify watcher");
+    assert!(!format!("{ev:?}").contains(ext_secret));
+    match ev {
+        ShapeWatchEvent::Changed(doc) => {
+            assert_eq!(doc.refs[&r].value_len, ext_secret.len());
+            assert!(!doc.refs[&r].masked.contains(ext_secret));
+        }
+        other => panic!("expected Changed event, got {other:?}"),
     }
 
     handle.close();

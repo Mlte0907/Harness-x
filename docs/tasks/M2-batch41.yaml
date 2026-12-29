@@ -1,0 +1,47 @@
+# M2 第四十一批 credentials secret 值 (refs resolve/describe/set/unset)
+batch: M2-batch41
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch40 复审附件 harness-x-m2-batch40-review.md 本地未找到; 不编造附件内容, 按仓库 batch40.yaml 登记处置: 3 条 Advisory (invalidate 高频锁竞争/JSON 投影同步维护/嵌套 secret redact 覆盖) 均登记后续, 本批不冒充解决; AGENTS.md 状态行 batch40 待复审字样本批按已复审放行 (flash 档 APPROVE 0 Blocking/3 Advisory) 更正"
+  - "本批二选一: configEditor/profileContext 真实装配依赖 loader entries 活快照 + app-boot profile 目录/composeEntries + hmr runExclusive + reconcile 回滚全套活接线, 上游依赖过重, 延后; 选 credentials secret 值独立验收"
+remaining_after_batch:
+  - "configEditor/profileContext 真实 profile patch YAML 编辑与 loader 活快照/app-boot/config-reload 事件源、credentials records secret payload (api-key key/env 值、grant) 与完整 YAML AST 注释保留渲染、legacy 自动导入触发、session-search sqlite 依赖决策、sandbox/evaluator (等 Gemini 最高档) 延后"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 公开 API 输入不可 panic; checked 算术; 条目/字符串/值上限防 DoS; 生产零 unwrap/expect/panic (测试除外); close(self) 终态既有语义不回归"
+  - "零新第三方依赖; 扩展既有 crate harness-credentials-local-host (不新增 crate), forbid(unsafe_code) 保持, declared_caps()=[Cap::Fs] 不变; 依赖仅既有 workspace 内 crate"
+  - "secret 零回显: secret 值不进 Debug/Display/错误/日志/事件; SecretValue 包装类型 Debug 只报长度, 无 Display, 仅显式 expose_secret() 借出; Drop 时覆写缓冲 (best-effort); 测试断言 Debug/错误不含 secret 原文"
+  - "显式注入 path 与 env 回退表, 无 env/cwd/clock 默认读取; 写路径持既有 writer lock + 原子写 0600/目录 0700 + symlink 拒绝 + owner-only 校验, 与 write_shape 同纪律; watcher 自写抑制指纹同步"
+  - "既有公开 API 不回归 (1030 测试只增不减); 模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/credentials/credentials-local/src/index.ts (resolve/describe/set/unset 739-770, write 860-895, parseRefs 340-375, renderRef 及 maskCredential), upstream/dsh/packages/credentials/credentials/src/{index,types,api-key}.ts, upstream/blood-guide/, crates/harness-credentials-local-host/src/lib.rs 全文, crates/harness-credentials-local/src/document.rs, crates/harness-credentials/src/lib.rs, crates/harness-config/src/yaml_safe.rs (ConfigValue)"
+cards:
+  - card_id: M2-092
+    title: "credentials-local-host: refs secret 值 resolve/describe/set/unset (SecretValue 零回显 + 锁内 read-modify-write)"
+    upstream_group: "packages/credentials/credentials-local (refs secret 值; records secret payload 延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-credentials-local-host
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "SecretValue 新类型: from String 构造时校验非空且 <=MAX_CREDENTIAL_VALUE_BYTES (index.ts:760-765 空值拒绝 use unset); Debug 只输出长度不含原文; 无 Display/Serialize; expose_secret(&self)->&str 显式借出; len/is_empty; Drop 覆写字节缓冲; Clone 显式 (不派生 Debug)"
+      - "resolve_ref(&self, reference: &CredentialRef, env_fallback: &BTreeMap<String,String>) -> Result<Option<ResolvedSecret>, _>: 文件 refs 优先 source=File, 注入 env 表次之 source=Env, 均无 None (index.ts:739-747 file>env 投影, dotenv fallback 延后登记); ResolvedSecret{value: SecretValue, source} Debug 脱敏; 文件缺失=空 store 返回 env/None; 文档非法/权限过宽 fail-closed 结构化错误且不含 secret"
+      - "describe_ref(&self, reference, env_fallback) -> Result<CredentialInfo 投影, _>: 文件命中 configured=true/source=file/writable=true/masked=mask_credential (index.ts:749-758); env 命中 configured=true/source=env/writable=true 无 masked; 未配置 configured=false/writable=true; masked 不含完整 secret"
+      - "set_ref(&self, reference, value: SecretValue): 锁内 read-modify-write (index.ts:860-895): ensure 0700 父目录 + writer lock + symlink 拒绝 + 读现有文档校验 (非法文档拒绝覆写) + 仅改 refs[ref] 保留 records/ignored_keys/version 原样语义 + 原子写 0600 + watcher 自写抑制指纹; 空值在 SecretValue 构造期已拒绝; refs 条目数 <=MAX_REFS_ENTRIES"
+      - "unset_ref(&self, reference): 锁内删除 refs[ref]; 不存在时 no-op 成功且不写文件 (index.ts:882 existing undefined return); 删除后 refs 空则省略 refs 段或空段语义与上游一致并登记; 保留其余段"
+      - "渲染: 从解析后 ConfigValue 树渲染 YAML 子集 (version/refs/records/ignored 段), secret 标量一律双引号转义 (引号/反斜杠/控制字符/换行), 渲染后回读 parse 校验 round-trip 语义相等才落盘; 注释不保留登记 known_differences; 渲染字节 <=max_document_bytes 上限拒绝"
+      - "write_shape 覆盖保护不回归: 已有 refs secret 的文档仍拒绝 shape 覆写; load_shape 仍只报形状 (value_len/masked) 不泄 secret"
+      - "临时目录集成测试: set 后 resolve 文件命中且值相等、describe masked 不含原文、env 回退与文件优先、unset 后回退 env、unset 不存在 no-op、空值/超限拒绝、保留 records 与 ignored 段、非法文档拒绝覆写、权限 0600 校验、Debug/错误零回显断言、特殊字符 secret (引号/换行/unicode) round-trip"
+      - "cargo test --workspace 全绿 (基线 1030 只增不减), -D warnings 零警告; AGENTS.md 状态行同步; crates 数不变 73"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, sandbox-implementation, js-evaluator, env-or-cwd-defaults, profile-yaml-editing]
+known_differences:
+  - "同步 API + 显式 env 回退表注入替代 async 服务 + launch-environment/dotenv fallback 自动解析; dotenv/project-env/user-env 层延后"
+  - "YAML 渲染为解析树子集渲染, 不保留注释/锚点/键序 (BTreeMap 排序), 非上游 renderRef 行编辑; 完整 YAML AST 注释保留延后"
+  - "records secret payload (api-key key/env 值、grant JSON) 本批不做, 仅 refs; modifyRecord/deleteRecord 延后"
+  - "SecretValue Drop 覆写为 best-effort (编译器可能保留副本), 非密码学清零保证, 登记"
+review_record:
+  author: "agy 主写 (额度未耗尽); Muse 审核自跑验证"
+  status: "已完成, 待推送确认 (推送后回填 commit)"
+  claude_audit: "独立重跑 1038 全绿 (1030+8), 73 crates 不变, 零警告; 出处标注核实; 生产零 panic/unsafe (unwrap 仅测试); secret 零回显断言核实"
+  gemini_review: "gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox/evaluator 可降档): APPROVE 0 Blocking/4 Advisory (Drop 覆写 DCE/YAML 渲染边界/父目录 fsync/watcher 抑制粒度; 核实: black_box 已用、round-trip 失败显式报错、host-fs 原子写含目录 fsync、抑制为内容指纹非文件名, 均登记不阻塞)"
+  verification: "RUSTFLAGS=-D warnings cargo test --workspace 1038 passed/0 failed; 新增 secret.rs 1151 行, lib.rs +209/-45, error.rs +9/-4, 集成测试 +613/-28"
+  next_batch_suggestion: "configEditor/profile 真实装配 (loader/app-boot 活接线) 或 credentials records secret payload; sandbox/evaluator 仍等 Gemini 最高档; 不发 0.1.1"

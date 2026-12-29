@@ -1,15 +1,17 @@
-//! `harness-credentials-local-host` — Host-filesystem shape-only local
-//! credentials document store (`.credentials.yaml`) for HarnessX:
-//! [`CredentialsFileStore`], [`CredentialsShape`], `load_shape`, `write_shape`,
-//! `reset_aside`, `watch_shape` ([`ShapeWatchHandle`]), and consuming
-//! `close(self)`.
+//! `harness-credentials-local-host` — Host-filesystem local credentials
+//! document store (`.credentials.yaml`) for HarnessX:
+//! [`CredentialsFileStore`], [`CredentialsShape`], [`SecretValue`],
+//! [`ResolvedSecret`], `load_shape`, `write_shape`, `reset_aside`,
+//! `watch_shape` ([`ShapeWatchHandle`]), `resolve_ref`, `describe_ref`,
+//! `set_ref`, `unset_ref`, and consuming `close(self)`.
 //!
-//! This crate intentionally accepts and persists ONLY non-secret ambient
-//! `api-key` record shapes (`CredentialKey` sets). It never accepts secret
-//! values as inputs, never stores raw document text in structs, never echoes
-//! secrets or full paths into `Debug` or errors, and refuses to overwrite any
+//! `write_shape` intentionally accepts and persists ONLY non-secret ambient
+//! `api-key` record shapes (`CredentialKey` sets) and refuses to overwrite any
 //! existing document that contains `refs`, non-ambient records, or unknown
-//! top-level keys.
+//! top-level keys. `resolve_ref`/`describe_ref`/`set_ref`/`unset_ref` (in
+//! `secret.rs`) handle `refs` secret values through redacted [`SecretValue`]
+//! without ever caching raw document text in structs or echoing secrets or
+//! full paths into `Debug` or errors.
 //!
 //! # Provenance
 //! - **DSH baseline** (`dsh-v0.4.0-rc.1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`):
@@ -25,6 +27,9 @@
 //!     (watcher debounce/ready-reconcile/self-write suppression/last-good on
 //!     error/delete->empty/quiesce on close, projected to shape-only pure-`std`
 //!     polling in `watch.rs`)
+//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:739-770,860-895`
+//!     (`resolve`, `describe`, `set`, `unset`, writer-lock read-modify-write for
+//!     `refs` secret values, implemented in `secret.rs` under `M2-batch41` M2-092)
 //!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:803-945`
 //!     (writer lock `withFileLock` with `DOCUMENT_LOCK_WAIT_MS = 30_000` around
 //!     reconcile/inspect + render + atomic write `mode: 0o600`, `dirMode: 0o700`)
@@ -49,10 +54,12 @@
 //!   - `upstream/blood-guide/style.txt:36-46` & `traps.txt:19-28` (closed error
 //!     enum, Bar v2 stat-before-read + `take(max+1)` size cap, checked
 //!     arithmetic, redacted `Debug`/errors, zero panics on public APIs)
-//! - **Known differences** (`docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch37.yaml`, `docs/tasks/M2-batch38.yaml`):
-//!   - Shape-only subset: secret value read/write (`refs`, `grant` payloads,
-//!     key/env values), full comment-preserving YAML AST renderer, and
-//!     `launch-environment` resolution are deferred to later host batches.
+//! - **Known differences** (`docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch37.yaml`, `docs/tasks/M2-batch38.yaml`, `docs/tasks/M2-batch41.yaml`):
+//!   - `refs` secret values are supported via `resolve_ref`/`describe_ref`/
+//!     `set_ref`/`unset_ref` (`secret.rs`) with explicit `env_fallback` table
+//!     injection and parsed-tree YAML subset rendering (comments/anchors/key
+//!     order not preserved; dotenv fallback, `records` secret payload writes,
+//!     and full comment-preserving YAML AST rendering remain deferred).
 //!   - `watch_shape` uses pure-`std` bounded polling (`10..=60_000ms`) +
 //!     debounce (`0..=60_000ms`) with one-way SHA-256 content fingerprinting
 //!     instead of `chokidar` + raw text cache (zero new third-party deps, zero
@@ -75,6 +82,7 @@
 
 pub mod atomic;
 pub mod error;
+pub mod secret;
 pub mod watch;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -91,10 +99,11 @@ use std::os::unix::fs::PermissionsExt;
 use harness_caps::Cap;
 use harness_config::{parse_yaml_bounded, ConfigValue, YamlLimits};
 use harness_credentials::{CredentialKey, CredentialRecordShape};
+pub use harness_credentials::{CredentialInfo, MAX_CREDENTIAL_VALUE_BYTES};
 pub use harness_credentials_local::{
-    CredentialsDocumentIssue, ValidatedCredentialsDocument, CREDENTIALS_FILENAME,
-    DOCUMENT_LOCK_WAIT_MS, DOCUMENT_VERSION, MAX_DOCUMENT_BYTES, MAX_RECORDS_ENTRIES,
-    MAX_SPEC_PATH_BYTES,
+    CredentialsDocumentIssue, LocalCredentialSource, ValidatedCredentialsDocument,
+    CREDENTIALS_FILENAME, DOCUMENT_LOCK_WAIT_MS, DOCUMENT_VERSION, MAX_DOCUMENT_BYTES,
+    MAX_RECORDS_ENTRIES, MAX_REFS_ENTRIES, MAX_SPEC_PATH_BYTES,
 };
 #[cfg(unix)]
 use harness_credentials_local::{check_owner_only, PlatformKind};
@@ -109,6 +118,7 @@ use harness_types::{
 };
 
 pub use error::{CredentialsHostError, CredentialsHostErrorCode};
+pub use secret::{ResolvedSecret, SecretValue};
 pub use watch::{
     validate_watch_options, ShapeWatchCallback, ShapeWatchEvent, ShapeWatchHandle,
     ShapeWatchOptions, DEFAULT_WATCH_DEBOUNCE_MS, DEFAULT_WATCH_POLL_INTERVAL_MS,
@@ -323,6 +333,18 @@ impl CredentialsFileStore {
         &self.path
     }
 
+    pub(crate) fn max_document_bytes_value(&self) -> usize {
+        self.max_document_bytes
+    }
+
+    pub(crate) fn json_limits_value(&self) -> JsonLimits {
+        self.json_limits
+    }
+
+    pub(crate) fn lock_wait_ms_value(&self) -> u64 {
+        self.lock_wait_ms
+    }
+
     /// Load and validate the non-secret shape projection of the credentials
     /// document (`index.ts:88-107,174-266,901-917`).
     ///
@@ -408,7 +430,7 @@ impl CredentialsFileStore {
         guard.push(Arc::downgrade(baseline));
     }
 
-    fn notify_watchers_begin_self_write(&self, fp: ContentFingerprint) {
+    pub(crate) fn notify_watchers_begin_self_write(&self, fp: ContentFingerprint) {
         let mut guard = self
             .watcher_baselines
             .lock()
@@ -422,7 +444,7 @@ impl CredentialsFileStore {
         });
     }
 
-    fn notify_watchers_commit_self_write(&self, fp: ContentFingerprint) {
+    pub(crate) fn notify_watchers_commit_self_write(&self, fp: ContentFingerprint) {
         let mut guard = self
             .watcher_baselines
             .lock()
@@ -436,7 +458,7 @@ impl CredentialsFileStore {
         });
     }
 
-    fn notify_watchers_abort_self_write(&self) {
+    pub(crate) fn notify_watchers_abort_self_write(&self) {
         let mut guard = self
             .watcher_baselines
             .lock()
@@ -853,6 +875,21 @@ pub(crate) fn parse_and_validate_bytes(
     json_limits: JsonLimits,
     location: &'static str,
 ) -> Result<ValidatedCredentialsDocument, CredentialsHostError> {
+    let Some((_config, parsed)) =
+        parse_bytes_to_config_and_json(bytes, max_document_bytes, json_limits, location)?
+    else {
+        return Ok(ValidatedCredentialsDocument::empty());
+    };
+    validate_credentials_document(&parsed, None)
+        .map_err(|err| CredentialsHostError::from_local_err(err, location))
+}
+
+pub(crate) fn parse_bytes_to_config_and_json(
+    bytes: Vec<u8>,
+    max_document_bytes: usize,
+    json_limits: JsonLimits,
+    location: &'static str,
+) -> Result<Option<(ConfigValue, JsonValue)>, CredentialsHostError> {
     let text = String::from_utf8(bytes).map_err(|e| {
         CredentialsHostError::invalid_document(
             CredentialsDocumentIssue::Syntax {
@@ -864,25 +901,28 @@ pub(crate) fn parse_and_validate_bytes(
             location,
         )
     })?;
-
-    if text.trim().is_empty() {
-        return Ok(ValidatedCredentialsDocument::empty());
-    }
-
-    let parsed = parse_credentials_text(&text, max_document_bytes, json_limits, location)?;
-    validate_credentials_document(&parsed, None)
-        .map_err(|err| CredentialsHostError::from_local_err(err, location))
+    parse_text_to_config_and_json(&text, max_document_bytes, json_limits, location)
 }
 
-fn parse_credentials_text(
+pub(crate) fn parse_text_to_config_and_json(
     text: &str,
     max_document_bytes: usize,
     json_limits: JsonLimits,
     location: &'static str,
-) -> Result<JsonValue, CredentialsHostError> {
+) -> Result<Option<(ConfigValue, JsonValue)>, CredentialsHostError> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+
     let strict_limits = json_limits.with_strict_duplicate_keys(true);
     match parse_json_with_limits(text, strict_limits) {
-        Ok(json) => return Ok(json),
+        Ok(json) => {
+            if matches!(json, JsonValue::Null) {
+                return Ok(None);
+            }
+            let config = json_value_to_config(&json, json_limits, location)?;
+            return Ok(Some((config, json)));
+        }
         Err(err)
             if matches!(
                 err.kind,
@@ -916,7 +956,11 @@ fn parse_credentials_text(
             location,
         )
     })?;
-    config_value_to_json(config_val, json_limits, location)
+    if matches!(config_val, ConfigValue::Null) {
+        return Ok(None);
+    }
+    let json_val = config_value_to_json(&config_val, json_limits, location)?;
+    Ok(Some((config_val, json_val)))
 }
 
 fn validate_raw_path(path: &Path, location: &'static str) -> Result<(), CredentialsHostError> {
@@ -1085,7 +1129,7 @@ fn parse_yaml_real(raw: &str) -> f64 {
 }
 
 fn config_value_to_json(
-    value: ConfigValue,
+    value: &ConfigValue,
     limits: JsonLimits,
     location: &'static str,
 ) -> Result<JsonValue, CredentialsHostError> {
@@ -1094,7 +1138,7 @@ fn config_value_to_json(
 }
 
 fn config_value_to_json_inner(
-    value: ConfigValue,
+    value: &ConfigValue,
     depth: usize,
     nodes: &mut usize,
     limits: JsonLimits,
@@ -1129,15 +1173,15 @@ fn config_value_to_json_inner(
     }
     match value {
         ConfigValue::Null => Ok(JsonValue::Null),
-        ConfigValue::Bool(b) => Ok(JsonValue::Bool(b)),
-        ConfigValue::Int(n) => Ok(JsonValue::Int(n)),
-        ConfigValue::String(s) => Ok(JsonValue::String(s)),
+        ConfigValue::Bool(b) => Ok(JsonValue::Bool(*b)),
+        ConfigValue::Int(n) => Ok(JsonValue::Int(*n)),
+        ConfigValue::String(s) => Ok(JsonValue::String(s.clone())),
         // YAML non-finite floats (.inf/.nan) project to non-finite Float so
         // validate_credentials_document rejects them in typed positions
         // (version -> Version issue, refs value -> non-string entry) exactly
         // like upstream, while ignored top-level keys stay ignored. They are
         // never re-encoded: encode_json_with_options rejects NonFiniteFloat.
-        ConfigValue::Real(s) => Ok(JsonValue::Float(parse_yaml_real(&s))),
+        ConfigValue::Real(s) => Ok(JsonValue::Float(parse_yaml_real(s))),
         ConfigValue::Seq(items) => {
             let next_depth = depth.checked_add(1).ok_or_else(|| {
                 CredentialsHostError::new(
@@ -1188,9 +1232,129 @@ fn config_value_to_json_inner(
             for (k, v) in map {
                 let converted =
                     config_value_to_json_inner(v, next_depth, nodes, limits, location)?;
-                out.insert(k, converted);
+                out.insert(k.clone(), converted);
             }
             Ok(JsonValue::Object(out))
+        }
+    }
+}
+
+fn json_value_to_config(
+    value: &JsonValue,
+    limits: JsonLimits,
+    location: &'static str,
+) -> Result<ConfigValue, CredentialsHostError> {
+    let mut nodes: usize = 0;
+    json_value_to_config_inner(value, 0, &mut nodes, limits, location)
+}
+
+fn json_value_to_config_inner(
+    value: &JsonValue,
+    depth: usize,
+    nodes: &mut usize,
+    limits: JsonLimits,
+    location: &'static str,
+) -> Result<ConfigValue, CredentialsHostError> {
+    if depth > limits.max_depth {
+        return Err(CredentialsHostError::new(
+            CredentialsHostErrorCode::LimitExceeded,
+            format!("JSON nesting depth <= {}", limits.max_depth),
+            format!("depth={depth}"),
+            location,
+            "reduce nesting depth in credentials document",
+        ));
+    }
+    *nodes = nodes.checked_add(1).ok_or_else(|| {
+        CredentialsHostError::new(
+            CredentialsHostErrorCode::LimitExceeded,
+            format!("JSON node count <= {}", limits.max_nodes),
+            "nodes=overflow",
+            location,
+            "reduce complexity in credentials document",
+        )
+    })?;
+    if *nodes > limits.max_nodes {
+        return Err(CredentialsHostError::new(
+            CredentialsHostErrorCode::LimitExceeded,
+            format!("JSON node count <= {}", limits.max_nodes),
+            format!("nodes={}", *nodes),
+            location,
+            "reduce node count in credentials document",
+        ));
+    }
+    match value {
+        JsonValue::Null => Ok(ConfigValue::Null),
+        JsonValue::Bool(b) => Ok(ConfigValue::Bool(*b)),
+        JsonValue::Int(n) => Ok(ConfigValue::Int(*n)),
+        JsonValue::Float(f) => {
+            if !f.is_finite() {
+                return Err(CredentialsHostError::invalid_document(
+                    CredentialsDocumentIssue::Content,
+                    "finite JSON numbers in credentials document",
+                    "non_finite_float",
+                    location,
+                ));
+            }
+            let mut s = f.to_string();
+            if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                s.push_str(".0");
+            }
+            Ok(ConfigValue::Real(s))
+        }
+        JsonValue::String(s) => Ok(ConfigValue::String(s.clone())),
+        JsonValue::Array(items) => {
+            let next_depth = depth.checked_add(1).ok_or_else(|| {
+                CredentialsHostError::new(
+                    CredentialsHostErrorCode::LimitExceeded,
+                    format!("JSON nesting depth <= {}", limits.max_depth),
+                    "depth=overflow",
+                    location,
+                    "reduce nesting depth in credentials document",
+                )
+            })?;
+            if next_depth > limits.max_depth {
+                return Err(CredentialsHostError::new(
+                    CredentialsHostErrorCode::LimitExceeded,
+                    format!("JSON nesting depth <= {}", limits.max_depth),
+                    format!("depth={next_depth}"),
+                    location,
+                    "reduce nesting depth in credentials document",
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(json_value_to_config_inner(
+                    item, next_depth, nodes, limits, location,
+                )?);
+            }
+            Ok(ConfigValue::Seq(out))
+        }
+        JsonValue::Object(map) => {
+            let next_depth = depth.checked_add(1).ok_or_else(|| {
+                CredentialsHostError::new(
+                    CredentialsHostErrorCode::LimitExceeded,
+                    format!("JSON nesting depth <= {}", limits.max_depth),
+                    "depth=overflow",
+                    location,
+                    "reduce nesting depth in credentials document",
+                )
+            })?;
+            if next_depth > limits.max_depth {
+                return Err(CredentialsHostError::new(
+                    CredentialsHostErrorCode::LimitExceeded,
+                    format!("JSON nesting depth <= {}", limits.max_depth),
+                    format!("depth={next_depth}"),
+                    location,
+                    "reduce nesting depth in credentials document",
+                ));
+            }
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                let converted =
+                    json_value_to_config_inner(v, next_depth, nodes, limits, location)?;
+                out.insert(k.clone(), converted);
+            }
+            Ok(ConfigValue::Map(out))
         }
     }
 }
