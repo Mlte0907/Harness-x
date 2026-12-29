@@ -1,20 +1,25 @@
 //! `harness-credentials-local-host` — Host-filesystem local credentials
-//! document store (`.credentials.yaml`) for HarnessX:
+//! document store (`.credentials.yaml`) and Cordis service for HarnessX:
 //! [`CredentialsFileStore`], [`CredentialsShape`], [`SecretValue`],
-//! [`ResolvedSecret`], [`CredentialRecord`], `load_shape`, `write_shape`,
-//! `reset_aside`, `watch_shape` ([`ShapeWatchHandle`]), `resolve_ref`,
-//! `describe_ref`, `set_ref`, `unset_ref`, `read_record`, `describe_record`,
-//! `list_records`, `modify_record`, `delete_record`, and consuming `close(self)`.
+//! [`ResolvedSecret`], [`CredentialRecord`], [`CredentialsService`],
+//! [`ReferenceUpdatedEvent`], [`RecordUpdatedEvent`], [`ListenerGuard`],
+//! `load_shape`, `write_shape`, `reset_aside`, `watch_shape`
+//! ([`ShapeWatchHandle`]), `resolve_ref`, `describe_ref`, `set_ref`,
+//! `unset_ref`, `read_record`, `describe_record`, `list_records`,
+//! `modify_record`, `delete_record`, and consuming `close(self)`.
 //!
 //! `write_shape` intentionally accepts and persists ONLY non-secret ambient
 //! `api-key` record shapes (`CredentialKey` sets) and refuses to overwrite any
 //! existing document that contains `refs`, non-ambient records, or unknown
 //! top-level keys. `resolve_ref`/`describe_ref`/`set_ref`/`unset_ref` (in
-//! `secret.rs`) handle `refs` secret values and `read_record`/`describe_record`/
+//! `secret.rs`) handle `refs` secret values, `read_record`/`describe_record`/
 //! `list_records`/`modify_record`/`delete_record` (in `records.rs`) handle
-//! `records` secret payloads through redacted [`SecretValue`] / [`CredentialRecord`]
-//! without ever caching raw document text in structs or echoing secrets or
-//! full paths into `Debug` or errors.
+//! `records` secret payloads, and [`CredentialsService`] (in `service.rs`)
+//! wires Cordis `Service` / `FnPlugin` assembly, `credentials/reference-updated`
+//! and `credentials/record-updated` contained event fan-out, pre-write disk
+//! reconcile, and watcher external-edit diffing using per-entry one-way SHA-256
+//! fingerprints without ever caching raw document text or secret plaintext or
+//! echoing secrets or full paths into `Debug` or errors.
 //!
 //! # Provenance
 //! - **DSH baseline** (`dsh-v0.4.0-rc.1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`):
@@ -40,6 +45,13 @@
 //!     `assertJsonValue`/`renderRecord`, `readRecord`/`describeRecord`/
 //!     `listRecords`/`modifyRecord`/`deleteRecord`, implemented in `records.rs`
 //!     under `M2-batch42` M2-093)
+//!   - `upstream/dsh/packages/credentials/credentials/src/types.ts:77-101`,
+//!     `upstream/dsh/packages/credentials/credentials/src/index.ts:150-154,196-341`,
+//!     & `upstream/dsh/packages/credentials/credentials-local/src/index.ts:606-618,632-740,760-895,950-1031`
+//!     (`credentials/reference-updated`, `credentials/record-updated`,
+//!     `CredentialProvider`, contained `fanOut`, `sameJsonValue`,
+//!     `LocalCredentialProvider`, `reconcileFromDisk`/`changedRefs`/`changedRecords`,
+//!     implemented in `service.rs` under `M2-batch43` M2-094)
 //!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:803-945`
 //!     (writer lock `withFileLock` with `DOCUMENT_LOCK_WAIT_MS = 30_000` around
 //!     reconcile/inspect + render + atomic write `mode: 0o600`, `dirMode: 0o700`)
@@ -64,12 +76,20 @@
 //!   - `upstream/blood-guide/style.txt:36-46` & `traps.txt:19-28` (closed error
 //!     enum, Bar v2 stat-before-read + `take(max+1)` size cap, checked
 //!     arithmetic, redacted `Debug`/errors, zero panics on public APIs)
-//! - **Known differences** (`docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch37.yaml`, `docs/tasks/M2-batch38.yaml`, `docs/tasks/M2-batch41.yaml`, `docs/tasks/M2-batch42.yaml`):
-//!   - `refs` secret values (`secret.rs`) and `records` secret payloads
-//!     (`records.rs`) use synchronous APIs with explicit `env_fallback` table
-//!     injection and parsed-tree YAML subset rendering (comments/anchors/key
-//!     order not preserved; dotenv fallback, `credentials/record-updated` event
-//!     fan-out, and full comment-preserving YAML AST rendering remain deferred).
+//! - **Known differences** (`docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch37.yaml`, `docs/tasks/M2-batch38.yaml`, `docs/tasks/M2-batch41.yaml`, `docs/tasks/M2-batch42.yaml`, `docs/tasks/M2-batch43.yaml`):
+//!   - `refs` secret values (`secret.rs`), `records` secret payloads
+//!     (`records.rs`), and [`CredentialsService`] (`service.rs`) use synchronous
+//!     APIs with explicit `env_fallback` table injection and parsed-tree YAML
+//!     subset rendering (comments/anchors/key order not preserved; dotenv
+//!     fallback, legacy flat-layout auto-migration, and full comment-preserving
+//!     YAML AST rendering remain deferred).
+//!   - [`CredentialsService`] retains per-entry one-way SHA-256 fingerprints
+//!     (not plaintext Maps), delegates reads fresh to `CredentialsFileStore`
+//!     and fails closed with `ServiceClosed` after `shutdown()`, orders external
+//!     diff events deterministically in `BTree` key order (`refs` before
+//!     `records`), rejects duplicate `start_watch` with `WatchAlreadyActive`,
+//!     and runs Cordis `ctx.emit` synchronously with contained error/panic
+//!     isolation.
 //!   - `watch_shape` uses pure-`std` bounded polling (`10..=60_000ms`) +
 //!     debounce (`0..=60_000ms`) with one-way SHA-256 content fingerprinting
 //!     instead of `chokidar` + raw text cache (zero new third-party deps, zero
@@ -94,6 +114,7 @@ pub mod atomic;
 pub mod error;
 pub mod records;
 pub mod secret;
+pub mod service;
 pub mod watch;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -134,6 +155,10 @@ use harness_types::{
 pub use error::{CredentialsHostError, CredentialsHostErrorCode};
 pub use records::CredentialRecord;
 pub use secret::{ResolvedSecret, SecretValue};
+pub use service::{
+    CredentialsService, ListenerGuard, RecordUpdatedEvent, ReferenceUpdatedEvent,
+    CREDENTIALS_SERVICE_NAME, MAX_EVENT_LISTENERS, RECORD_UPDATED_EVENT, REFERENCE_UPDATED_EVENT,
+};
 pub use watch::{
     validate_watch_options, ShapeWatchCallback, ShapeWatchEvent, ShapeWatchHandle,
     ShapeWatchOptions, DEFAULT_WATCH_DEBOUNCE_MS, DEFAULT_WATCH_POLL_INTERVAL_MS,

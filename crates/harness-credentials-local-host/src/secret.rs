@@ -298,6 +298,14 @@ impl CredentialsFileStore {
         reference: &CredentialRef,
         value: SecretValue,
     ) -> Result<(), CredentialsHostError> {
+        self.set_ref_checked(reference, value).map(|_| ())
+    }
+
+    pub(crate) fn set_ref_checked(
+        &self,
+        reference: &CredentialRef,
+        value: SecretValue,
+    ) -> Result<ContentFingerprint, CredentialsHostError> {
         let location =
             "harness-credentials-local-host::CredentialsFileStore::set_ref (credentials-local/src/index.ts:760-765,860-895)";
         let parent = self.path().parent().ok_or_else(|| {
@@ -320,7 +328,7 @@ impl CredentialsFileStore {
         )
         .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?;
 
-        let result = (|| -> Result<(), CredentialsHostError> {
+        let result = (|| -> Result<ContentFingerprint, CredentialsHostError> {
             let mut root = self
                 .read_validated_config_tree(location)?
                 .unwrap_or_default();
@@ -395,6 +403,13 @@ impl CredentialsFileStore {
     ///   `document.deleteIn(['refs', ref])`) while preserving `records`,
     ///   `ignored_keys`, and `version: 1`.
     pub fn unset_ref(&self, reference: &CredentialRef) -> Result<(), CredentialsHostError> {
+        self.unset_ref_checked(reference).map(|_| ())
+    }
+
+    pub(crate) fn unset_ref_checked(
+        &self,
+        reference: &CredentialRef,
+    ) -> Result<Option<ContentFingerprint>, CredentialsHostError> {
         let location =
             "harness-credentials-local-host::CredentialsFileStore::unset_ref (credentials-local/src/index.ts:767-769,860-895)";
         let parent = self.path().parent().ok_or_else(|| {
@@ -412,7 +427,7 @@ impl CredentialsFileStore {
 
         match fs::symlink_metadata(parent) {
             Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 return Err(CredentialsHostError::from_io(
                     "lstat credentials parent directory",
@@ -430,13 +445,13 @@ impl CredentialsFileStore {
         )
         .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?;
 
-        let result = (|| -> Result<(), CredentialsHostError> {
+        let result = (|| -> Result<Option<ContentFingerprint>, CredentialsHostError> {
             let Some(mut root) = self.read_validated_config_tree(location)? else {
-                return Ok(());
+                return Ok(None);
             };
 
             let mut refs_map = match root.remove("refs") {
-                None | Some(ConfigValue::Null) => return Ok(()),
+                None | Some(ConfigValue::Null) => return Ok(None),
                 Some(ConfigValue::Map(map)) => map,
                 Some(_) => {
                     return Err(CredentialsHostError::invalid_document(
@@ -449,13 +464,14 @@ impl CredentialsFileStore {
             };
 
             if refs_map.remove(reference.as_str()).is_none() {
-                return Ok(());
+                return Ok(None);
             }
 
             root.insert("version".to_string(), ConfigValue::Int(DOCUMENT_VERSION));
             root.insert("refs".to_string(), ConfigValue::Map(refs_map));
 
-            self.render_verify_and_commit(&root, parent, location)
+            let fp = self.render_verify_and_commit(&root, parent, location)?;
+            Ok(Some(fp))
         })();
         lock.release();
         result
@@ -500,7 +516,7 @@ impl CredentialsFileStore {
         root: &BTreeMap<String, ConfigValue>,
         parent: &std::path::Path,
         location: &'static str,
-    ) -> Result<(), CredentialsHostError> {
+    ) -> Result<ContentFingerprint, CredentialsHostError> {
         let max_bytes = self.max_document_bytes_value();
         let limits = self.json_limits_value();
         let rendered = render_yaml_document(root, limits.max_depth, max_bytes, location)?;
@@ -551,7 +567,7 @@ impl CredentialsFileStore {
         match write_res {
             Ok(()) => {
                 self.notify_watchers_commit_self_write(rendered_fp);
-                Ok(())
+                Ok(rendered_fp)
             }
             Err(e) => {
                 self.notify_watchers_abort_self_write();

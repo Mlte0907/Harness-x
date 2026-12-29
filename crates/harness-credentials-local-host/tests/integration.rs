@@ -7,11 +7,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use harness_caps::Cap;
+use harness_caps::{Cap, CapabilityGate, Grant, HostCaps, SimHost};
 use harness_config::{parse_yaml_bounded, ConfigValue, YamlLimits};
+use harness_cordis::{Context, Event, Plugin, Service};
 use harness_credentials::{
-    credential_key, credential_ref, parse_credential_key, CredentialRecordEntry,
-    CredentialRecordInfo, CredentialRecordKind, CredentialRecordShape,
+    credential_key, credential_ref, parse_credential_key, CredentialKey, CredentialRecordEntry,
+    CredentialRecordInfo, CredentialRecordKind, CredentialRecordShape, CredentialRef,
 };
 use harness_credentials_local::{
     CredentialsDocumentIssue, DocumentSection, LocalCredentialSource, ValidatedCredentialsDocument,
@@ -20,12 +21,14 @@ use harness_credentials_local::{
 };
 use harness_credentials_local_host::{
     declared_caps, CredentialRecord, CredentialsFileStore, CredentialsHostError,
-    CredentialsHostErrorCode, CredentialsShape, ResolvedSecret, SecretValue, ShapeWatchEvent,
-    ShapeWatchOptions, DEFAULT_GRANT_JSON_LIMITS, FILE_LOCK_TIMEOUT_CODE,
-    MAX_CREDENTIAL_VALUE_BYTES, MAX_LOCK_WAIT_MS, MAX_RECORD_ENV_ENTRIES, MAX_WATCH_DEBOUNCE_MS,
-    MAX_WATCH_POLL_INTERVAL_MS, MIN_WATCH_POLL_INTERVAL_MS,
+    CredentialsHostErrorCode, CredentialsService, CredentialsShape, ListenerGuard,
+    RecordUpdatedEvent, ReferenceUpdatedEvent, ResolvedSecret, SecretValue, ShapeWatchEvent,
+    ShapeWatchOptions, CREDENTIALS_SERVICE_NAME, DEFAULT_GRANT_JSON_LIMITS,
+    FILE_LOCK_TIMEOUT_CODE, MAX_CREDENTIAL_VALUE_BYTES, MAX_EVENT_LISTENERS, MAX_LOCK_WAIT_MS,
+    MAX_RECORD_ENV_ENTRIES, MAX_WATCH_DEBOUNCE_MS, MAX_WATCH_POLL_INTERVAL_MS,
+    MIN_WATCH_POLL_INTERVAL_MS, RECORD_UPDATED_EVENT, REFERENCE_UPDATED_EVENT,
 };
-use harness_types::{ErrorCode, JsonLimits, JsonValue};
+use harness_types::{ErrorCode, HarnessError, JsonLimits, JsonValue};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1215,6 +1218,943 @@ fn watcher_isolates_callback_panic_and_continues_observing() {
 
     handle.close();
     store.close();
+}
+
+// =============================================================================
+// M2-batch43 (M2-094): CredentialsService events, reconcile, watcher diff, Cordis
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ObservedEvent {
+    Ref(CredentialRef),
+    Record(CredentialKey),
+}
+
+#[test]
+fn service_load_initial_missing_valid_invalid_perms_symlink_and_debug_redaction() {
+    let tmp = TempDir::new("svc-load-initial");
+    let ref_sentinel = "FAKE_SVC_INIT_REF_SECRET_991122";
+    let key_sentinel = "FAKE_SVC_INIT_APIKEY_SECRET_334455";
+    let grant_sentinel = "FAKE_SVC_INIT_GRANT_SECRET_667788";
+    let env_sentinel = "FAKE_SVC_INIT_ENV_SECRET_009988";
+
+    // 1. Missing file -> Ok empty snapshot; env_fallback resolves via Env layer.
+    let missing_path = tmp.path().join("absent").join(CREDENTIALS_FILENAME);
+    let mut env_fb = BTreeMap::new();
+    env_fb.insert("ENV_ONLY_KEY".to_string(), env_sentinel.to_string());
+    let store_missing = CredentialsFileStore::new(&missing_path).unwrap();
+    let svc_empty = CredentialsService::new(store_missing, env_fb.clone()).unwrap();
+    assert_eq!(svc_empty.path(), missing_path.as_path());
+    assert!(!svc_empty.is_closed());
+    assert!(svc_empty.check());
+    assert_eq!(svc_empty.list_records().unwrap(), vec![]);
+    let resolved_env = svc_empty
+        .resolve_ref(&credential_ref("ENV_ONLY_KEY").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved_env.source, LocalCredentialSource::Env);
+    assert_eq!(resolved_env.value.expose_secret(), env_sentinel);
+    let desc_env = svc_empty
+        .describe_ref(&credential_ref("ENV_ONLY_KEY").unwrap())
+        .unwrap();
+    assert!(desc_env.configured);
+    assert_eq!(desc_env.source.as_deref(), Some("env"));
+    assert_eq!(desc_env.masked, None);
+    let empty_dbg = format!("{svc_empty:?}");
+    assert!(!empty_dbg.contains(env_sentinel));
+    assert!(!empty_dbg.contains(&missing_path.to_string_lossy().to_string()));
+    assert!(empty_dbg.contains("refs_count: 0"));
+    assert!(empty_dbg.contains("closed: false"));
+    svc_empty.close();
+
+    // 2. Populated valid file -> Ok initial snapshot, provider delegation intact, Debug redacted.
+    let valid_path = tmp.path().join("valid.yaml");
+    let valid_yaml = format!(
+        "version: 1\nrefs:\n  FILE_REF: \"{ref_sentinel}\"\nrecords:\n  llm-pi-ai/main:\n    kind: api-key\n    key: \"{key_sentinel}\"\n  llm-pi-ai/oauth:\n    kind: grant\n    payload:\n      token: \"{grant_sentinel}\"\n      count: 1\n"
+    );
+    write_owner_only_file(&valid_path, valid_yaml.as_bytes());
+    let svc_valid =
+        CredentialsService::new(CredentialsFileStore::new(&valid_path).unwrap(), env_fb.clone())
+            .unwrap();
+    let f_ref = credential_ref("FILE_REF").unwrap();
+    let k_main = credential_key("llm-pi-ai", "main").unwrap();
+    let k_oauth = credential_key("llm-pi-ai", "oauth").unwrap();
+    assert_eq!(
+        svc_valid
+            .resolve_ref(&f_ref)
+            .unwrap()
+            .unwrap()
+            .value
+            .expose_secret(),
+        ref_sentinel
+    );
+    assert!(svc_valid.describe_ref(&f_ref).unwrap().masked.is_some());
+    assert_eq!(
+        svc_valid.describe_record(&k_main).unwrap(),
+        CredentialRecordInfo {
+            configured: true,
+            kind: Some(CredentialRecordKind::ApiKey),
+            writable: true,
+        }
+    );
+    assert_eq!(
+        svc_valid.list_records().unwrap(),
+        vec![
+            CredentialRecordEntry {
+                key: k_main.clone(),
+                kind: CredentialRecordKind::ApiKey,
+            },
+            CredentialRecordEntry {
+                key: k_oauth.clone(),
+                kind: CredentialRecordKind::Grant,
+            },
+        ]
+    );
+    assert!(svc_valid.read_record(&k_oauth).unwrap().is_some());
+    let valid_dbg = format!("{svc_valid:?}");
+    for secret in [ref_sentinel, key_sentinel, grant_sentinel, env_sentinel] {
+        assert!(!valid_dbg.contains(secret));
+    }
+    assert!(!valid_dbg.contains(&valid_path.to_string_lossy().to_string()));
+    assert!(valid_dbg.contains("refs_count: 1"));
+    assert!(valid_dbg.contains("records_count: 2"));
+    svc_valid.close();
+
+    // 3. Invalid YAML fails closed at construction without leaking secret or path.
+    let bad_path = tmp.path().join("bad_init.yaml");
+    let bad_body = format!("version: 1\nrefs:\n  BAD_REF: \"{ref_sentinel}\"\n  broken: [unterminated\n");
+    write_owner_only_file(&bad_path, bad_body.as_bytes());
+    let err = CredentialsService::new(CredentialsFileStore::new(&bad_path).unwrap(), BTreeMap::new())
+        .unwrap_err();
+    assert_eq!(err.code, CredentialsHostErrorCode::DocumentInvalid);
+    assert!(!format!("{err:?}").contains(ref_sentinel));
+    assert!(!err.to_string().contains(ref_sentinel));
+    assert!(!err.to_string().contains("bad_init.yaml"));
+
+    // 4. Unix loose permissions (0644) and symlinks fail closed at construction.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let loose_path = tmp.path().join("loose_init.yaml");
+        fs::write(&loose_path, valid_yaml.as_bytes()).unwrap();
+        fs::set_permissions(&loose_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let perm_err = CredentialsService::new(
+            CredentialsFileStore::new(&loose_path).unwrap(),
+            BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(perm_err.code, CredentialsHostErrorCode::InsecureFilePermissions);
+        assert!(!format!("{perm_err:?}").contains(ref_sentinel));
+        assert!(!perm_err.to_string().contains("loose_init.yaml"));
+
+        let link_path = tmp.path().join("link_init.yaml");
+        symlink(&valid_path, &link_path).unwrap();
+        let link_err = CredentialsService::new(
+            CredentialsFileStore::new(&link_path).unwrap(),
+            BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(link_err.code, CredentialsHostErrorCode::SymlinkRejected);
+    }
+}
+
+#[test]
+fn service_write_fanout_exact_once_same_value_noop_mutate_none_error_panic_and_disjoint_spaces() {
+    use std::sync::{Arc, Mutex};
+
+    let tmp = TempDir::new("svc-write-fanout");
+    let path = tmp.path().join(CREDENTIALS_FILENAME);
+    let store = CredentialsFileStore::new(&path)
+        .unwrap()
+        .with_lock_wait_ms(40)
+        .unwrap();
+    let svc = Arc::new(CredentialsService::new(store, BTreeMap::new()).unwrap());
+
+    let events: Arc<Mutex<Vec<ObservedEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_ref = Arc::clone(&events);
+    let svc_in_listener = Arc::clone(&svc);
+    let observed_fresh_in_listener = Arc::new(Mutex::new(Vec::<String>::new()));
+    let obs_fresh = Arc::clone(&observed_fresh_in_listener);
+
+    let g_ref = svc
+        .on_reference_updated(move |r| {
+            ev_ref.lock().unwrap().push(ObservedEvent::Ref(r.clone()));
+            // Snapshot and disk are already updated before fan-out runs.
+            let val = svc_in_listener
+                .resolve_ref(r)
+                .unwrap()
+                .map(|s| s.value.expose_secret().to_string())
+                .unwrap_or_else(|| "<none>".to_string());
+            obs_fresh.lock().unwrap().push(val);
+        })
+        .unwrap();
+
+    let ev_rec = Arc::clone(&events);
+    let g_rec = svc
+        .on_record_updated(move |k| {
+            ev_rec.lock().unwrap().push(ObservedEvent::Record(k.clone()));
+        })
+        .unwrap();
+
+    let r1 = credential_ref("API_TOKEN_A").unwrap();
+    let r_absent = credential_ref("NEVER_SET_REF").unwrap();
+    let k1 = credential_key("llm-pi-ai", "route-a").unwrap();
+    let k_absent = credential_key("llm-pi-ai", "never-set").unwrap();
+    let sentinel = "FAKE_FANOUT_SENTINEL_SECRET_774411";
+
+    // 1. set_ref emits reference-updated once; listener sees committed value.
+    svc.set_ref(&r1, SecretValue::new(sentinel.to_string()).unwrap())
+        .unwrap();
+    assert_eq!(*events.lock().unwrap(), vec![ObservedEvent::Ref(r1.clone())]);
+    assert_eq!(*observed_fresh_in_listener.lock().unwrap(), vec![sentinel]);
+
+    // 2. Same-value set_ref still commits and emits once (no equality suppression).
+    events.lock().unwrap().clear();
+    svc.set_ref(&r1, SecretValue::new(sentinel.to_string()).unwrap())
+        .unwrap();
+    assert_eq!(*events.lock().unwrap(), vec![ObservedEvent::Ref(r1.clone())]);
+
+    // 3. unset_ref on absent ref is no-op -> zero events.
+    events.lock().unwrap().clear();
+    svc.unset_ref(&r_absent).unwrap();
+    assert!(events.lock().unwrap().is_empty());
+
+    // 4. unset_ref on present ref emits once; repeating is absent no-op -> zero events.
+    svc.unset_ref(&r1).unwrap();
+    assert_eq!(*events.lock().unwrap(), vec![ObservedEvent::Ref(r1.clone())]);
+    events.lock().unwrap().clear();
+    svc.unset_ref(&r1).unwrap();
+    assert!(events.lock().unwrap().is_empty());
+
+    // 5. modify_record returning Some emits record-updated once (never reference-updated).
+    let rec_val =
+        CredentialRecord::api_key(Some(SecretValue::new(sentinel.to_string()).unwrap()), None)
+            .unwrap();
+    let rec_clone = rec_val.clone();
+    svc.modify_record(&k1, move |_| Ok(Some(rec_clone))).unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![ObservedEvent::Record(k1.clone())]
+    );
+
+    // 6. Same-value modify_record returning Some still emits once.
+    events.lock().unwrap().clear();
+    let rec_clone2 = rec_val.clone();
+    svc.modify_record(&k1, move |cur| {
+        assert_eq!(cur, Some(rec_val));
+        Ok(Some(rec_clone2))
+    })
+    .unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![ObservedEvent::Record(k1.clone())]
+    );
+
+    // 7. modify_record mutate -> Ok(None), Err, invalid record, and panic all emit ZERO.
+    events.lock().unwrap().clear();
+    let kept = svc.modify_record(&k1, |_| Ok(None)).unwrap();
+    assert!(kept.is_some());
+    assert!(events.lock().unwrap().is_empty());
+
+    let custom_err = svc
+        .modify_record(&k1, |_| {
+            Err(CredentialsHostError::new(
+                CredentialsHostErrorCode::DocumentInvalid,
+                "valid",
+                "caller_rejected",
+                "test",
+                "none",
+            ))
+        })
+        .unwrap_err();
+    assert_eq!(custom_err.code, CredentialsHostErrorCode::DocumentInvalid);
+    assert!(events.lock().unwrap().is_empty());
+
+    let bad_grant_err = svc
+        .modify_record(&k1, |_| {
+            Ok(Some(CredentialRecord::Grant {
+                payload: JsonValue::Float(f64::NAN),
+            }))
+        })
+        .unwrap_err();
+    assert_eq!(bad_grant_err.code, CredentialsHostErrorCode::DocumentInvalid);
+    assert!(events.lock().unwrap().is_empty());
+
+    let panic_err = svc
+        .modify_record(&k1, |_| -> Result<Option<CredentialRecord>, CredentialsHostError> {
+            panic!("mutator boom with {sentinel}");
+        })
+        .unwrap_err();
+    assert_eq!(panic_err.code, CredentialsHostErrorCode::MutatorPanicked);
+    assert!(!format!("{panic_err:?}").contains(sentinel));
+    assert!(!panic_err.to_string().contains(sentinel));
+    assert!(events.lock().unwrap().is_empty());
+
+    // 8. Lock contention failure emits ZERO events.
+    let held_lock = harness_host_fs::acquire_file_lock(
+        &path,
+        harness_host_fs::FileLockOptions::with_wait_ms(1_000),
+        "test-svc-lock",
+    )
+    .unwrap();
+    assert_eq!(
+        svc.set_ref(&r1, SecretValue::new(sentinel.to_string()).unwrap())
+            .unwrap_err()
+            .code,
+        CredentialsHostErrorCode::LockTimeout
+    );
+    assert_eq!(
+        svc.delete_record(&k1).unwrap_err().code,
+        CredentialsHostErrorCode::LockTimeout
+    );
+    assert!(events.lock().unwrap().is_empty());
+    held_lock.release();
+
+    // 9. delete_record absent no-op emits ZERO; present emits ONCE; repeat emits ZERO.
+    svc.delete_record(&k_absent).unwrap();
+    assert!(events.lock().unwrap().is_empty());
+    svc.delete_record(&k1).unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![ObservedEvent::Record(k1.clone())]
+    );
+    events.lock().unwrap().clear();
+    svc.delete_record(&k1).unwrap();
+    assert!(events.lock().unwrap().is_empty());
+
+    // Sentinel secret never leaked in event payloads or service/guard Debug.
+    let guard_dbg = format!("{g_ref:?} {g_rec:?} {svc:?}");
+    assert!(!guard_dbg.contains(sentinel));
+    assert!(!format!("{r1:?} {k1:?}").contains(sentinel));
+
+    g_ref.dispose();
+    g_rec.dispose();
+    svc.shutdown();
+}
+
+#[test]
+fn service_listener_guards_dos_limit_panic_isolation_and_cordis_contained_emit() {
+    use std::sync::{Arc, Mutex};
+
+    let tmp = TempDir::new("svc-listener-isolation");
+    let svc = CredentialsService::new(
+        CredentialsFileStore::in_home(tmp.path()).unwrap(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+
+    let ctx = Context::root();
+    svc.bind_context(ctx.clone()).unwrap();
+
+    let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let panic_sentinel = "FAKE_LISTENER_PANIC_SENTINEL_123321";
+
+    // Service ref listener #1 panics; listener #2 must still run.
+    let _g_ref_panic = svc
+        .on_reference_updated(move |_| {
+            panic!("ref listener panic {panic_sentinel}");
+        })
+        .unwrap();
+    let log_r2 = Arc::clone(&log);
+    let g_ref_ok = svc
+        .on_reference_updated(move |r| {
+            log_r2.lock().unwrap().push(format!("svc-ref:{}", r.as_str()));
+        })
+        .unwrap();
+
+    // Service record listener #1 panics; listener #2 must still run.
+    let _g_rec_panic = svc
+        .on_record_updated(move |_| {
+            panic!("rec listener panic {panic_sentinel}");
+        })
+        .unwrap();
+    let log_k2 = Arc::clone(&log);
+    let g_rec_ok = svc
+        .on_record_updated(move |k| {
+            log_k2.lock().unwrap().push(format!("svc-rec:{}", k.as_str()));
+        })
+        .unwrap();
+
+    // Cordis ctx.on_emit: listener #1 returns Err (contained), listener #2 still runs!
+    let _c_ref_err = ctx
+        .on_emit::<ReferenceUpdatedEvent>(|_| {
+            Err(HarnessError::new(
+                ErrorCode::EffectFailed,
+                "ok",
+                "cordis_ref_listener_err",
+                "test",
+                "ignore",
+            ))
+        })
+        .unwrap();
+    let log_cr2 = Arc::clone(&log);
+    let _c_ref_ok = ctx
+        .on_emit::<ReferenceUpdatedEvent>(move |r| {
+            log_cr2
+                .lock()
+                .unwrap()
+                .push(format!("cordis-ref:{}", r.as_str()));
+            Ok(())
+        })
+        .unwrap();
+
+    let _c_rec_err = ctx
+        .on_emit::<RecordUpdatedEvent>(|_| {
+            Err(HarnessError::new(
+                ErrorCode::EffectFailed,
+                "ok",
+                "cordis_rec_listener_err",
+                "test",
+                "ignore",
+            ))
+        })
+        .unwrap();
+    let log_ck2 = Arc::clone(&log);
+    let _c_rec_ok = ctx
+        .on_emit::<RecordUpdatedEvent>(move |k| {
+            log_ck2
+                .lock()
+                .unwrap()
+                .push(format!("cordis-rec:{}", k.as_str()));
+            Ok(())
+        })
+        .unwrap();
+
+    let r = credential_ref("ISOLATED_REF").unwrap();
+    let k = credential_key("llm-pi-ai", "isolated").unwrap();
+    let secret = "FAKE_ISOLATION_SECRET_554433";
+
+    // Both writes MUST succeed despite panics and Cordis listener Errs.
+    svc.set_ref(&r, SecretValue::new(secret.to_string()).unwrap())
+        .unwrap();
+    svc.modify_record(&k, |_| Ok(Some(CredentialRecord::api_key(None, None).unwrap())))
+        .unwrap();
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "svc-ref:ISOLATED_REF".to_string(),
+            "cordis-ref:ISOLATED_REF".to_string(),
+            "svc-rec:llm-pi-ai/isolated".to_string(),
+            "cordis-rec:llm-pi-ai/isolated".to_string(),
+        ]
+    );
+
+    // Panicking Cordis listener is also contained without breaking write Ok.
+    let _c_ref_panic = ctx
+        .on_emit::<ReferenceUpdatedEvent>(move |_| {
+            panic!("cordis panic {panic_sentinel}");
+        })
+        .unwrap();
+    svc.set_ref(&r, SecretValue::new("FAKE_ROTATED_SECRET_999".to_string()).unwrap())
+        .unwrap();
+
+    // Disposing guards stops further delivery to those listeners.
+    log.lock().unwrap().clear();
+    g_ref_ok.dispose();
+    drop(g_rec_ok);
+    svc.unbind_context();
+    svc.set_ref(&r, SecretValue::new("FAKE_AFTER_DISPOSE_888".to_string()).unwrap())
+        .unwrap();
+    svc.delete_record(&k).unwrap();
+    assert!(log.lock().unwrap().is_empty());
+
+    // Enforce MAX_EVENT_LISTENERS cap per channel.
+    let mut ref_guards: Vec<ListenerGuard> = Vec::new();
+    // 1 ref listener (_g_ref_panic) is already registered.
+    for _ in 1..MAX_EVENT_LISTENERS {
+        ref_guards.push(svc.on_reference_updated(|_| {}).unwrap());
+    }
+    let cap_err = svc.on_reference_updated(|_| {}).unwrap_err();
+    assert_eq!(cap_err.code, CredentialsHostErrorCode::LimitExceeded);
+    // Disposing one guard frees a slot.
+    ref_guards.pop().unwrap().dispose();
+    ref_guards.push(svc.on_reference_updated(|_| {}).unwrap());
+
+    let mut rec_guards: Vec<ListenerGuard> = Vec::new();
+    // 1 rec listener (_g_rec_panic) is already registered.
+    for _ in 1..MAX_EVENT_LISTENERS {
+        rec_guards.push(svc.on_record_updated(|_| {}).unwrap());
+    }
+    assert_eq!(
+        svc.on_record_updated(|_| {}).unwrap_err().code,
+        CredentialsHostErrorCode::LimitExceeded
+    );
+
+    drop(ref_guards);
+    drop(rec_guards);
+    svc.close();
+}
+
+#[test]
+fn service_pre_write_reconcile_emits_external_diff_before_write_and_fails_loud_on_invalid_disk() {
+    use std::sync::{Arc, Mutex};
+
+    let tmp = TempDir::new("svc-pre-write-reconcile");
+    let path = tmp.path().join(CREDENTIALS_FILENAME);
+    let svc = CredentialsService::new(CredentialsFileStore::new(&path).unwrap(), BTreeMap::new())
+        .unwrap();
+
+    let events: Arc<Mutex<Vec<ObservedEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev1 = Arc::clone(&events);
+    let _g1 = svc
+        .on_reference_updated(move |r| {
+            ev1.lock().unwrap().push(ObservedEvent::Ref(r.clone()));
+        })
+        .unwrap();
+    let ev2 = Arc::clone(&events);
+    let _g2 = svc
+        .on_record_updated(move |k| {
+            ev2.lock().unwrap().push(ObservedEvent::Record(k.clone()));
+        })
+        .unwrap();
+
+    // Another process edits the file externally BEFORE we call set_ref.
+    let ext_doc = "version: 1\nrefs:\n  EXT_Z: \"FAKE_EXT_Z\"\n  EXT_A: \"FAKE_EXT_A\"\nrecords:\n  llm-pi-ai/ext-b:\n    kind: api-key\n  llm-pi-ai/ext-a:\n    kind: api-key\n";
+    write_owner_only_file(&path, ext_doc.as_bytes());
+
+    let own_ref = credential_ref("OWN_NEW_REF").unwrap();
+    svc.set_ref(&own_ref, SecretValue::new("FAKE_OWN_VAL".to_string()).unwrap())
+        .unwrap();
+
+    // External refs (BTree sorted) -> external records (BTree sorted) -> our own write event!
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            ObservedEvent::Ref(credential_ref("EXT_A").unwrap()),
+            ObservedEvent::Ref(credential_ref("EXT_Z").unwrap()),
+            ObservedEvent::Record(credential_key("llm-pi-ai", "ext-a").unwrap()),
+            ObservedEvent::Record(credential_key("llm-pi-ai", "ext-b").unwrap()),
+            ObservedEvent::Ref(own_ref.clone()),
+        ]
+    );
+
+    // Now external editor corrupts the file -> pre-write reconcile fails loud on ALL writes,
+    // emits ZERO events, and preserves the corrupt file untouched.
+    events.lock().unwrap().clear();
+    let corrupt = "version: 99\nrefs:\n  BROKEN: \"FAKE_CORRUPT_SECRET_4455\"\n";
+    write_owner_only_file(&path, corrupt.as_bytes());
+
+    let k_new = credential_key("llm-pi-ai", "new-rec").unwrap();
+    for err in [
+        svc.set_ref(&own_ref, SecretValue::new("FAKE_FAIL_1".to_string()).unwrap())
+            .unwrap_err(),
+        svc.unset_ref(&own_ref).unwrap_err(),
+        svc.modify_record(&k_new, |_| Ok(Some(CredentialRecord::api_key(None, None).unwrap())))
+            .unwrap_err(),
+        svc.delete_record(&credential_key("llm-pi-ai", "ext-a").unwrap())
+            .unwrap_err(),
+    ] {
+        assert_eq!(err.code, CredentialsHostErrorCode::DocumentInvalid);
+        assert!(!format!("{err:?}").contains("FAKE_CORRUPT_SECRET_4455"));
+    }
+    assert!(events.lock().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), corrupt);
+
+    svc.close();
+}
+
+#[test]
+fn service_watcher_external_diff_same_json_value_invalid_last_good_delete_recreate_and_quiesce() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = TempDir::new("svc-watcher-diff");
+    let path = tmp.path().join(CREDENTIALS_FILENAME);
+    let svc = CredentialsService::new(CredentialsFileStore::new(&path).unwrap(), BTreeMap::new())
+        .unwrap();
+
+    let (tx, rx) = mpsc::channel::<ObservedEvent>();
+    let tx_ref = tx.clone();
+    let _g_ref = svc
+        .on_reference_updated(move |r| {
+            let _ = tx_ref.send(ObservedEvent::Ref(r.clone()));
+        })
+        .unwrap();
+    let tx_rec = tx.clone();
+    let _g_rec = svc
+        .on_record_updated(move |k| {
+            let _ = tx_rec.send(ObservedEvent::Record(k.clone()));
+        })
+        .unwrap();
+
+    let opts = ShapeWatchOptions {
+        poll_interval_ms: 15,
+        debounce_ms: 20,
+    };
+    svc.start_watch(opts).unwrap();
+    assert!(svc.is_watching());
+
+    // Duplicate start_watch fails closed with WatchAlreadyActive.
+    assert_eq!(
+        svc.start_watch(opts).unwrap_err().code,
+        CredentialsHostErrorCode::WatchAlreadyActive
+    );
+
+    // stop_watch then start_watch restarts cleanly.
+    svc.stop_watch();
+    assert!(!svc.is_watching());
+    svc.start_watch(opts).unwrap();
+    assert!(svc.is_watching());
+
+    // 1. Self-writes emit exactly once (no watcher echo).
+    let r_self = credential_ref("SELF_REF").unwrap();
+    svc.set_ref(&r_self, SecretValue::new("FAKE_SELF_VAL_1".to_string()).unwrap())
+        .unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ObservedEvent::Ref(r_self.clone())
+    );
+    assert!(
+        rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "self-write must not echo via watcher"
+    );
+
+    // 2. External edit: changes SELF_REF, adds Z_REF & A_REF, adds 2 records ->
+    //    ALL refs (sorted: A_REF, SELF_REF, Z_REF) strictly BEFORE ALL records (sorted).
+    let ext1 = r#"version: 1
+refs:
+  Z_REF: "FAKE_Z_1"
+  SELF_REF: "FAKE_SELF_VAL_2"
+  A_REF: "FAKE_A_1"
+records:
+  llm-pi-ai/z-grant:
+    kind: grant
+    payload:
+      alpha: 1
+      zero: 0
+      nested:
+        b: "two"
+        a: "one"
+  llm-pi-ai/a-key:
+    kind: api-key
+    key: "FAKE_API_KEY_1"
+    env:
+      ENV_B: "FAKE_EB"
+      ENV_A: "FAKE_EA"
+"#;
+    write_owner_only_file(&path, ext1.as_bytes());
+    let mut batch1 = Vec::new();
+    for _ in 0..5 {
+        batch1.push(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+    assert_eq!(
+        batch1,
+        vec![
+            ObservedEvent::Ref(credential_ref("A_REF").unwrap()),
+            ObservedEvent::Ref(credential_ref("SELF_REF").unwrap()),
+            ObservedEvent::Ref(credential_ref("Z_REF").unwrap()),
+            ObservedEvent::Record(credential_key("llm-pi-ai", "a-key").unwrap()),
+            ObservedEvent::Record(credential_key("llm-pi-ai", "z-grant").unwrap()),
+        ]
+    );
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+
+    // 3. Reordering fields + numeric equivalence (1 -> 1.0, 0 -> -0.0) + comments + ignored key -> ZERO events!
+    let ext_equiv = r#"# reordered fields and equivalent numbers
+version: 1
+foreign_ignored: "hello"
+records:
+  llm-pi-ai/a-key:
+    env:
+      ENV_A: "FAKE_EA"
+      ENV_B: "FAKE_EB"
+    key: "FAKE_API_KEY_1"
+    kind: api-key
+  llm-pi-ai/z-grant:
+    payload:
+      nested:
+        a: "one"
+        b: "two"
+      zero: -0.0
+      alpha: 1.0
+    kind: grant
+refs:
+  A_REF: "FAKE_A_1"
+  Z_REF: "FAKE_Z_1"
+  SELF_REF: "FAKE_SELF_VAL_2"
+"#;
+    write_owner_only_file(&path, ext_equiv.as_bytes());
+    assert!(
+        rx.recv_timeout(Duration::from_millis(160)).is_err(),
+        "field reordering and numeric equivalence (1==1.0, -0==0) must emit zero events"
+    );
+
+    // 4. Invalid document preserves last-good snapshot and emits ZERO events.
+    write_owner_only_file(&path, b"version: 1\nrefs: [broken\n");
+    assert!(
+        rx.recv_timeout(Duration::from_millis(160)).is_err(),
+        "broken document must preserve last-good and emit zero credentials events"
+    );
+
+    // 5. Repairing document with one ref changed and one record removed diffs against last-good.
+    let ext_repaired = r#"version: 1
+refs:
+  A_REF: "FAKE_A_1"
+  SELF_REF: "FAKE_SELF_VAL_2"
+  Z_REF: "FAKE_Z_ROTATED"
+records:
+  llm-pi-ai/z-grant:
+    kind: grant
+    payload:
+      alpha: 1
+      zero: 0
+      nested:
+        a: "one"
+        b: "two"
+"#;
+    write_owner_only_file(&path, ext_repaired.as_bytes());
+    let mut batch_repair = Vec::new();
+    for _ in 0..2 {
+        batch_repair.push(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+    assert_eq!(
+        batch_repair,
+        vec![
+            ObservedEvent::Ref(credential_ref("Z_REF").unwrap()),
+            ObservedEvent::Record(credential_key("llm-pi-ai", "a-key").unwrap()),
+        ]
+    );
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+
+    // 6. Deleting file -> empty store -> emits removals for all remaining refs then records.
+    fs::remove_file(&path).unwrap();
+    let mut batch_del = Vec::new();
+    for _ in 0..4 {
+        batch_del.push(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+    assert_eq!(
+        batch_del,
+        vec![
+            ObservedEvent::Ref(credential_ref("A_REF").unwrap()),
+            ObservedEvent::Ref(credential_ref("SELF_REF").unwrap()),
+            ObservedEvent::Ref(credential_ref("Z_REF").unwrap()),
+            ObservedEvent::Record(credential_key("llm-pi-ai", "z-grant").unwrap()),
+        ]
+    );
+
+    // 7. Recreating file -> emits additions for all recreated entries.
+    let ext_recreate = "version: 1\nrefs:\n  REBORN_REF: \"FAKE_REBORN\"\nrecords:\n  llm-pi-ai/reborn:\n    kind: api-key\n";
+    write_owner_only_file(&path, ext_recreate.as_bytes());
+    let mut batch_recreate = Vec::new();
+    for _ in 0..2 {
+        batch_recreate.push(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+    assert_eq!(
+        batch_recreate,
+        vec![
+            ObservedEvent::Ref(credential_ref("REBORN_REF").unwrap()),
+            ObservedEvent::Record(credential_key("llm-pi-ai", "reborn").unwrap()),
+        ]
+    );
+
+    // 8. Close quiesces watcher -> zero late events after close.
+    svc.close();
+    write_owner_only_file(
+        &path,
+        b"version: 1\nrefs:\n  AFTER_CLOSE: \"FAKE_LATE\"\nrecords: {}\n",
+    );
+    assert!(
+        rx.recv_timeout(Duration::from_millis(160)).is_err(),
+        "zero late events may fire after close(self)"
+    );
+}
+
+#[test]
+fn service_cordis_plugin_assembly_grant_gate_locate_events_and_disposal_lifecycle() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let tmp = TempDir::new("svc-cordis-plugin");
+    let path = tmp.path().join(CREDENTIALS_FILENAME);
+    let svc = Arc::new(
+        CredentialsService::new(CredentialsFileStore::new(&path).unwrap(), BTreeMap::new())
+            .unwrap(),
+    );
+
+    assert_eq!(CREDENTIALS_SERVICE_NAME, "credentials");
+    assert_eq!(REFERENCE_UPDATED_EVENT, "credentials/reference-updated");
+    assert_eq!(RECORD_UPDATED_EVENT, "credentials/record-updated");
+    assert_eq!(ReferenceUpdatedEvent::NAME, REFERENCE_UPDATED_EVENT);
+    assert_eq!(RecordUpdatedEvent::NAME, RECORD_UPDATED_EVENT);
+    assert_eq!(svc.name(), CREDENTIALS_SERVICE_NAME);
+    assert!(svc.check());
+
+    let plugin = CredentialsService::plugin(Arc::clone(&svc));
+    assert_eq!(plugin.name(), CREDENTIALS_SERVICE_NAME);
+    assert_eq!(plugin.provide(), vec![CREDENTIALS_SERVICE_NAME.to_string()]);
+    assert!(plugin.inject().is_empty());
+    assert_eq!(plugin.declared_caps(), vec![Cap::Fs]);
+
+    // Build root Context with HostCaps + Cap::Fs authority.
+    let sim = Arc::new(SimHost::new(1_000));
+    let root_gate = CapabilityGate::from_grants("root", [Grant::direct([Cap::Fs])]);
+    let root = Context::root_with_host(sim as Arc<dyn HostCaps>, root_gate);
+
+    // 1. Without Cap::Fs Grant -> denied (Invariant #2).
+    let denied = root
+        .plugin(CredentialsService::plugin(Arc::clone(&svc)))
+        .unwrap_err();
+    assert_eq!(denied.code, ErrorCode::CapabilityDenied);
+    assert!(!root.has(CREDENTIALS_SERVICE_NAME).unwrap());
+
+    // 2. With Grant([Cap::Fs]) -> mounted and locatable via ctx.locate::<CredentialsService>("credentials").
+    let fiber = root
+        .plugin_with_grants(
+            CredentialsService::plugin(Arc::clone(&svc)),
+            [Grant::direct([Cap::Fs])],
+        )
+        .unwrap();
+    let located = root
+        .locate::<CredentialsService>(CREDENTIALS_SERVICE_NAME)
+        .unwrap();
+
+    // 3. Cordis ctx.on_emit receives both events from located service (with sentinel redaction).
+    let received: Arc<Mutex<Vec<ObservedEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let r_ref = Arc::clone(&received);
+    let _sub_ref = root
+        .on_emit::<ReferenceUpdatedEvent>(move |r| {
+            r_ref.lock().unwrap().push(ObservedEvent::Ref(r.clone()));
+            Ok(())
+        })
+        .unwrap();
+    let r_rec = Arc::clone(&received);
+    let _sub_rec = root
+        .on_emit::<RecordUpdatedEvent>(move |k| {
+            r_rec.lock().unwrap().push(ObservedEvent::Record(k.clone()));
+            Ok(())
+        })
+        .unwrap();
+
+    let ref_name = credential_ref("CORDIS_REF").unwrap();
+    let rec_key = credential_key("llm-pi-ai", "cordis-route").unwrap();
+    let sentinel = "FAKE_CORDIS_SENTINEL_SECRET_882299";
+
+    located
+        .set_ref(&ref_name, SecretValue::new(sentinel.to_string()).unwrap())
+        .unwrap();
+    located
+        .modify_record(&rec_key, |_| {
+            Ok(Some(
+                CredentialRecord::api_key(
+                    Some(SecretValue::new(sentinel.to_string()).unwrap()),
+                    None,
+                )
+                .unwrap(),
+            ))
+        })
+        .unwrap();
+
+    let got = received.lock().unwrap().clone();
+    assert_eq!(
+        got,
+        vec![
+            ObservedEvent::Ref(ref_name.clone()),
+            ObservedEvent::Record(rec_key.clone()),
+        ]
+    );
+    assert!(!format!("{got:?}").contains(sentinel));
+    assert!(!format!("{located:?}").contains(sentinel));
+
+    // Start watcher while mounted so fiber disposal proves quiesce too.
+    located
+        .start_watch(ShapeWatchOptions {
+            poll_interval_ms: 15,
+            debounce_ms: 20,
+        })
+        .unwrap();
+    assert!(located.is_watching());
+
+    // 4. Fiber dispose unregisters "credentials", shuts down service, stops watcher, rejects all ops.
+    fiber.dispose().unwrap();
+    assert!(!root.has(CREDENTIALS_SERVICE_NAME).unwrap());
+    assert!(located.is_closed());
+    assert!(!located.check());
+    assert!(!located.is_watching());
+
+    // Idempotent shutdown.
+    located.shutdown();
+    located.shutdown();
+
+    // All write/read/watch/listener/bind ops fail closed with ServiceClosed.
+    assert_eq!(
+        located
+            .set_ref(&ref_name, SecretValue::new("FAKE_CLOSED".to_string()).unwrap())
+            .unwrap_err()
+            .code,
+        CredentialsHostErrorCode::ServiceClosed
+    );
+    assert_eq!(
+        located.unset_ref(&ref_name).unwrap_err().code,
+        CredentialsHostErrorCode::ServiceClosed
+    );
+    assert_eq!(
+        located
+            .modify_record(&rec_key, |_| Ok(None))
+            .unwrap_err()
+            .code,
+        CredentialsHostErrorCode::ServiceClosed
+    );
+    assert_eq!(
+        located.delete_record(&rec_key).unwrap_err().code,
+        CredentialsHostErrorCode::ServiceClosed
+    );
+    assert_eq!(
+        located.resolve_ref(&ref_name).unwrap_err().code,
+        CredentialsHostErrorCode::ServiceClosed
+    );
+    assert_eq!(
+        located.describe_ref(&ref_name).unwrap_err().code,
+        CredentialsHostErrorCode::ServiceClosed
+    );
+    assert_eq!(
+        located.read_record(&rec_key).unwrap_err().code,
+        CredentialsHostErrorCode::ServiceClosed
+    );
+    assert_eq!(
+        located.describe_record(&rec_key).unwrap_err().code,
+        CredentialsHostErrorCode::ServiceClosed
+    );
+    assert_eq!(
+        located.list_records().unwrap_err().code,
+        CredentialsHostErrorCode::ServiceClosed
+    );
+    assert_eq!(
+        located.start_watch(ShapeWatchOptions::default()).unwrap_err().code,
+        CredentialsHostErrorCode::ServiceClosed
+    );
+    assert_eq!(
+        located.on_reference_updated(|_| {}).unwrap_err().code,
+        CredentialsHostErrorCode::ServiceClosed
+    );
+    assert_eq!(
+        located.on_record_updated(|_| {}).unwrap_err().code,
+        CredentialsHostErrorCode::ServiceClosed
+    );
+    assert_eq!(
+        located.bind_context(root.clone()).unwrap_err().code,
+        CredentialsHostErrorCode::ServiceClosed
+    );
+
+    // Zero late events after disposal even if file changes on disk.
+    received.lock().unwrap().clear();
+    write_owner_only_file(
+        &path,
+        b"version: 1\nrefs:\n  POST_DISPOSE: \"FAKE_POST\"\nrecords: {}\n",
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(received.lock().unwrap().is_empty());
+
+    // Mounting an already-closed service fails cleanly and rolls back service registration.
+    let closed_mount = root
+        .plugin_with_grants(
+            CredentialsService::plugin(Arc::clone(&svc)),
+            [Grant::direct([Cap::Fs])],
+        )
+        .unwrap_err();
+    assert_eq!(closed_mount.code, ErrorCode::InvalidState);
+    assert!(!root.has(CREDENTIALS_SERVICE_NAME).unwrap());
 }
 
 #[test]

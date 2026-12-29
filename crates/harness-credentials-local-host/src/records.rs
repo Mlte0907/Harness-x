@@ -70,6 +70,7 @@ use harness_types::{JsonLimits, JsonValue};
 
 use crate::error::{CredentialsHostError, CredentialsHostErrorCode};
 use crate::secret::SecretValue;
+use crate::watch::ContentFingerprint;
 use crate::{config_value_to_json, json_value_to_config, CredentialsFileStore};
 
 /// Host-side secret-bearing credential record (`credentials/src/types.ts:38-60`).
@@ -296,6 +297,17 @@ impl CredentialsFileStore {
     where
         F: FnOnce(Option<CredentialRecord>) -> Result<Option<CredentialRecord>, CredentialsHostError>,
     {
+        self.modify_record_checked(key, mutate).map(|(rec, _)| rec)
+    }
+
+    pub(crate) fn modify_record_checked<F>(
+        &self,
+        key: &CredentialKey,
+        mutate: F,
+    ) -> Result<(Option<CredentialRecord>, Option<ContentFingerprint>), CredentialsHostError>
+    where
+        F: FnOnce(Option<CredentialRecord>) -> Result<Option<CredentialRecord>, CredentialsHostError>,
+    {
         let location =
             "harness-credentials-local-host::CredentialsFileStore::modify_record (credentials-local/src/index.ts:793-818)";
         let parent = self.path().parent().ok_or_else(|| {
@@ -318,7 +330,7 @@ impl CredentialsFileStore {
         )
         .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?;
 
-        let result = (|| -> Result<Option<CredentialRecord>, CredentialsHostError> {
+        let result = (|| -> Result<(Option<CredentialRecord>, Option<ContentFingerprint>), CredentialsHostError> {
             let mut root = self
                 .read_validated_config_tree(location)?
                 .unwrap_or_default();
@@ -362,7 +374,7 @@ impl CredentialsFileStore {
             };
 
             let Some(next) = next_opt else {
-                return Ok(current);
+                return Ok((current, None));
             };
 
             // Admitted before rendering (`index.ts:813-814`): refuse anything the
@@ -406,8 +418,8 @@ impl CredentialsFileStore {
                 ));
             }
 
-            self.render_verify_and_commit(&root, parent, location)?;
-            Ok(Some(next))
+            let fp = self.render_verify_and_commit(&root, parent, location)?;
+            Ok((Some(next), Some(fp)))
         })();
 
         lock.release();
@@ -427,6 +439,13 @@ impl CredentialsFileStore {
     ///   upstream `document.deleteIn(['records', key])`) while preserving
     ///   `refs`, `ignored_keys`, and `version: 1`.
     pub fn delete_record(&self, key: &CredentialKey) -> Result<(), CredentialsHostError> {
+        self.delete_record_checked(key).map(|_| ())
+    }
+
+    pub(crate) fn delete_record_checked(
+        &self,
+        key: &CredentialKey,
+    ) -> Result<Option<ContentFingerprint>, CredentialsHostError> {
         let location =
             "harness-credentials-local-host::CredentialsFileStore::delete_record (credentials-local/src/index.ts:820-838)";
         let parent = self.path().parent().ok_or_else(|| {
@@ -444,7 +463,7 @@ impl CredentialsFileStore {
 
         match fs::symlink_metadata(parent) {
             Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 return Err(CredentialsHostError::from_io(
                     "lstat credentials parent directory",
@@ -462,13 +481,13 @@ impl CredentialsFileStore {
         )
         .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?;
 
-        let result = (|| -> Result<(), CredentialsHostError> {
+        let result = (|| -> Result<Option<ContentFingerprint>, CredentialsHostError> {
             let Some(mut root) = self.read_validated_config_tree(location)? else {
-                return Ok(());
+                return Ok(None);
             };
 
             let mut records_map = match root.remove("records") {
-                None | Some(ConfigValue::Null) => return Ok(()),
+                None | Some(ConfigValue::Null) => return Ok(None),
                 Some(ConfigValue::Map(map)) => map,
                 Some(_) => {
                     return Err(CredentialsHostError::invalid_document(
@@ -481,13 +500,14 @@ impl CredentialsFileStore {
             };
 
             if records_map.remove(key.as_str()).is_none() {
-                return Ok(());
+                return Ok(None);
             }
 
             root.insert("version".to_string(), ConfigValue::Int(DOCUMENT_VERSION));
             root.insert("records".to_string(), ConfigValue::Map(records_map));
 
-            self.render_verify_and_commit(&root, parent, location)
+            let fp = self.render_verify_and_commit(&root, parent, location)?;
+            Ok(Some(fp))
         })();
 
         lock.release();
@@ -520,7 +540,7 @@ fn record_entry_issue(key: &CredentialKey) -> CredentialsDocumentIssue {
 /// Decode one validated `ConfigValue` record node into a secret-bearing
 /// [`CredentialRecord`] following upstream `parseRecord`/`parseRecordEnv`
 /// semantics (`credentials-local/src/index.ts:405-489`).
-fn parse_record_from_config(
+pub(crate) fn parse_record_from_config(
     key: &CredentialKey,
     value: &ConfigValue,
     json_limits: JsonLimits,

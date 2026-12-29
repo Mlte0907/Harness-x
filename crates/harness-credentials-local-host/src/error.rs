@@ -46,13 +46,17 @@ pub enum CredentialsHostErrorCode {
     EmptyCredentialValue,
     /// Caller-supplied `modify_record` mutator callback panicked; isolated without poisoning lock or disk.
     MutatorPanicked,
+    /// `CredentialsService` has been shut down or disposed (`credentials-local/src/index.ts:794,821,862`).
+    ServiceClosed,
+    /// A watcher is already active on this `CredentialsService` instance.
+    WatchAlreadyActive,
     /// Host filesystem operation failed (`open`, `stat`, `read`, `write`, `sync`, `rename`, `mkdir`).
     IoError,
 }
 
 impl CredentialsHostErrorCode {
     /// All error code variants in declaration order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::InvalidPath,
         Self::SymlinkRejected,
         Self::InsecureFilePermissions,
@@ -63,6 +67,8 @@ impl CredentialsHostErrorCode {
         Self::LockTimeout,
         Self::EmptyCredentialValue,
         Self::MutatorPanicked,
+        Self::ServiceClosed,
+        Self::WatchAlreadyActive,
         Self::IoError,
     ];
 
@@ -79,6 +85,8 @@ impl CredentialsHostErrorCode {
             Self::LockTimeout => "FILE_LOCK_TIMEOUT",
             Self::EmptyCredentialValue => "EMPTY_CREDENTIAL_VALUE",
             Self::MutatorPanicked => "MUTATOR_PANICKED",
+            Self::ServiceClosed => "SERVICE_CLOSED",
+            Self::WatchAlreadyActive => "WATCH_ALREADY_ACTIVE",
             Self::IoError => "IO_ERROR",
         }
     }
@@ -96,6 +104,8 @@ impl CredentialsHostErrorCode {
             "FILE_LOCK_TIMEOUT" => Some(Self::LockTimeout),
             "EMPTY_CREDENTIAL_VALUE" => Some(Self::EmptyCredentialValue),
             "MUTATOR_PANICKED" => Some(Self::MutatorPanicked),
+            "SERVICE_CLOSED" => Some(Self::ServiceClosed),
+            "WATCH_ALREADY_ACTIVE" => Some(Self::WatchAlreadyActive),
             "IO_ERROR" => Some(Self::IoError),
             _ => None,
         }
@@ -248,7 +258,9 @@ impl CredentialsHostError {
             CredentialsHostErrorCode::InvalidPath => ErrorCode::InvalidPath,
             CredentialsHostErrorCode::SymlinkRejected
             | CredentialsHostErrorCode::InsecureFilePermissions => ErrorCode::CapabilityDenied,
-            CredentialsHostErrorCode::OverwriteProtected => ErrorCode::InvalidState,
+            CredentialsHostErrorCode::OverwriteProtected
+            | CredentialsHostErrorCode::ServiceClosed
+            | CredentialsHostErrorCode::WatchAlreadyActive => ErrorCode::InvalidState,
             CredentialsHostErrorCode::DocumentInvalid
             | CredentialsHostErrorCode::LimitExceeded
             | CredentialsHostErrorCode::EmptyCredentialValue => ErrorCode::InvalidInput,

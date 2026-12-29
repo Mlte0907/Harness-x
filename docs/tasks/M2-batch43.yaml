@@ -1,0 +1,52 @@
+# M2 第四十三批 credentials record-updated/reference-updated 事件扇出 + Cordis 装配
+batch: M2-batch43
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch42 复审附件本地未找到; 不编造附件内容, 按仓库 batch42.yaml review_record 登记处置: 4 条 Advisory (Drop 覆写 best-effort 已登记/锁 stale 已有 batch38 dead-holder /proc 接管/YAML 注释丢失已登记 known_differences/panic payload 核实未记录未回显) 均登记不阻塞, 本批不冒充新解决; AGENTS.md 状态行 batch42 已复审放行 (flash 档 APPROVE 0 Blocking/4 Advisory, 最高档 429 降档)"
+  - "本批选型: credentials 事件扇出 + Cordis 装配独立验收 (batch42 known_differences 明记 record-updated 事件扇出延后无 Cordis 服务装配); configEditor/profileContext 真实装配依赖 loader entries 活快照 + app-boot profile 目录/composeEntries + hmr runExclusive + reconcile 回滚全套活接线, 上游依赖过重延后; sandbox/evaluator 等 Gemini 最高档不做"
+remaining_after_batch:
+  - "configEditor/profileContext 真实 profile patch YAML 编辑与 loader 活快照/app-boot/config-reload 事件源、credentials 完整 YAML AST 注释保留渲染、dotenv fallback (project-env/user-env) 与 launch-environment 活接线、legacy flat-layout 自动迁移触发、session-search sqlite 依赖决策、sandbox/evaluator (等 Gemini 最高档) 延后"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 公开 API 输入不可 panic; checked 算术; 监听器/条目上限防 DoS; 生产零 unwrap/expect/panic (测试除外); close(self) 终态既有语义不回归"
+  - "零新第三方依赖; 扩展既有 crate harness-credentials-local-host (不新增 crate, crates 数保持 73), forbid(unsafe_code) 保持, declared_caps()=[Cap::Fs] 不变; 新增依赖仅 workspace 内 harness-cordis (Cordis 装配先例 harness-settings-forms 同款)"
+  - "secret 零回显: 事件 payload 仅 CredentialRef/CredentialKey (types.ts:88,100), 快照仅存单向指纹 (SHA-256) 不存 secret 原文/文档文本; Debug/错误/日志不含 secret 与完整路径; 哨兵测试断言事件/Debug/错误不含哨兵原文"
+  - "显式注入 path/store/env_fallback, 无 env/cwd/clock 默认读取; 写路径复用既有 store 锁内 read-modify-write + 原子写 + watcher 自写抑制, 不另开写通道"
+  - "既有公开 API 不回归 (1046 测试只增不减); 模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/credentials/credentials/src/types.ts (事件声明 77-101), upstream/dsh/packages/credentials/credentials/src/index.ts (Context.credentials 150-154, CredentialProvider 抽象面 196-290, notifyUpdated/notifyRecordUpdated/fanOut/warnListenerFailure 292-341), upstream/dsh/packages/credentials/credentials-local/src/index.ts (Config/resolveSpec 36-70, LocalCredentialProvider 632-670, Service.init watcher 688-740, set/unset/write 提交后 notify 760-895, modify/delete 提交后 notify 793-845, refresh/reconcileFromDisk/changedRefs/changedRecords/sameJsonValue 606-618,950-1031), upstream/blood-guide/, crates/harness-credentials-local-host/src/{lib,secret,records,watch,error}.rs 全文, crates/harness-settings-forms/src/lib.rs (Service/FnPlugin 装配先例 357-445), crates/harness-cordis/src/{events,context,registry,service}.rs (Event trait/on_emit/emit/FnPlugin/provide_arc/effect_fn)"
+cards:
+  - card_id: M2-094
+    title: "credentials-local-host: CredentialsService 事件扇出 (reference-updated/record-updated) + Cordis plugin 装配 + watcher 外部编辑 diff"
+    upstream_group: "packages/credentials/credentials + credentials-local (事件扇出与服务装配)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-credentials-local-host
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "事件类型 (types.ts:77-101): ReferenceUpdatedEvent NAME='credentials/reference-updated' Payload=CredentialRef, RecordUpdatedEvent NAME='credentials/record-updated' Payload=CredentialKey, 均 impl harness_cordis::Event (Output=()); 常量 CREDENTIALS_SERVICE_NAME='credentials' (index.ts:150-154,196-198), REFERENCE_UPDATED_EVENT/RECORD_UPDATED_EVENT 名字符串与上游逐字一致; 两事件 key 空间分离不混发"
+      - "CredentialsService 服务本体: 显式注入 CredentialsFileStore + env_fallback 表 (零 env/cwd/clock 默认); 构造时 loadInitial 投影 (credentials-local index.ts:901-917): 文件缺失=空快照 Ok, 非法/权限过宽/symlink 构造失败 fail-closed 结构化错误不含 secret, 初始快照不发事件; 快照仅存 refs/records 每条目单向指纹 (SHA-256, 复用 watch.rs 指纹纪律), 不存 secret 原文/文档文本; Debug 只报条目数/监听器数/closed, 不含路径与 secret"
+      - "provider 面委托既有 store (index.ts:201-290): resolve_ref/describe_ref (env_fallback 注入表)/read_record/describe_record/list_records 语义与 batch41/42 一致不回归; set_ref/unset_ref/modify_record/delete_record 写后扇出 (见下); 服务 closed 后写操作结构化拒绝 (新增错误码如 ServiceClosed, ALL/as_str/parse 同步, 上游 disposed 拒绝 index.ts:794,821,862), 读操作 closed 语义明确登记"
+      - "提交后扇出 (credentials-local index.ts:822,842,888; credentials index.ts:292-311): set_ref 写成功后恰发一次 reference-updated(ref) (同值重写上游亦写亦发, 不做值相等抑制); unset_ref 命中删除后发一次, absent no-op 不写不发 (index.ts:882); modify_record mutate 返回 Some 且落盘后发一次 record-updated(key) (同值亦发), mutate None/报错/panic 不发; delete_record 命中删除后发一次, absent no-op 不发 (index.ts:836); 写失败 (非法文档/锁超时等) 不发; 快照先更新后扇出 (index.ts:819-822,884-888)"
+      - "写前 reconcile (credentials-local index.ts:803-818,860-895): 服务写操作先读盘 diff 快照, 外部编辑 (另一进程/手改) 造成的 refs/records 变化先按外部编辑规则扇出并更新快照, 再执行本次写与扇出, 防外部变化被自写抑制吞掉; 写前读盘非法则写失败 loud 且不扇出本次事件 (index.ts:966-970 写路径政策)"
+      - "fanOut 监听失败隔离 (credentials index.ts:317-341): 服务内监听器注册表 on_reference_updated/on_record_updated (返回可注销 guard 或等价显式注销, 监听器数上限防 DoS 并登记) + 可选绑定 Cordis Context 后同步 ctx.emit 两事件; 每个监听器独立 catch_unwind, 单个 panic/返回错误不阻止其余监听器、不改变已提交写操作的 Ok 结果、不回显 panic payload; Cordis emit 的聚合错误与监听 panic 同样 contained 不上抛"
+      - "watcher 外部编辑 diff (credentials-local index.ts:688-740,950-1031): start_watch(options) 复用既有 watch_shape 轮询/去抖/自写抑制/last-good; 外部编辑稳定后重读文档与快照 diff: refs 值变化 (新增/删除/改值) 逐条 reference-updated, records 结构变化 (sameJsonValue 语义 index.ts:606-618: 字段序无关、数值 1 与 1.0 等价、-0 与 0 等价) 逐条 record-updated, 顺序 refs 全部先于 records (index.ts:993-994), 同类内确定性排序登记; 内容未变/自写不发; 文档变非法保 last-good 快照不发事件 (index.ts:959-967), 修复后 diff 正常发; 文件删除=空 store 逐条发删除事件, 重建逐条发新增; close 后零迟到事件 (quiesce index.ts:724-740)"
+      - "Cordis 装配 (先例 harness-settings-forms lib.rs:382-445): impl harness_cordis::Service (name='credentials', check=!closed); CredentialsService::plugin(Arc<Self>) -> FnPlugin provide 'credentials' (provide_arc) + effect_fn disposal 调 shutdown + with_provide(['credentials']) + with_declared_caps([Cap::Fs]); 上游 LocalCredentialProvider 无 inject 依赖 (credentials-local index.ts:632-670 仅 Config), plugin 不声明 inject 并登记依据; 无 Cap::Fs Grant 挂载被拒 (Invariant #2), 有 Grant 挂载成功且 locate::<CredentialsService>('credentials') 可用, fiber dispose 后服务 closed 且不再扇出"
+      - "生命周期: shutdown() 幂等终态 (停 watcher/拒新写/零迟到扇出), close(self) 消费型终结 (Invariant #4); 重复 start_watch 语义明确 (拒绝或替换, 登记并测试); 监听器 guard 注销后不再收到事件"
+      - "临时目录集成测试: set/unset/modify/delete 各路径事件恰一次与 no-op 零事件、mutate None/报错零事件、监听器 panic 隔离其余仍收到且写 Ok、Cordis ctx.on_emit 收到两事件且监听返回 Err contained、外部手改文件 watcher diff (改值/新增/删除 refs+records、字段重排不发、数值等价不发、非法保 last-good 修复后发、删文件逐条发)、写前 reconcile 外部变化先发、plugin 挂载 Grant 门禁与 dispose 后 closed、哨兵 secret 不出现在事件 payload Debug/服务 Debug/错误中"
+      - "cargo test --workspace 全绿 (基线 1046 只增不减), RUSTFLAGS='-D warnings' 零警告; AGENTS.md 状态行同步; crates 数不变 73"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, sandbox-implementation, js-evaluator, env-or-cwd-defaults, profile-yaml-editing, config-editor-assembly]
+known_differences:
+  - "同步 API 替代 async provider + enqueue 串行链; 进程内并发调用方自行串行, 跨进程一致性靠既有 writer lock + 写前 reconcile (reconcile 与取锁之间极窄竞态窗口内外部写可能被本次写折叠, watcher 后续 diff 兜底登记)"
+  - "快照为每条目 SHA-256 指纹而非上游 values/records 原文 Map (index.ts:643-647); 指纹碰撞概率密码学可忽略, secret 原文零驻留"
+  - "读路径委托 store 每次读盘而非上游缓存快照 (index.ts:739-791); 更新鲜, 无缓存陈旧窗口, 快照仅供 diff 扇出"
+  - "外部 diff 同类事件确定性 BTree 排序, 上游为 Set 插入序 (prev keys 后 next keys, index.ts:1013-1031); refs 先于 records 顺序与上游一致"
+  - "watcher 复用 watch_shape 形状通知作触发再重读 diff, 非 chokidar 原生事件; 延迟 <= poll+debounce 既有登记延续; watch_shape Error 通知不扇出 credentials 事件 (上游 refresh warn 保 last-good 同义)"
+  - "write_shape/reset_aside 为 store 层 API 不在 provider 面 (上游无对应), 服务不包装不扇出; 经服务 watcher 观察时按外部编辑 diff 扇出 (自写抑制指纹仅登记于同一 store 实例的 watch_shape, 跨实例/跨进程按外部编辑处理)"
+  - "dotenv fallback (project-env/user-env) 与 launch-environment 活接线、flat-layout 自动迁移延后; env_fallback 仍为显式注入表 (batch41 登记延续)"
+  - "Cordis emit 同步 contained 投影上游 sync throw + async rejection 双 contained (index.ts:317-334); Rust 无 async 监听器, 登记"
+review_record:
+  author: "agy 主写 (写完实现与测试后额度耗尽 429, 约 1h44m 后重置); Muse 审核补修 (集成测试三重复块去重保留一份/指纹深度下限取 grant 上限/扇出逐监听器 closed 检查/Gemini A1 指纹用途文档注明)"
+  status: "已完成, 待推送确认 (推送后回填 commit)"
+  claude_audit: "独立重跑 1054 全绿 (1046+8: 2 单测+6 集成), 73 crates 不变, RUSTFLAGS=-D warnings 零警告; 出处标注核实 (types.ts:77-101/index.ts:150-341/credentials-local:606-618,632-1031); 生产零 panic/unsafe (unwrap 仅测试); secret 零回显哨兵断言核实 (事件/Debug/错误); 远程 head 核对 007fb5e 无半成品"
+  gemini_review: "gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox/evaluator 可降档): APPROVE 0 Blocking/5 Advisory (A1 无盐指纹仅变更检测非安全存储已文档注明采纳, A2-A5 扇出顺序/自写抑制/env None 区分/监听上限均为肯定项登记)"
+  next_batch_suggestion: "configEditor/profile 真实装配 (loader/app-boot 活接线) 或 storage Cordis 注册/skill Cordis 装配; sandbox/evaluator 仍等 Gemini 最高档; 不发 0.1.1"

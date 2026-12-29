@@ -611,9 +611,100 @@ pub(crate) fn spawn_shape_watcher(
     })
 }
 
-/// Pure-`std` FIPS 180-4 SHA-256 digest used solely for one-way content
-/// fingerprinting (zero third-party deps, `#![forbid(unsafe_code)]`).
-fn sha256_digest(data: &[u8]) -> [u8; 32] {
+/// Pure-`std` streaming FIPS 180-4 SHA-256 hasher used solely for one-way
+/// content and entry fingerprinting (zero third-party deps, `#![forbid(unsafe_code)]`).
+///
+/// Clears its internal 64-byte block buffer on [`Self::finalize`] and [`Drop`]
+/// (best-effort in safe Rust) so secret fragments do not linger on the stack.
+pub(crate) struct Sha256Hasher {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256Hasher {
+    pub(crate) fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let space = 64usize.saturating_sub(self.buf_len);
+            let take = space.min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                sha256_compress(&mut self.h, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let (head, rest) = data.split_at(64);
+            let mut block = [0u8; 64];
+            block.copy_from_slice(head);
+            sha256_compress(&mut self.h, &block);
+            data = rest;
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        let rem_len = self.buf_len;
+        let mut pad = [0u8; 128];
+        pad[..rem_len].copy_from_slice(&self.buf[..rem_len]);
+        pad[rem_len] = 0x80;
+        let total_pad_len = if rem_len < 56 { 64 } else { 128 };
+        pad[total_pad_len - 8..total_pad_len].copy_from_slice(&bit_len.to_be_bytes());
+
+        let mut first = [0u8; 64];
+        first.copy_from_slice(&pad[..64]);
+        sha256_compress(&mut self.h, &first);
+        if total_pad_len == 128 {
+            let mut second = [0u8; 64];
+            second.copy_from_slice(&pad[64..128]);
+            sha256_compress(&mut self.h, &second);
+            second.fill(0);
+            std::hint::black_box(&second);
+        }
+
+        first.fill(0);
+        pad.fill(0);
+        std::hint::black_box(&first);
+        std::hint::black_box(&pad);
+
+        let mut out = [0u8; 32];
+        for (idx, word) in self.h.iter().enumerate() {
+            let base = idx.saturating_mul(4);
+            out[base..base + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+impl Drop for Sha256Hasher {
+    fn drop(&mut self) {
+        self.buf.fill(0);
+        std::hint::black_box(&self.buf);
+    }
+}
+
+fn sha256_compress(h: &mut [u32; 8], block: &[u8; 64]) {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -627,94 +718,64 @@ fn sha256_digest(data: &[u8]) -> [u8; 32] {
         0xc67178f2,
     ];
 
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let compress = |h: &mut [u32; 8], block: &[u8; 64]| {
-        let mut w = [0u32; 64];
-        for i in 0..16usize {
-            let base = i.saturating_mul(4);
-            w[i] = u32::from_be_bytes([
-                block[base],
-                block[base + 1],
-                block[base + 2],
-                block[base + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    };
-
-    let mut chunks = data.chunks_exact(64);
-    for chunk in &mut chunks {
-        let mut block = [0u8; 64];
-        block.copy_from_slice(chunk);
-        compress(&mut h, &block);
+    let mut w = [0u32; 64];
+    for i in 0..16usize {
+        let base = i.saturating_mul(4);
+        w[i] = u32::from_be_bytes([
+            block[base],
+            block[base + 1],
+            block[base + 2],
+            block[base + 3],
+        ]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
     }
 
-    let rem = chunks.remainder();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut pad = [0u8; 128];
-    pad[..rem.len()].copy_from_slice(rem);
-    pad[rem.len()] = 0x80;
-    let total_pad_len = if rem.len() < 56 { 64 } else { 128 };
-    pad[total_pad_len - 8..total_pad_len].copy_from_slice(&bit_len.to_be_bytes());
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
 
-    let mut first = [0u8; 64];
-    first.copy_from_slice(&pad[..64]);
-    compress(&mut h, &first);
-    if total_pad_len == 128 {
-        let mut second = [0u8; 64];
-        second.copy_from_slice(&pad[64..128]);
-        compress(&mut h, &second);
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
     }
 
-    let mut out = [0u8; 32];
-    for (idx, word) in h.iter().enumerate() {
-        let base = idx.saturating_mul(4);
-        out[base..base + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+    h[5] = h[5].wrapping_add(f);
+    h[6] = h[6].wrapping_add(g);
+    h[7] = h[7].wrapping_add(hh);
+}
+
+/// Pure-`std` FIPS 180-4 SHA-256 digest used solely for one-way content
+/// fingerprinting (zero third-party deps, `#![forbid(unsafe_code)]`).
+fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize()
 }
 
 #[cfg(test)]
