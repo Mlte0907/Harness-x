@@ -1,0 +1,48 @@
+# M2 第三十九批 skill-filesystem watcher 活接线 (纯 std 轮询投影)
+batch: M2-batch39
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch38 复审附件 harness-x-m2-batch38-review.md 本地未找到, 任务简报称 3 条 Advisory 与 batch38.yaml 登记 6 条不一致; 不编造附件内容, 按仓库登记 6 条处置为准 (A1 轮询 CPU/A2 非 Linux 死 holder/A3 Windows O_NOFOLLOW/A4 PID 复用/A5 settings 锁副作用/A6 fail-closed 测试已采纳)"
+  - "batch38 A1 轮询 watcher CPU 权衡 -> 本批延续零新依赖纯 std 轮询 (notify 依赖决策继续登记), poll 下限有界防忙等"
+  - "其余 batch38 Advisory (A2-A5) 平台/登记项本批不冒充解决, 继续登记 CI/平台批"
+remaining_after_batch:
+  - "settings Cordis Forms 装配、credentials secret 值/完整 YAML AST、session-search sqlite 依赖决策、sandbox/evaluator (等 Gemini 最高档) 延后"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 公开 API 输入不可 panic; checked 算术; roots/条目/等待上限防 DoS; 生产零 unwrap/expect/panic (测试除外); close(self) 终态拒绝迟到回调"
+  - "零新第三方依赖纯 std 轮询; 新 crate harness-skill-host forbid(unsafe_code), declared_caps()=[Cap::Fs]; harness-skill 纯逻辑零直接 IO 不变"
+  - "显式路径注入无 env/cwd 默认; 不读文件内容 (只 stat 元数据指纹), 不回显路径全文于 Debug/错误"
+  - "既有公开 API 不回归 (1000 测试只增不减); 模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/skill/skill-filesystem/src/index.ts (Config 68-109, SkillWatchManager 402-727, resolveWatchConfig 735-750, resolveRootWatchMode 752-783, isRelevantWatchEvent/isPotentialSkillPath 785-820), upstream/blood-guide/, crates/harness-credentials-local-host/src/watch.rs (轮询 watcher 先例), crates/harness-skill/src/filesystem.rs"
+cards:
+  - card_id: M2-090
+    title: "skill-host: SkillWatchManager 轮询投影 (roots 保留/相关性过滤/去抖失效/close 终态)"
+    upstream_group: "packages/skill/skill-filesystem (SkillWatchManager)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-skill-host
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "SkillWatchConfig: enabled 默认 true, stability_threshold_ms 默认 200, poll_interval_ms 默认 100, max_projects 默认 128, follow_symlinks 默认 true (index.ts:56-58,103-108); 正整数校验 (assertPositiveInteger index.ts:852-856) 且有上限 (poll/stability <=60000, max_projects <=4096) fail-closed 结构化错误"
+      - "SkillWatchManager::new(config, invalidate callback); observe_roots(&[SkillWatchRoot{path, skip_system, project_root: Option<PathBuf>}]) 保留 roots (index.ts:421-458): 同 path 去重合并 owners, project 分组 LRU 淘汰超 max_projects 的最旧 project 并触发 invalidate; roots 总数有界 (<= max_projects*4+64 或明确常量) 超限 fail-closed 不静默丢"
+      - "轮询线程纯 std: 基线快照 = 每 root 相关条目指纹 (depth<=2: root 本身存在性/类型, 一级条目名+类型, 一级 .md 文件与二级 SKILL.md 的 len+mtime; skip_system 时 .system 子树忽略, 对齐 isRelevantWatchEvent index.ts:785-803 depth:1 chokidar 语义); 条目数有界截断标记不 panic"
+      - "变化语义: 快照变化经 stability 去抖 (连续 stability_threshold_ms 内快照不变才发) 后 invalidate 回调恰一次 (queueInvalidation 合并 index.ts:695-703); 未变不发; root 缺失->创建、存在->删除均发; 一级非 .md 文件变化与二级非 SKILL.md 变化不发 (相关性过滤); .system 变化 skip_system 时不发"
+      - "observe_host_mutation(path): 路径命中任一 root 的 isPotentialSkillPath (index.ts:805-812) 才 invalidate, 否则忽略; closing 后忽略"
+      - "dispose(self)/close(self) typestate 消费: 停线程 join, 返回后零迟到回调 (index.ts:456-471 quiesce 投影); Drop 防御 teardown; callback panic catch_unwind 隔离不毒化线程"
+      - "enabled=false: observe_roots 只登记不启线程不发事件 (index.ts:475 retainRoot enabled 门), observe_host_mutation 仍按上游语义 invalidate (上游不查 enabled) 须文档化"
+      - "follow_symlinks=false: root 为 symlink 时指纹只记 link 本身 (lstat) 不跟随目标变化; true 时 stat 跟随 (resolveRootWatchMode preserveRootLink index.ts:758-762 投影)"
+      - "临时目录测试: 新增 SKILL.md 触发、改 SKILL.md 触发、删 root 触发、缺失 root 创建触发、无关文件不触发、.system skip 不触发、去抖合并只发一次、close 后改文件零回调、参数越界拒绝、max_projects 淘汰触发 invalidate、host mutation 相关/无关、enabled=false 不发"
+      - "cargo test --workspace 全绿 (基线 1000 只增不减), -D warnings 零警告; AGENTS.md 状态行同步; workspace members +1 crate"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, sandbox-implementation, js-evaluator, env-or-cwd-defaults, unbounded-poll]
+known_differences:
+  - "纯 std 轮询替代 chokidar/native fs.watch (对齐 batch6/38 先例), 事件延迟 <= poll+stability; watchUsePolling 配置不移植 (恒轮询) 登记"
+  - "ancestor watcher 投影为缺失 root 快照存在性变化检测, 不单独 watch 祖先; canonicalizeWatchPath/home 解析不移植 (显式路径注入)"
+  - "指纹用 len+mtime 元数据不读内容; 同 len 同 mtime 内容改写可能漏检 (chokidar awaitWriteFinish 同类限制) 登记"
+  - "Cordis fs/observed hook 与 provider invalidate 装配延后 host 装配批; 本批只交付 manager 本体 + 回调"
+review_record:
+  author: "agy 主写 (额度未耗尽, 一次派单完成); Muse 审核自跑验证"
+  status: "已完成, 待推送确认 (推送后回填 commit)"
+  claude_audit: "独立重跑 1018 全绿; 出处标注核实 (index.ts:402-727/785-820); 生产零 panic/unsafe/env 默认"
+  gemini_review: "gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox/evaluator 可降档): APPROVE 0 Blocking/4 Advisory (指纹冲突/轮询延迟/Cordis 生命周期/LRU 抖动, 均登记)"
+  verification: "RUSTFLAGS=-D warnings cargo test --workspace 全绿 1018 passed/0 failed/0 ignored (基线 1000 + 新增 18: snapshot 单测 1 + watch_integration 集成 17), workspace 71->72 crates; 新增 crates/harness-skill-host 2555 行 (生产 1704 + 测试 851) + 根 Cargo.toml members +1; 生产零 unwrap/expect/panic (expect 仅 cfg(test), unwrap_or_else 仅 poison 恢复), forbid unsafe, 零新第三方依赖"
+  next_batch_suggestion: "settings Cordis Forms 装配; sandbox/evaluator 仍等 Gemini 最高档; 不发 0.1.1"

@@ -1,0 +1,10 @@
+[package]
+name = "harness-skill-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-filesystem pure-std polling watcher for skill roots (SkillWatchManager) in HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }

@@ -511,6 +511,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-skill-host"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-spill"
 version = "0.1.0"
 dependencies = [

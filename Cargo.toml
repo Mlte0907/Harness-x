@@ -71,6 +71,7 @@ members = [
     "crates/harness-host-fs",
     "crates/harness-credentials-local-host",
     "crates/harness-settings-host",
+    "crates/harness-skill-host",
     "crates/harness-cli",
 ]
 
