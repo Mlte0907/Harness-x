@@ -1,0 +1,13 @@
+[package]
+name = "harness-settings-forms"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cordis SettingsForms service assembly (configure/describe/update/replace/mutate/invalidate/close) for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-cordis = { path = "../harness-cordis" }
+harness-settings-form = { path = "../harness-settings-form" }
+harness-settings-host = { path = "../harness-settings-host" }
+harness-types = { path = "../harness-types" }

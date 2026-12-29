@@ -1,0 +1,48 @@
+# M2 第四十批 settings Cordis Forms 装配
+batch: M2-batch40
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch39 复审附件 harness-x-m2-batch39-review.md 本地未找到, 简报称 3 条 Advisory 与 batch39.yaml 登记 4 条 (指纹冲突/轮询延迟/Cordis 生命周期/LRU 抖动) 不一致; 不编造附件内容, 按仓库登记处置: 均登记后续, 本批 Cordis 生命周期装配只做 settings Forms 本体, skill Cordis 装配仍延后"
+  - "batch39 A 指纹冲突/轮询延迟/LRU 抖动 -> 继续登记 watcher 优化批, 本批不冒充解决"
+remaining_after_batch:
+  - "configEditor/profileContext 真实 profile patch YAML 编辑、loader entries 活快照、app-boot/config-reload 事件源、legacy 自动导入触发、credentials secret 值/完整 YAML AST、session-search sqlite 依赖决策、sandbox/evaluator (等 Gemini 最高档) 延后"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 公开 API 输入不可 panic; checked 算术; 条目/字符串/值上限防 DoS; 生产零 unwrap/expect/panic (测试除外); close(self) 终态拒绝后续 describe/write/configure"
+  - "零新第三方依赖; 新 crate harness-settings-forms forbid(unsafe_code), declared_caps()=[Cap::Fs] (持 SettingsDocumentStore); 依赖仅 workspace 内 harness-cordis/harness-settings-form/harness-settings-host/harness-types/harness-caps"
+  - "显式注入 entries 快照与 document path, 无 env/cwd/clock 默认; secret 值不进 Debug/错误/事件; redact 模式 describe 必须脱敏 value/base/user 并产 secrets 槽位"
+  - "既有公开 API 不回归 (1018 测试只增不减); 模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/settings/settings/src/index.ts 全文 (SettingsForms 222-434, describe 297-340, update/replace/mutate/write 342-425, configure 259-275, invalidate 277-287, writable/documentPath/prepareDocument 289-295), upstream/dsh/packages/settings/settings/src/{schema,types,redact}.ts, upstream/dsh/packages/boot/config-editor/src/index.ts (entries/configuration/edit 54-215 仅作注入边界对照), upstream/blood-guide/, crates/harness-settings-form/src/{lib,revision,write,schema}.rs, crates/harness-settings-host/src/lib.rs, crates/harness-cordis/src/{lib,context,service,registry}.rs"
+cards:
+  - card_id: M2-091
+    title: "settings-forms: SettingsForms 服务装配 (configure/describe/update/replace/mutate/invalidate/close + Cordis provide)"
+    upstream_group: "packages/settings/settings (SettingsForms 服务本体; configEditor/profileContext 以注入快照+store 投影)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-settings-forms
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "SettingsForms::new(store: SettingsDocumentStore, entries: Vec<SettingsEntrySnapshot>) + with_entries 替换快照; snapshot 字段 entry_id/ns/fiber_uid/active/schema: Option<FormSchemaNode>/effective/inherited/override/config (FormValue), 条目数 <=MAX_NAMESPACES, id/ns 有界非空, 重复 entry_id 或重复 ns fail-closed 结构化错误 (configEditor entries 唯一 id 投影 config-editor/src/index.ts:67-80)"
+      - "Service trait: name()='settings' (index.ts:40-41,231 super(ctx,'settings')); inject 词表常量 SETTINGS_FORMS_INJECT=['configEditor','profileContext'] (index.ts:224); plugin() 构造 FnPlugin provide=['settings'] inject 上述两项 declared_caps=[Cap::Fs], apply 时 provide_arc 服务本体 (装配测试: 缺依赖 mount 拒绝, 备齐依赖后可 locate)"
+      - "configure(owner_key, auto: Option<bool>) -> PresentationGuard/句柄: 同 owner 重复 configure 拒绝 (index.ts:259-275); guard dispose(self) 后移除 policy 且仅当仍是同一 policy 才移除 (generation 校验), dispose 后 auto 回默认 true; configure/dispose 触发 invalidate 标记"
+      - "describe(redact: bool) -> DescribeOutput{descriptors: Vec<SettingsDescriptor>, events: Vec<DocumentUpdatedEvent>}: 只含 active 且 schema 存在且 volatile_form 非空条目 (index.ts:305-312); descriptor 含 ns/auto_generate/schema(volatile form 的有界 JSON 投影)/value/base/user/revision/applies='live'/secrets(仅 redact 时); value=project_form(form, plain_config(effective)), base=project_form(form, plain_config(inherited)), user=project_form(form, override) (index.ts:321-332); redact 时三者脱敏且 secrets 来自 value 脱敏槽位, 非 redact secrets 空"
+      - "revision 语义复用 RevisionTracker: raw 指纹由 fiber_uid+schema 投影+config 有界编码构成 (index.ts:313), 新条目 revision=0, raw/auto 变化 +1 并产 document-updated 事件, 条目消失/失活 revision+1 产事件一次 (index.ts:313-340); describe 事务性: 任一条目投影失败不推进 revision 状态"
+      - "update(ns,patch,expected)/replace(ns,section,expected)/mutate(ns,ops,expected): 按 ns 查 snapshot, 无条目/无 schema/无 volatile 拒绝; 委托 SettingsDocumentStore 对应方法 (schema+inherited 注入, expected revision 透传, SETTINGS_CONFLICT 透传); 成功后自动 describe 一次并返回 WriteOutcome{revision, events} (index.ts:342-373,424 write 后 describe); 写失败不产事件不改 entries"
+      - "writable()=true (index.ts:290); document_path() 返回 store path; prepare_document() 返回同一路径 (index.ts:292-295 同步投影); import_legacy(legacy_path, platform) 委托 store.import_legacy 并以当前 snapshots 的 schema map 注入, 成功后 describe 产事件 (index.ts:240-257 触发时机延后, 本批显式调用)"
+      - "invalidate(): 标记待刷新 (index.ts:277-287 queueMicrotask 投影为同步 pending 标志), take_pending_invalidation() 消费标志; closed 后 invalidate 无效; on_config_reload() 等价 invalidate (index.ts:234 app-boot/config-reload 投影, 事件源装配延后登记)"
+      - "close(self) typestate 消费: 关闭 store, 返回后服务不可再用 (所有权保证); 另提供 shutdown(&mut self) 置 closed 后 describe/write/configure/invalidate 全部 fail-closed 结构化错误 (index.ts:233 effect dispose 投影), 重复 shutdown 幂等"
+      - "临时目录集成测试: describe 过滤 inactive/无 schema/无 volatile、redact 脱 secret 且 secrets 槽位正确、revision 变化/消失事件、configure 重复拒绝与 dispose 恢复、update/replace/mutate 落盘且非 volatile 保留、conflict 拒绝、未知 ns 拒绝、shutdown 后拒绝、Cordis plugin 缺依赖拒绝/备齐可 locate、参数越界/重复 id 拒绝"
+      - "cargo test --workspace 全绿 (基线 1018 只增不减), -D warnings 零警告; AGENTS.md 状态行同步; workspace members +1 crate"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, sandbox-implementation, js-evaluator, env-or-cwd-defaults, profile-yaml-editing]
+known_differences:
+  - "configEditor/profileContext 真实 profile patch YAML 编辑与 loader 活 entries 以注入 snapshot + SettingsDocumentStore JSON 子集投影; document_path 即 store path"
+  - "queueMicrotask invalidate 投影为同步 pending 标志 + 显式 take; app-boot/config-reload 事件订阅与 legacy 自动导入触发延后 host 装配批"
+  - "schema.toJSON 投影为 FormSchemaNode 有界结构 JSON (type/meta.volatile/meta.role/dict/inner/list), 非 schemastery 原生 envelope, 登记差异"
+  - "同步 API + close(self)/shutdown 替代 async + Cordis effect dispose; presentations 以 owner_key 字符串投影 Fiber 身份"
+review_record:
+  author: "agy 主写 (额度未耗尽); Muse 审核自跑验证"
+  status: "已完成, 待推送确认 (推送后回填 commit)"
+  claude_audit: "独立重跑 1030 全绿 (1018+12), 73 crates, 零警告; 出处标注核实; 生产零 panic/unsafe"
+  gemini_review: "gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox/evaluator 可降档): APPROVE 0 Blocking/3 Advisory (invalidate 高频锁竞争/JSON 投影同步维护/嵌套 secret redact 覆盖, 均登记)"
+  verification: "RUSTFLAGS=-D warnings cargo test --workspace 1030 passed/0 failed; 新增 harness-settings-forms 2802 行"
+  next_batch_suggestion: "configEditor/profile 真实装配或 credentials secret 值; sandbox/evaluator 仍等 Gemini 最高档; 不发 0.1.1"
