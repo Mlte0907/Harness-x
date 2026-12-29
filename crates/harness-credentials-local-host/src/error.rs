@@ -25,7 +25,7 @@ use harness_types::{ErrorCode, HarnessError};
 pub enum CredentialsHostErrorCode {
     /// Caller supplied an empty, NUL-containing, oversized, or parentless path or invalid config.
     InvalidPath,
-    /// Target credentials path is a symbolic link (rejected on load, write, and reset; batch34 A2).
+    /// Target credentials file or immediate parent directory is a symbolic link (rejected on load, write, and reset; batch34 A2 / batch35 A1).
     SymlinkRejected,
     /// POSIX file mode has group or other permission bits set (`mode & 0o077 != 0`, `index.ts:88-107`).
     InsecureFilePermissions,

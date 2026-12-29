@@ -322,6 +322,68 @@ fn unix_permissions_0644_and_symlinks_rejected_without_path_leak_or_write_throug
     store_link.close();
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_parent_directory_symlink_rejected_without_write_through() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("parent-symlink");
+    let real_dir = tmp.path().join("real_dir");
+    fs::create_dir_all(&real_dir).unwrap();
+    let victim = real_dir.join(CREDENTIALS_FILENAME);
+    let victim_doc = "{\"version\":1,\"refs\":{},\"records\":{\"llm-pi-ai/orig\":{\"kind\":\"api-key\"}}}\n";
+    write_owner_only_file(&victim, victim_doc.as_bytes());
+
+    // 1. Immediate parent symlink pointing to an existing directory with a victim file.
+    let linked_dir = tmp.path().join("linked_dir");
+    symlink(&real_dir, &linked_dir).unwrap();
+    let store = CredentialsFileStore::in_home(&linked_dir).unwrap();
+
+    let load_err = store.load_shape().unwrap_err();
+    assert_eq!(load_err.code, CredentialsHostErrorCode::SymlinkRejected);
+    assert!(!load_err.to_string().contains(&linked_dir.to_string_lossy().to_string()));
+    assert!(!format!("{load_err:?}").contains(&linked_dir.to_string_lossy().to_string()));
+
+    let write_err = store.write_shape(&CredentialsShape::new()).unwrap_err();
+    assert_eq!(write_err.code, CredentialsHostErrorCode::SymlinkRejected);
+
+    let reset_err = store.reset_aside(1_700_000_000_000).unwrap_err();
+    assert_eq!(reset_err.code, CredentialsHostErrorCode::SymlinkRejected);
+
+    // Victim file and directory must remain completely untouched (no overwrite, no tmp, no bak).
+    assert_eq!(fs::read_to_string(&victim).unwrap(), victim_doc);
+    assert_eq!(count_tmp_files(&real_dir), 0);
+    assert_eq!(fs::read_dir(&real_dir).unwrap().count(), 1);
+    store.close();
+
+    // 2. Immediate parent symlink pointing to a missing target (dangling symlink).
+    let dangling_target = tmp.path().join("nonexistent_dir");
+    let dangling_link = tmp.path().join("dangling_dir");
+    symlink(&dangling_target, &dangling_link).unwrap();
+    let dangling_store = CredentialsFileStore::in_home(&dangling_link).unwrap();
+
+    assert_eq!(
+        dangling_store.load_shape().unwrap_err().code,
+        CredentialsHostErrorCode::SymlinkRejected
+    );
+    assert_eq!(
+        dangling_store
+            .write_shape(&CredentialsShape::new())
+            .unwrap_err()
+            .code,
+        CredentialsHostErrorCode::SymlinkRejected
+    );
+    assert_eq!(
+        dangling_store
+            .reset_aside(1_700_000_000_000)
+            .unwrap_err()
+            .code,
+        CredentialsHostErrorCode::SymlinkRejected
+    );
+    assert!(!dangling_target.exists());
+    dangling_store.close();
+}
+
 #[test]
 fn malformed_yaml_non_utf8_and_oversized_files_fail_closed_with_redaction() {
     let tmp = TempDir::new("malformed");

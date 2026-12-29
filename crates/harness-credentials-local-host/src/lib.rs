@@ -52,9 +52,11 @@
 //!   - [`CredentialsFileStore::reset_aside`] takes caller-injected `stamp_ms: u64`
 //!     instead of reading `Date.now()` and omits cross-process file locking
 //!     (deferred), keeping `declared_caps() == [Cap::Fs]`.
-//!   - Symlink hardening (batch34 Advisory A2): symlink targets are rejected
+//!   - Symlink hardening (batch34 Advisory A2 + batch35 Advisory A1): both
+//!     symlink targets and immediate parent-directory symlinks are rejected
 //!     fail-closed on `load_shape`, `write_shape`, and `reset_aside` without
-//!     following or writing through.
+//!     following or writing through (`O_NOFOLLOW`/`openat` deferred to host-lock
+//!     batch).
 //!   - Windows `fsync_directory` is a no-op (aligned with `atomic.ts:42-50`), and
 //!     rename failure runs `TmpFileGuard` cleanup; real Windows host verification
 //!     is tracked in cross-platform CI/host batches (batch34 Advisory A1).
@@ -282,6 +284,9 @@ impl CredentialsFileStore {
     pub fn load_shape(&self) -> Result<ValidatedCredentialsDocument, CredentialsHostError> {
         let location =
             "harness-credentials-local-host::CredentialsFileStore::load_shape (credentials-local/src/index.ts:88-107,901-917)";
+        if let Some(parent) = self.path.parent() {
+            atomic::reject_symlink_parent(parent, location)?;
+        }
         let lmeta = match fs::symlink_metadata(&self.path) {
             Ok(m) => m,
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -448,6 +453,17 @@ impl CredentialsFileStore {
             ));
         }
 
+        let parent = self.path.parent().ok_or_else(|| {
+            CredentialsHostError::new(
+                CredentialsHostErrorCode::InvalidPath,
+                "credentials path with explicit parent directory",
+                "parent=none",
+                location,
+                "construct CredentialsFileStore with an explicit parent directory",
+            )
+        })?;
+        atomic::reject_symlink_parent(parent, location)?;
+
         // Overwrite protection: inspect existing target before modifying anything.
         match fs::symlink_metadata(&self.path) {
             Ok(meta) => {
@@ -499,15 +515,6 @@ impl CredentialsFileStore {
         }
 
         let rendered = render_shape_json(shape, self.max_document_bytes, location)?;
-        let parent = self.path.parent().ok_or_else(|| {
-            CredentialsHostError::new(
-                CredentialsHostErrorCode::InvalidPath,
-                "credentials path with explicit parent directory",
-                "parent=none",
-                location,
-                "construct CredentialsFileStore with an explicit parent directory",
-            )
-        })?;
 
         atomic::write_owner_only_atomic(&self.path, parent, rendered.as_bytes(), location)
     }
@@ -523,6 +530,21 @@ impl CredentialsFileStore {
     pub fn reset_aside(&self, stamp_ms: u64) -> Result<Option<PathBuf>, CredentialsHostError> {
         let location =
             "harness-credentials-local-host::CredentialsFileStore::reset_aside (credentials-local/src/document-recovery.ts:216-237)";
+        if let Some(parent) = self.path.parent() {
+            atomic::reject_symlink_parent(parent, location).map_err(|err| {
+                if err.code == CredentialsHostErrorCode::SymlinkRejected {
+                    err
+                } else {
+                    CredentialsHostError::new(
+                        CredentialsHostErrorCode::DocumentResetFailed,
+                        err.expected,
+                        err.found,
+                        location,
+                        "ensure the parent directory is accessible and rename the credentials file aside manually",
+                    )
+                }
+            })?;
+        }
         let meta = match fs::symlink_metadata(&self.path) {
             Ok(m) => m,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),

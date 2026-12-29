@@ -18,6 +18,9 @@
 //!   - Sibling temp names use `pid + atomic sequence + attempt (no clock read)`
 //!     with bounded `O_EXCL` retries instead of `crypto.randomBytes(6)`, avoiding
 //!     ambient RNG dependencies.
+//!   - Symlink hardening (batch34 A2 + batch35 A1): both target file symlinks
+//!     and immediate parent-directory symlinks are rejected fail-closed before
+//!     creating or writing temporary files.
 //!   - Windows `fsync_directory` is a no-op (aligned with `atomic.ts:42-50`), and
 //!     any `rename` failure runs [`TmpFileGuard`] cleanup; real Windows host
 //!     verification of directory-flush equivalents and read-only/busy file
@@ -71,15 +74,49 @@ impl Drop for TmpFileGuard {
     }
 }
 
+/// Reject an immediate parent directory that is itself a symbolic link
+/// (batch35 Advisory A1). A missing parent (`NotFound`) is allowed here so
+/// callers can decide whether to treat the file as absent or create the tree.
+pub(crate) fn reject_symlink_parent(
+    parent: &Path,
+    location: &'static str,
+) -> Result<(), CredentialsHostError> {
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CredentialsHostError::new(
+                    CredentialsHostErrorCode::SymlinkRejected,
+                    "non-symlink parent directory",
+                    "parent_is_symlink=true",
+                    location,
+                    "replace the symlinked parent directory with a real directory",
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CredentialsHostError::from_io(
+            "lstat credentials parent directory",
+            &e,
+            location,
+            "verify parent directory permissions and filesystem health",
+        )),
+    }
+}
+
 /// Atomically write `data` to `target` with parent directory creation (`0o700`
 /// on Unix), sibling `O_EXCL` temp file (`0o600` on Unix), `sync_all`,
 /// `rename`, and POSIX parent directory `fsync`.
+///
+/// Fails closed if `parent` is a symbolic link (batch35 A1).
 pub(crate) fn write_owner_only_atomic(
     target: &Path,
     parent: &Path,
     data: &[u8],
     location: &'static str,
 ) -> Result<(), CredentialsHostError> {
+    reject_symlink_parent(parent, location)?;
+
     let mut dir_builder = DirBuilder::new();
     dir_builder.recursive(true);
     #[cfg(unix)]

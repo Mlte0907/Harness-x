@@ -1,0 +1,11 @@
+[package]
+name = "harness-settings-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-filesystem JSON-subset settings document store (load/update/replace/mutate/legacy import) for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-settings-form = { path = "../harness-settings-form" }
+harness-types = { path = "../harness-types" }

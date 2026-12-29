@@ -1,0 +1,48 @@
+# M2 第三十六批 settings-form 集成回归/host 活接线 + batch35 Advisory 处置
+batch: M2-batch36
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch35 复审 (邮件 id 1500538256481603, APPROVE 0 Blocking/2 Advisory, commit 9c66308) A1: Unix lstat 后 File::open 极窄 TOCTOU、write_owner_only_atomic 写前未查父目录 symlink, 建议 host-lock/assembly 批考虑 O_NOFOLLOW 并校验父目录非 symlink -> 本批采纳可落地部分: 新 settings host load/write/import 与 credentials host 原子写/读/reset 前校验父目录非 symlink (immediate parent symlink_metadata, 存在即拒绝跟随), 文件本身 symlink 拒绝延续; O_NOFOLLOW/openat 需 libc/平台常量且纯 std 无可移植安全 API, 登记 host-lock/assembly 批 (引入依赖决策时一并定), 本批不以硬编码平台 flag 冒充"
+  - "batch35 A2: reset_aside 探测空闲 .bak 后 rename 并发可能覆盖同名备份, 建议 withFileLock 后纳入锁保护, 完整 YAML 时恢复 uniqueKeys:true 拒绝重复键 -> 登记 host-lock/YAML 批 (跨进程锁与 YAML 引擎决策); 本批 settings JSON 子集先行拒绝重复键 (不依赖 YAML 引擎), credentials 文档重复键随 YAML 批恢复 uniqueKeys 语义"
+  - "本批采纳: AGENTS.md 状态行 batch35 标已复审放行 (APPROVE 0 Blocking/2 Advisory) + batch36 同步"
+remaining_after_batch:
+  - "settings Cordis Forms 服务/configEditor/profile 装配、完整 YAML 引擎、watcher、跨进程锁 (含 reset_aside 锁内探测、O_NOFOLLOW/openat)、credentials secret 值读写、session-search sqlite 依赖决策、sandbox/evaluator (等 Gemini 最高档/依赖拍板) 延后"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长/畸形文件边界测试); checked 算术; 数量/字节上限防 DoS; 读文件先 stat 限大小再 take(max+1) 有界读, 超限 fail-closed 不全量载入; 生产零 unwrap/expect/panic"
+  - "纯 std 零新第三方依赖; 新/改 crate forbid(unsafe_code); host IO crate declared_caps()=[Cap::Fs], 不得声称 caps=[]"
+  - "凭据/secret 不落明文日志: settings 值可能含 secret 字段, 原文不存入错误/Debug (仅长度/计数/kind/revision), 错误不回显路径全文/值全文; 文档落盘为调用方显式路径的 JSON 子集, 文件 0o600/父目录 0o700 (unix)"
+  - "显式路径注入无 env/cwd/时钟默认; namespace/section/key 字节与数量上限; 原子写同目录 O_EXCL tmp 0o600+sync+rename+POSIX 父目录 fsync, 失败清 tmp; 父目录与文件 symlink 拒绝 (batch35 A1)"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回; close(self) typestate 消费"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/settings/settings/src/{index,schema,types}.ts, upstream/blood-guide/, crates/harness-settings-form/src/{lib,schema,write,legacy,revision}.rs, crates/harness-settings/src/lib.rs, crates/harness-credentials-local-host/src/{lib,atomic,error}.rs (原子写/父目录校验参照), crates/harness-types/src/json.rs"
+cards:
+  - card_id: M2-085
+    title: "harness-settings-host 活接线 (settings 文档 JSON 子集落盘: load/update/replace/mutate/legacy import)"
+    upstream_group: "packages/settings/settings (index.ts write/importLegacyDocument + schema.ts volatile 投影的 host 落盘子集; Cordis Forms/configEditor/profile 装配延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-settings-host
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "新 crate harness-settings-host (workspace members +1), forbid unsafe, declared_caps=[Cap::Fs], 仅依赖 workspace 内 harness-caps/harness-types/harness-settings-form (及必要 harness-settings); 纯逻辑 crate harness-settings-form 不动 (caps=[] 维持)"
+      - "SettingsDocumentStore::new(path 显式): 路径非空/无 NUL/<=4096 字节校验, 无 env/cwd 默认; must_use + close(self) 消费; Debug 仅路径长度/namespace 计数/revision 计数"
+      - "load() -> 文档视图 (namespace -> section FormValue + 每 namespace revision): 缺失=空文档; 文件 symlink 与父目录 symlink 拒绝; stat 限 MAX_DOCUMENT_BYTES 先行+take(max+1) 二次校验; 空/空白=空文档; JSON 子集解析, 根须 plain object、section 须 plain object, 畸形/超大/非 UTF-8/重复键 (任意层级) fail-closed; namespace/section 数量与 key 字节上限; 原文不进 Debug/错误"
+      - "update/replace/mutate(ns, schema, patch/section/ops, inherited/base, expected_revision): 复用 harness-settings-form plan_write/plan_update/plan_replace/plan_mutate 纯逻辑 (volatile path 校验、validate/strip、mergeLayers、mutate unset 回填); 无 schema/无 volatile/非 volatile path 拒绝且不写盘 (原文件字节不变); revision 冲突 SETTINGS_CONFLICT 带 expected/actual 且不写盘 (index.ts:44-64,393-398)"
+      - "写成功: 仅目标 section 经 strip+merge 后替换, 其他 namespace section 原样保留; mkdir 父目录 0o700 (写前父目录 symlink 拒绝), 同目录 O_EXCL tmp 0o600+sync+rename+POSIX fsync 父目录, 失败清 tmp; section 内容变化才 revision+1 (checked, 溢出 fail-closed), 不变持平 (index.ts:313-317 revision 语义投影); 返回新 revision"
+      - "import_legacy(legacy_path 显式, platform 注入, schemas 注入): 缺失=空报告; 文件/父目录 symlink 拒绝; 先 rename 到 <path>.imported 再读 (index.ts:241-247, 已存在 .imported fail-closed 不覆盖, 差异登记), 有界读+JSON 子集+重复键拒绝; plan_legacy_import 复用映射 (ui-developer-tools->ui-settings 等 index.ts:200-206); 有 schema 的 ApplyUpdate 逐 section update 落盘, 无 schema/无效 section 跳过并记报告不中断其余 (index.ts:248-256); 报告 Debug 仅计数"
+      - "batch35 A1 落地: credentials-local-host 原子写与 load/write/reset 前父目录 symlink 校验补齐 (既有行为其余不变, 集成测试覆盖父目录 symlink 拒绝不写穿)"
+      - "错误闭集枚举结构化五字段 (code/expected/found/location/fix_hint), 含 SETTINGS_CONFLICT 投影 (expected/actual); secret/值/路径全文不进 Debug/Display/found"
+      - "集成测试临时目录: 往返 update->close->reopen load、replace/mutate 落盘、冲突不写盘、非 volatile 拒绝不写盘、其他 section 保留、symlink/父目录 symlink 拒绝、畸形/超大/非 UTF-8/重复键 fail-closed、legacy 映射导入+原文件改名+.imported 冲突、权限位 0o600/0o700 (unix)、缺失 load 空、边界空路径/超长/非 ASCII"
+      - "cargo test --workspace 全绿 (基线 967 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, sandbox-implementation, js-evaluator, env-or-cwd-defaults, clock-or-env-read, session-search-sqlite]
+known_differences:
+  - "同步 API + close(self) typestate 替代上游 async Cordis Service/configEditor.edit; 文档为显式路径 JSON 子集 (namespace->section 对象), 上游 profile patch YAML + configEditor 装配延后 host 装配批, 非 JSON YAML 文档 fail-closed 不误读"
+  - "revision 为 store 内跟踪 (load/写后维护, 内容变化 +1), 上游 describe 基于 fiber raw 指纹; 跨进程变更检测依赖后续 watcher/锁批, 本批冲突检查在单 store 语义内成立"
+  - "legacy import 先 rename 后解析对齐上游, 但 .imported 已存在 fail-closed (上游 POSIX rename 覆盖), 且仅 JSON 子集 legacy 文档可导入, 无 schema section 跳过记报告 (上游 update 抛错记日志跳过)"
+  - "O_NOFOLLOW/openat 与 reset_aside 锁内探测登记 host-lock 批 (batch35 A1/A2); 本批父目录+文件 symlink 前置校验缩小窗口但不宣称消除 TOCTOU"
+  - "Windows fsync_directory no-op 对齐 atomic.ts:42-50; Windows 实机验证登记跨平台 CI, 本机 Linux 不冒充"
+review_record:
+  author: "agy"
+  claude_review: "独立重跑 RUSTFLAGS=-D warnings cargo test --workspace 978 全绿 (967+11), 70 crates, 零警告; 小修出处行号 index.ts:336-341/313-317; 生产零 panic/env/时钟 (测试辅助除外), secret 零回显"
+  gemini_review: "gemini-3.1-pro-preview 429, 降 gemini-3-flash-preview (非 P0/sandbox/evaluator 可降档, 已标注): APPROVE 0 Blocking / 4 Advisory (TOCTOU O_NOFOLLOW 登记 host-lock、YAML 批键规范化一致性、跨进程 revision 限单 store 至锁/watcher 批 [.imported fail-closed 为防御改进]; Advisory 3 称计数器替代指纹经 Muse 核实实为 canonical section 指纹+计数器)"
+  status: "待推送 main (snapshot 批准卡)"
