@@ -3,7 +3,7 @@ name = "harness-storage-json"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Host-filesystem atomic JSON storage backend (single layout) for HarnessX."
+description = "Host-filesystem atomic JSON storage backend (single and per-record layouts) for HarnessX."
 
 [dependencies]
 harness-caps = { path = "../harness-caps" }

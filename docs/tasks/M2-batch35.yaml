@@ -1,0 +1,63 @@
+# M2 第三十五批 host 活接线二批 (storage-json per-record + credentials-local 形状落盘) + batch34 Advisory 处置
+batch: M2-batch35
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch34 复审 (Muse 邮箱 2026-12-29 最新封 id 1500485656486863, 附件 harness-x-m2-batch34-review.md, APPROVE 0 Blocking/2 Advisory, commit a227c60) A1: Windows 目录 flush 等效说明与只读属性/占用文件替换失败 tmp 清理验证 -> 本批采纳文档处置: atomic/lib 与 credentials host 模块头明确 Windows fsync_directory 为 no-op (对齐 atomic.ts:42-50)、rename 失败走 TmpFileGuard 清理; Windows 实机验证登记跨平台 CI/host 批 (本机 Linux 不冒充实测)"
+  - "batch34 A2: write_atomic rename 替换 symlink 不写穿, 后续明确 open 读取是否 symlink_metadata 拒绝 symlink; identity-local memo 达 MAX_MEMO_ENTRIES 1024 策略 -> 本批采纳前半: per-record 记录文件 symlink 读作 absent (foreign) 且 unit/table 目录 symlink fail-closed, credentials 文件 symlink 读写/reset 全拒绝; memo 淘汰策略登记 host 装配批 (本批不改 identity-local 语义)"
+  - "本批采纳: AGENTS.md 状态行 batch34 标已复审放行 + batch35 同步"
+remaining_after_batch:
+  - "storage hub/domain Cordis 注册、credentials secret 值读写/YAML 引擎/watcher/跨进程锁、settings Forms、session-search sqlite、!!js evaluator/sandbox (等最高档)、identity memo 淘汰、Windows 实机 flush/占用替换验证延后后续 host/CI 批"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 公开 API 输入不可 panic (空/极小/溢出/非 ASCII/超长/畸形文件边界测试); checked 算术; 数量/字节上限防 DoS; 读文件先 stat 限大小再读, 超限 fail-closed 不全量载入; 生产零 unwrap/expect/panic"
+  - "纯 std 零新第三方依赖; 新/改 crate forbid(unsafe_code); host IO crate declared_caps()=[Cap::Fs], 不得声称 caps=[]"
+  - "路径安全: root/home/path 显式注入无 cwd/env 默认; unit/table 名经 validate_unit_descriptor, per-record key 经 is_valid_per_record_key 才拼路径; 目录 0o700、文件 0o600 (unix), 原子写同目录 O_EXCL tmp+sync+rename+POSIX 父目录 fsync, 失败清理 tmp"
+  - "凭据不落明文: credentials host 只接受/返回形状与引用 (ref 名/record key/kind/长度/掩码), 不接受 secret 值入参、不把文档原文存入结构体、Debug/错误不回显 secret/路径全文; 既有 secret-bearing 文档拒绝形状覆盖 (防 clobber), 只可 load_shape/reset_aside"
+  - "模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回; close(self) typestate 消费"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/storage/storage-json/src/{per-record-unit,index,format,atomic}.ts, upstream/dsh/packages/credentials/credentials-local/src/{index,document-recovery}.ts, upstream/dsh/packages/util/atomic-write/src/index.ts, upstream/blood-guide/, crates/harness-storage-json/src/{lib,backend,atomic,error}.rs, crates/harness-storage-domain/src/lib.rs (serialize_record/parse_record/is_valid_per_record_key), crates/harness-credentials-local/src/{lib,document,spec,migration,recovery}.rs, crates/harness-credentials/src/records.rs (CredentialRecordShape/is_ambient_confirmed)"
+cards:
+  - card_id: M2-083
+    title: "harness-storage-json per-record 布局活接线 (PerRecordJsonUnit 无状态树 + legacy bootstrap + staged delete + backup)"
+    upstream_group: "packages/storage/storage-json (per-record-unit.ts 全 + index.ts layout 分发; Cordis 注册延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-storage-json
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "JsonStorageBackend::open_per_record(descriptor): validate, layout 须 PerRecord (None/Single 拒绝并指路 open), 同名重复 open 拒绝, mkdir root recursive 0o700, 不物化 <root>/<name>/ (per-record-unit.ts:31-37, index.ts:64-71); open() single 路径不变, per-record 经 open() 拒绝提示改指 open_per_record"
+      - "PerRecordJsonUnit 无状态: load_all 每次重读树 (per-record-unit.ts:49-83,181-189): 缺目录=空 unit; 声明 table 目录 <dir>/<table>/<key>.json + has_global 时 global.json; key 须 SAFE_KEY_RE (is_valid_per_record_key) 否则忽略; 畸形/版本不接受/超大/非 UTF-8 记录读作 absent 不砖整 unit (format.ts:118-129 复用 parse_record, accepted=version+compatible_versions); 未声明 table 目录/foreign 文件忽略; 空的已声明 table 目录或 global.json 存在即抑制 legacy bootstrap"
+      - "legacy bootstrap (per-record-unit.ts:99-133): 无新状态时读 <root>/<name>.json (限大小), 仅 name 匹配+version 被接受+tables 为对象才迁移声明 table 记录为 per-record 文档 (serialize_record 当前 version), legacy 原文件不动; 畸形/name 不符/version 不接受静默不迁移; 不安全 key 跳过不拼路径 (Bar v2 差异登记, 上游未查); global 不 bootstrap (对齐上游)"
+      - "put_record: 未声明 table 拒绝, 不安全 key 拒绝 (per-record-unit.ts:192-196,348-353), mkdir table 目录 0o700 后 write_atomic 单文档 (serialize_record, 0o600); set_global: has_global=false 拒绝, 否则写 <dir>/global.json (289-295)"
+      - "delete_record/delete_records: 批量去重+全 key 先校验, staged rename <key>.json-><key>.json.deleting, 缺失 no-op, staged 后 fsync table 目录, 再 unlink 清理 (失败留不可读残留不报错); staging 失败逐个 rename 还原+fsync, 还原全成功抛原错, 还原失败置 unusable unknown-state 后续操作全拒绝但 close 仍释放 (214-270)"
+      - "backup_record(table,key,stamp): stamp 调用方注入 12 位数字 YYYYMMDDHHmm 校验 (不读时钟, caps=[Fs] 一致, 差异登记), rename 到 <key>.json.bak.<stamp> 返回路径, 缺失报错 (279-286)"
+      - "symlink 硬化 (batch34 A2): 记录/global/legacy 文件为 symlink 时读作 absent 不跟随; unit/table 目录为 symlink 时 load/write/delete/backup fail-closed; put rename 替换 symlink 本身不写穿"
+      - "close(self) 消费释放 backend open 槽, 后同名可再 open 读回已落盘数据; backend close 后 unit 操作 Closed; Debug 脱敏 (仅 unit 名/计数/kind); 扫描条目数与总记录数上限 (MAX_TOTAL_RECORDS) fail-closed"
+      - "集成测试临时目录: 往返 put/global->close->reopen、lazy 不物化、畸形/旧版本记录 absent、compatible version 可读、legacy bootstrap+原文件不动+空 table 目录抑制、不安全 key 拒绝、delete 批量/缺失 no-op、backup 后 absent 且可重写、symlink 不跟随/目录 symlink 拒绝、重复 open/未声明 table/global 未声明拒绝"
+  - card_id: M2-084
+    title: "harness-credentials-local-host 活接线 (形状文档 load/write/reset, 零 secret 值)"
+    upstream_group: "packages/credentials/credentials-local (index.ts assertOwnerOnly/loadInitial/write 原子落盘子集 + document-recovery.ts reset; secret 值读写/YAML/watcher/锁延后)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: harness-credentials-local-host
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "新 crate harness-credentials-local-host (workspace members +1), forbid unsafe, declared_caps=[Cap::Fs], 仅依赖 harness-caps/harness-types/harness-credentials/harness-credentials-local; 纯逻辑 crate harness-credentials-local 不动 (caps=[] 维持)"
+      - "CredentialsFileStore::new(path 显式)/in_home(home 显式拼 .credentials.yaml): 路径非空/无 NUL/<=4096 字节校验, 无 env/cwd 默认; must_use + close(self) 消费; Debug 仅路径长度"
+      - "load_shape() -> ValidatedCredentialsDocument (只形状/引用): 缺失=空 store (index.ts:901-917 loadInitial ENOENT 语义); symlink 拒绝; unix owner-only mode&0o077!=0 拒绝 (check_owner_only, index.ts:88-107, 错误仅 mode 八进制); stat 限 MAX_DOCUMENT_BYTES 先行+take(max+1) 二次校验; 空/空白文件=空 store; JSON 子集解析 (JsonValue, YAML 非 JSON 文档 DocumentInvalid 登记差异) 后 validate_credentials_document; 原文不存结构体不进 Debug/错误"
+      - "write_shape(&CredentialsShape): 入参仅 ambient api-key record key 集合 (CredentialKey 已校验类型), 渲染 {version:1,refs:{},records:{key:{kind:api-key}}} JSON+换行; mkdir 父目录 0o700, 同目录 O_EXCL tmp 0o600+sync+rename+POSIX fsync 父目录 (atomic-write writeFileAtomic mode 0o600/dirMode 0o700 语义); 记录数上限 MAX_RECORDS_ENTRIES"
+      - "覆盖保护: 既有文件存在时先 load 校验, 若含 refs 条目/非 ambient record/ignored 顶层键 (secret-bearing 或 foreign) 拒绝覆盖 fail-closed 原文件字节不变; 仅空/形状文档可被 write_shape 替换; symlink/权限过宽同样拒绝"
+      - "reset_aside(stamp_ms 注入 u64, 不读时钟): 缺失=None; 存在 rename 到 <path>.bak-<stamp_ms> 碰撞加 -<ordinal> 有界重试, 内容与权限位不变, fsync 父目录 (document-recovery.ts:216-237, 差异: 无跨进程锁/时间戳注入); symlink 拒绝"
+      - "错误闭集枚举结构化五字段, code 含 DocumentInvalid 带 issue 投影; secret/路径全文不进 Debug/Display/found"
+      - "集成测试临时目录: 缺失 load 空、write->load 往返 ambient 记录+文件 0o600/父目录 0o700 (unix)、secret-bearing 既有文档 load 只出形状且 write 拒绝原文件不变、权限 0o644 load/write 拒绝、symlink 拒绝不写穿、畸形/超大/非 UTF-8 fail-closed、reset 改名+碰撞 ordinal+缺失 None、空文件空 store、边界空路径/超长/非 ASCII key 形状"
+      - "cargo test --workspace 全绿 (基线 952 只增不减), -D warnings 零警告; workspace members 与 AGENTS.md 状态行同步"
+forbidden: [invent-api, secret-in-code-or-log, secret-plaintext-write, blood-mainline, new-third-party-deps, sandbox-implementation, js-evaluator, env-or-cwd-defaults, clock-or-env-read]
+known_differences:
+  - "同步 API + close(self) typestate 替代上游 async/closed 标志/inFlight drain; per-record backup stamp 与 credentials reset stamp_ms 注入替代本地时钟/Date.now(), 不读时钟与 declared_caps=[Cap::Fs] 一致"
+  - "credentials host 只做形状/引用落盘: 上游 refs/grant/api-key secret 值读写、YAML 引擎 (注释保留渲染)、chokidar watcher、withFileLock 跨进程锁、launch-environment 层延后; 本批 JSON 子集文档 (JSON 为 YAML 子集, 上游 YAML 解析器可读), 非 JSON YAML 文档 fail-closed 不误读"
+  - "per-record legacy bootstrap 跳过不安全 key (上游直接拼路径); 记录 symlink 读作 absent、目录 symlink fail-closed (batch34 A2 硬化, 上游 readFile 跟随)"
+  - "Windows fsync_directory no-op 对齐 atomic.ts:42-50; Windows 实机 flush 等效与占用文件替换 tmp 清理验证登记跨平台 CI (batch34 A1), 本机 Linux 不冒充"
+review_record:
+  author: "agy"
+  claude_review: "独立重跑 RUSTFLAGS=-D warnings cargo test --workspace 967 全绿 (952+15), 69 crates, 零警告; 小修 credentials 出处行号 814->818,839,882,939; 生产零 panic/env/时钟 (unwrap_or 除外), 凭据零 secret 值入参/落盘"
+  gemini_review: "gemini-3.1-pro-preview 429, 降 gemini-3-flash-preview (非 P0/sandbox/evaluator 可降档, 已标注): APPROVE 0 Blocking / 3 Advisory (load_shape lstat->open TOCTOU 需 O_NOFOLLOW/openat 登记 host 装配批、unknown-state .deleting 残留清理扫描登记后续 host 批 [Gemini 原文 .unknown 后缀经 Muse 核实为 .deleting]、Windows rename/fsync 实机补测登记跨平台 CI)"
+  status: "待推送 main (snapshot 批准卡)"

@@ -1,0 +1,533 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+use harness_caps::Cap;
+use harness_credentials::{
+    credential_key, credential_ref, parse_credential_key, CredentialRecordKind,
+    CredentialRecordShape,
+};
+use harness_credentials_local::{
+    CredentialsDocumentIssue, DocumentSection, ValidatedCredentialsDocument, CREDENTIALS_FILENAME,
+    MAX_DOCUMENT_BYTES, MAX_RECORDS_ENTRIES, MAX_SPEC_PATH_BYTES,
+};
+use harness_credentials_local_host::{
+    declared_caps, CredentialsFileStore, CredentialsHostErrorCode, CredentialsShape,
+};
+use harness_types::{ErrorCode, JsonLimits};
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let pid = std::process::id();
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "harness-cred-host-test-{label}-{pid}-{nanos:x}-{seq:x}"
+        ));
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o700));
+        }
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write_owner_only_file(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn count_tmp_files(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".credentials.") && n.ends_with(".tmp"))
+        })
+        .count()
+}
+
+#[test]
+fn declared_caps_error_codes_and_missing_or_empty_file_load_empty() {
+    assert_eq!(declared_caps(), vec![Cap::Fs]);
+    for code in CredentialsHostErrorCode::ALL {
+        assert_eq!(CredentialsHostErrorCode::parse(code.as_str()), Some(code));
+        assert_eq!(code.to_string(), code.as_str());
+    }
+    assert_eq!(CredentialsHostErrorCode::parse("UNKNOWN"), None);
+
+    let tmp = TempDir::new("missing-empty");
+    let home = tmp.path().join("home");
+    let store = CredentialsFileStore::in_home(&home).unwrap();
+    assert_eq!(store.path(), home.join(CREDENTIALS_FILENAME).as_path());
+
+    // Missing file -> empty store without creating home directory.
+    assert_eq!(
+        store.load_shape().unwrap(),
+        ValidatedCredentialsDocument::empty()
+    );
+    assert!(!home.exists());
+
+    // Empty and whitespace-only files -> empty store.
+    write_owner_only_file(store.path(), b"");
+    assert_eq!(
+        store.load_shape().unwrap(),
+        ValidatedCredentialsDocument::empty()
+    );
+    write_owner_only_file(store.path(), b"   \n\t\r\n  ");
+    assert_eq!(
+        store.load_shape().unwrap(),
+        ValidatedCredentialsDocument::empty()
+    );
+
+    store.close();
+}
+
+#[test]
+fn write_shape_load_shape_roundtrip_permissions_and_overwrite_of_ambient_shape() {
+    let tmp = TempDir::new("roundtrip");
+    let home = tmp.path().join("nested").join("dsh_home");
+    let store = CredentialsFileStore::in_home(&home).unwrap();
+
+    let k1 = credential_key("llm-pi-ai", "ambient-one").unwrap();
+    let k2 = credential_key("llm-pi-ai", "ambient-two").unwrap();
+    let shape = CredentialsShape::from_ambient_keys([k2.clone(), k1.clone()]).unwrap();
+    assert_eq!(shape.len(), 2);
+    assert!(!shape.is_empty());
+
+    store.write_shape(&shape).unwrap();
+    assert!(store.path().is_file());
+    assert_eq!(count_tmp_files(&home), 0);
+
+    // Exact canonical JSON + trailing newline, deterministic key order.
+    let raw = fs::read_to_string(store.path()).unwrap();
+    assert_eq!(
+        raw,
+        "{\"version\":1,\"refs\":{},\"records\":{\"llm-pi-ai/ambient-one\":{\"kind\":\"api-key\"},\"llm-pi-ai/ambient-two\":{\"kind\":\"api-key\"}}}\n"
+    );
+
+    #[cfg(unix)]
+    {
+        let dir_mode = fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+    }
+
+    let loaded = store.load_shape().unwrap();
+    assert!(loaded.refs.is_empty());
+    assert!(loaded.ignored_keys.is_empty());
+    assert_eq!(loaded.records.len(), 2);
+    for key in [&k1, &k2] {
+        match loaded.records.get(key) {
+            Some(CredentialRecordShape::ApiKey(api)) => assert!(api.is_ambient_confirmed()),
+            other => panic!("expected ambient api-key shape, got {other:?}"),
+        }
+    }
+
+    // Shape-only file CAN be updated with a new shape.
+    let mut updated = shape;
+    assert!(updated.remove_ambient_key(&k1));
+    store.write_shape(&updated).unwrap();
+    let loaded2 = store.load_shape().unwrap();
+    assert_eq!(loaded2.records.len(), 1);
+    assert!(loaded2.records.contains_key(&k2));
+
+    // Empty shape is also valid and overwrites cleanly.
+    store.write_shape(&CredentialsShape::new()).unwrap();
+    let loaded3 = store.load_shape().unwrap();
+    assert_eq!(loaded3, ValidatedCredentialsDocument::empty());
+
+    store.close();
+}
+
+#[test]
+fn secret_bearing_and_foreign_documents_load_shape_only_and_refuse_write_overwrite() {
+    let tmp = TempDir::new("overwrite-protect");
+    let fake_ref_val = "FAKE_DUMMY_NOT_REAL_TOKEN_9876543210";
+    let fake_api_key = "FAKE_DUMMY_APIKEY_VALUE_0011223344";
+    let fake_grant_tok = "FAKE_DUMMY_GRANT_PAYLOAD_AABBCCDD";
+    let fake_foreign_val = "FAKE_FOREIGN_TOOL_ENTRY";
+
+    // 1. Document with `refs` entry: load_shape projects only length/masked; write_shape refuses.
+    let p_refs = tmp.path().join("refs_doc.yaml");
+    let refs_json = format!(
+        "{{\"version\":1,\"refs\":{{\"TEST_PLACEHOLDER_REF\":\"{fake_ref_val}\"}},\"records\":{{}}}}\n"
+    );
+    write_owner_only_file(&p_refs, refs_json.as_bytes());
+    let store_refs = CredentialsFileStore::new(&p_refs).unwrap();
+
+    let loaded = store_refs.load_shape().unwrap();
+    let r = credential_ref("TEST_PLACEHOLDER_REF").unwrap();
+    assert_eq!(loaded.refs[&r].value_len, fake_ref_val.len());
+    assert!(!loaded.refs[&r].masked.contains(fake_ref_val));
+    assert!(!format!("{loaded:?}").contains(fake_ref_val));
+
+    let err = store_refs.write_shape(&CredentialsShape::new()).unwrap_err();
+    assert_eq!(err.code, CredentialsHostErrorCode::OverwriteProtected);
+    assert_eq!(err.clone().into_harness_error().code, ErrorCode::InvalidState);
+    assert!(!format!("{err:?}").contains(fake_ref_val));
+    assert!(!err.to_string().contains(fake_ref_val));
+    assert!(!err.to_string().contains(&p_refs.to_string_lossy().to_string()));
+    assert_eq!(fs::read_to_string(&p_refs).unwrap(), refs_json);
+    store_refs.close();
+
+    // 2. Document with non-ambient api-key record (contains key): write_shape refuses.
+    let p_key = tmp.path().join("key_doc.yaml");
+    let key_json = format!(
+        "{{\"version\":1,\"refs\":{{}},\"records\":{{\"llm-pi-ai/provider\":{{\"kind\":\"api-key\",\"key\":\"{fake_api_key}\"}}}}}}\n"
+    );
+    write_owner_only_file(&p_key, key_json.as_bytes());
+    let store_key = CredentialsFileStore::new(&p_key).unwrap();
+    let loaded_key = store_key.load_shape().unwrap();
+    assert!(!format!("{loaded_key:?}").contains(fake_api_key));
+    assert_eq!(
+        store_key
+            .write_shape(&CredentialsShape::new())
+            .unwrap_err()
+            .code,
+        CredentialsHostErrorCode::OverwriteProtected
+    );
+    assert_eq!(fs::read_to_string(&p_key).unwrap(), key_json);
+    store_key.close();
+
+    // 3. Document with grant record: load_shape projects shape only; write_shape refuses.
+    let p_grant = tmp.path().join("grant_doc.yaml");
+    let grant_json = format!(
+        "{{\"version\":1,\"refs\":{{}},\"records\":{{\"llm-pi-ai/oauth\":{{\"kind\":\"grant\",\"payload\":{{\"token\":\"{fake_grant_tok}\"}}}}}}}}\n"
+    );
+    write_owner_only_file(&p_grant, grant_json.as_bytes());
+    let store_grant = CredentialsFileStore::new(&p_grant).unwrap();
+    let loaded_grant = store_grant.load_shape().unwrap();
+    assert_eq!(
+        loaded_grant.records[&credential_key("llm-pi-ai", "oauth").unwrap()].kind(),
+        CredentialRecordKind::Grant
+    );
+    assert!(!format!("{loaded_grant:?}").contains(fake_grant_tok));
+    assert_eq!(
+        store_grant
+            .write_shape(&CredentialsShape::new())
+            .unwrap_err()
+            .code,
+        CredentialsHostErrorCode::OverwriteProtected
+    );
+    assert_eq!(fs::read_to_string(&p_grant).unwrap(), grant_json);
+    store_grant.close();
+
+    // 4. Document with unknown top-level key (`ignored_keys`): write_shape refuses.
+    let p_foreign = tmp.path().join("foreign_doc.yaml");
+    let foreign_json = format!(
+        "{{\"version\":1,\"refs\":{{}},\"records\":{{}},\"otherTool\":\"{fake_foreign_val}\"}}\n"
+    );
+    write_owner_only_file(&p_foreign, foreign_json.as_bytes());
+    let store_foreign = CredentialsFileStore::new(&p_foreign).unwrap();
+    let loaded_foreign = store_foreign.load_shape().unwrap();
+    assert_eq!(loaded_foreign.ignored_keys, vec!["otherTool".to_string()]);
+    assert_eq!(
+        store_foreign
+            .write_shape(&CredentialsShape::new())
+            .unwrap_err()
+            .code,
+        CredentialsHostErrorCode::OverwriteProtected
+    );
+    assert_eq!(fs::read_to_string(&p_foreign).unwrap(), foreign_json);
+    store_foreign.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_permissions_0644_and_symlinks_rejected_without_path_leak_or_write_through() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("perms-symlink");
+    let perm_path = tmp.path().join("loose.yaml");
+    let valid_doc = "{\"version\":1,\"refs\":{},\"records\":{}}\n";
+    fs::write(&perm_path, valid_doc).unwrap();
+    fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let store_perm = CredentialsFileStore::new(&perm_path).unwrap();
+    let load_err = store_perm.load_shape().unwrap_err();
+    assert_eq!(load_err.code, CredentialsHostErrorCode::InsecureFilePermissions);
+    assert!(load_err.found.contains("644"));
+    assert!(!load_err.to_string().contains(&perm_path.to_string_lossy().to_string()));
+    assert!(!format!("{load_err:?}").contains(&perm_path.to_string_lossy().to_string()));
+    assert_eq!(
+        load_err.into_harness_error().code,
+        ErrorCode::CapabilityDenied
+    );
+
+    // write_shape also refuses loose permissions and leaves file untouched.
+    let write_err = store_perm.write_shape(&CredentialsShape::new()).unwrap_err();
+    assert_eq!(
+        write_err.code,
+        CredentialsHostErrorCode::InsecureFilePermissions
+    );
+    assert_eq!(fs::read_to_string(&perm_path).unwrap(), valid_doc);
+    store_perm.close();
+
+    // Symlink target rejected on load_shape, write_shape, and reset_aside; victim untouched.
+    let victim = tmp.path().join("victim.yaml");
+    write_owner_only_file(&victim, valid_doc.as_bytes());
+    let link = tmp.path().join("link.yaml");
+    symlink(&victim, &link).unwrap();
+
+    let store_link = CredentialsFileStore::new(&link).unwrap();
+    assert_eq!(
+        store_link.load_shape().unwrap_err().code,
+        CredentialsHostErrorCode::SymlinkRejected
+    );
+    assert_eq!(
+        store_link
+            .write_shape(&CredentialsShape::new())
+            .unwrap_err()
+            .code,
+        CredentialsHostErrorCode::SymlinkRejected
+    );
+    assert_eq!(
+        store_link.reset_aside(1_700_000_000_000).unwrap_err().code,
+        CredentialsHostErrorCode::SymlinkRejected
+    );
+    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), valid_doc);
+    store_link.close();
+}
+
+#[test]
+fn malformed_yaml_non_utf8_and_oversized_files_fail_closed_with_redaction() {
+    let tmp = TempDir::new("malformed");
+    let fake_secret = "fake-dummy-malformed-secret-778899";
+
+    // 1. Non-JSON YAML document -> DocumentInvalid(Syntax) without leaking content; write refused.
+    let yaml_path = tmp.path().join("yaml_only.yaml");
+    let yaml_text = format!("version: 1\nrefs:\n  MY_REF: {fake_secret}\n");
+    write_owner_only_file(&yaml_path, yaml_text.as_bytes());
+    let store_yaml = CredentialsFileStore::new(&yaml_path).unwrap();
+    let err = store_yaml.load_shape().unwrap_err();
+    assert_eq!(err.code, CredentialsHostErrorCode::DocumentInvalid);
+    assert_eq!(
+        err.issue,
+        Some(CredentialsDocumentIssue::Syntax {
+            line: Some(1),
+            column: Some(1),
+        })
+    );
+    assert!(!err.to_string().contains(fake_secret));
+    assert!(!format!("{err:?}").contains(fake_secret));
+    assert!(!err.to_string().contains(&yaml_path.to_string_lossy().to_string()));
+    assert_eq!(
+        store_yaml
+            .write_shape(&CredentialsShape::new())
+            .unwrap_err()
+            .code,
+        CredentialsHostErrorCode::DocumentInvalid
+    );
+    assert_eq!(fs::read_to_string(&yaml_path).unwrap(), yaml_text);
+    store_yaml.close();
+
+    // 2. Non-UTF-8 bytes -> DocumentInvalid(Syntax).
+    let bin_path = tmp.path().join("non_utf8.yaml");
+    write_owner_only_file(&bin_path, &[0xff, 0xfe, 0x00, 0xfd]);
+    let store_bin = CredentialsFileStore::new(&bin_path).unwrap();
+    let bin_err = store_bin.load_shape().unwrap_err();
+    assert_eq!(bin_err.code, CredentialsHostErrorCode::DocumentInvalid);
+    assert_eq!(
+        bin_err.issue,
+        Some(CredentialsDocumentIssue::Syntax {
+            line: None,
+            column: None,
+        })
+    );
+    store_bin.close();
+
+    // 3. Invalid schema (version mismatch and invalid ref name) -> DocumentInvalid with issue.
+    let v9_path = tmp.path().join("v9.yaml");
+    write_owner_only_file(&v9_path, b"{\"version\":9}\n");
+    let store_v9 = CredentialsFileStore::new(&v9_path).unwrap();
+    let v9_err = store_v9.load_shape().unwrap_err();
+    assert_eq!(v9_err.code, CredentialsHostErrorCode::DocumentInvalid);
+    assert_eq!(v9_err.issue, Some(CredentialsDocumentIssue::Version));
+    store_v9.close();
+
+    let bad_ref_path = tmp.path().join("bad_ref.yaml");
+    let bad_ref_json = format!(
+        "{{\"version\":1,\"refs\":{{\"{fake_secret}\":\"x\"}}}}\n"
+    );
+    write_owner_only_file(&bad_ref_path, bad_ref_json.as_bytes());
+    let store_bad_ref = CredentialsFileStore::new(&bad_ref_path).unwrap();
+    let bad_ref_err = store_bad_ref.load_shape().unwrap_err();
+    assert_eq!(bad_ref_err.code, CredentialsHostErrorCode::DocumentInvalid);
+    assert_eq!(
+        bad_ref_err.issue,
+        Some(CredentialsDocumentIssue::Entry {
+            section: DocumentSection::Refs,
+            key: None,
+            line: None,
+            column: None,
+        })
+    );
+    assert!(!bad_ref_err.to_string().contains(fake_secret));
+    assert!(!format!("{bad_ref_err:?}").contains(fake_secret));
+    store_bad_ref.close();
+
+    // 4. Oversized file rejected at stat BEFORE full read.
+    let big_path = tmp.path().join("oversized.yaml");
+    write_owner_only_file(&big_path, &vec![b' '; MAX_DOCUMENT_BYTES + 1]);
+    let store_big = CredentialsFileStore::new(&big_path).unwrap();
+    assert_eq!(
+        store_big.load_shape().unwrap_err().code,
+        CredentialsHostErrorCode::LimitExceeded
+    );
+    store_big.close();
+
+    // Tight custom limit rejects smaller file too.
+    let tiny_path = tmp.path().join("tiny.yaml");
+    write_owner_only_file(&tiny_path, b"{\"version\":1,\"refs\":{},\"records\":{}}\n");
+    let store_tiny = CredentialsFileStore::new(&tiny_path)
+        .unwrap()
+        .with_limits(8, JsonLimits::default())
+        .unwrap();
+    assert_eq!(
+        store_tiny.load_shape().unwrap_err().code,
+        CredentialsHostErrorCode::LimitExceeded
+    );
+    store_tiny.close();
+}
+
+#[test]
+fn reset_aside_handles_missing_rename_permissions_and_ordinal_collisions() {
+    let tmp = TempDir::new("reset");
+    let store = CredentialsFileStore::in_home(tmp.path()).unwrap();
+
+    // Missing file -> Ok(None).
+    assert_eq!(store.reset_aside(1_700_000_000_000).unwrap(), None);
+
+    // Existing file (even malformed / 0o644) is moved aside with content & mode preserved.
+    let bad_content = b"corrupt-yaml-bytes";
+    fs::write(store.path(), bad_content).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(store.path(), fs::Permissions::from_mode(0o640)).unwrap();
+
+    let stamp = 1_700_000_123_456u64;
+    let backup0 = store.reset_aside(stamp).unwrap().expect("backup path");
+    assert_eq!(
+        backup0,
+        tmp.path().join(format!("{CREDENTIALS_FILENAME}.bak-{stamp}"))
+    );
+    assert!(!store.path().exists());
+    assert_eq!(fs::read(&backup0).unwrap(), bad_content);
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&backup0).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+    }
+
+    // Collisions with same stamp advance to -1, then -2.
+    write_owner_only_file(store.path(), b"second");
+    let backup1 = store.reset_aside(stamp).unwrap().expect("backup -1");
+    assert_eq!(
+        backup1,
+        tmp.path()
+            .join(format!("{CREDENTIALS_FILENAME}.bak-{stamp}-1"))
+    );
+    assert_eq!(fs::read(&backup1).unwrap(), b"second");
+
+    write_owner_only_file(store.path(), b"third");
+    let backup2 = store.reset_aside(stamp).unwrap().expect("backup -2");
+    assert_eq!(
+        backup2,
+        tmp.path()
+            .join(format!("{CREDENTIALS_FILENAME}.bak-{stamp}-2"))
+    );
+    assert_eq!(fs::read(&backup2).unwrap(), b"third");
+
+    store.close();
+}
+
+#[test]
+fn boundary_paths_limits_non_ascii_keys_and_debug_redaction() {
+    let tmp = TempDir::new("boundaries");
+
+    // Empty, NUL, overlong, bare filename, and root paths rejected without panic.
+    let overlong = format!("/{}", "a".repeat(MAX_SPEC_PATH_BYTES + 1));
+    for bad in ["", "a\0b", &overlong, "bare.yaml", "/"] {
+        assert_eq!(
+            CredentialsFileStore::new(bad).unwrap_err().code,
+            CredentialsHostErrorCode::InvalidPath
+        );
+    }
+    for bad_home in ["", "h\0x", &overlong] {
+        assert_eq!(
+            CredentialsFileStore::in_home(bad_home).unwrap_err().code,
+            CredentialsHostErrorCode::InvalidPath
+        );
+    }
+
+    // Zero limits rejected.
+    let valid_path = tmp.path().join(".credentials.yaml");
+    assert_eq!(
+        CredentialsFileStore::new(&valid_path)
+            .unwrap()
+            .with_limits(0, JsonLimits::default())
+            .unwrap_err()
+            .code,
+        CredentialsHostErrorCode::InvalidPath
+    );
+
+    // Non-ASCII keys cannot even construct a CredentialKey, so CredentialsShape stays valid.
+    assert!(parse_credential_key("scope/中文").is_err());
+    assert!(parse_credential_key("中文/id").is_err());
+
+    // Record count cap enforced on CredentialsShape.
+    let mut shape = CredentialsShape::new();
+    for i in 0..MAX_RECORDS_ENTRIES {
+        let k = credential_key("scope", &format!("k-{i}")).unwrap();
+        assert!(shape.insert_ambient_key(k).unwrap());
+    }
+    let extra = credential_key("scope", "k-overflow").unwrap();
+    assert_eq!(
+        shape.insert_ambient_key(extra).unwrap_err().code,
+        CredentialsHostErrorCode::LimitExceeded
+    );
+
+    // Debug of CredentialsFileStore and CredentialsShape redacts path text and keys.
+    let store = CredentialsFileStore::new(&valid_path).unwrap();
+    let dbg_store = format!("{store:?}");
+    let dbg_shape = format!("{shape:?}");
+    assert!(dbg_store.contains("path_bytes"));
+    assert!(!dbg_store.contains(&tmp.path().to_string_lossy().to_string()));
+    assert!(!dbg_store.contains(".credentials.yaml"));
+    assert!(dbg_shape.contains("ambient_api_keys_count"));
+    assert!(!dbg_shape.contains("scope/k-0"));
+
+    store.close();
+}

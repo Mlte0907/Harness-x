@@ -13,10 +13,15 @@
 //!     [`TmpFileGuard`] guarantees sibling temp-file cleanup on every error path)
 //!   - `upstream/blood-guide/traps.txt:19-28` (Bar v2 payload byte cap, bounded
 //!     `O_EXCL` retry cap, zero panics on empty/NUL/malformed paths)
-//! - **Known differences** (`docs/tasks/M2-batch34.yaml`):
+//! - **Known differences** (`docs/tasks/M2-batch34.yaml`, `docs/tasks/M2-batch35.yaml`):
 //!   - Sibling temp names use `pid + atomic sequence + attempt (no clock read)` with
 //!     bounded `O_EXCL` retries instead of `crypto.randomUUID()`, avoiding extra
 //!     third-party dependencies and without claiming cryptographic randomness.
+//!   - Windows `fsync_directory` is a no-op (aligned with `atomic.ts:42-50`), and
+//!     any `rename` failure runs [`TmpFileGuard`] cleanup; real Windows host
+//!     verification of directory-flush equivalents and read-only/busy target
+//!     replacement cleanup is tracked in cross-platform CI/host batches (not
+//!     claimed as verified on Linux; batch34 Advisory A1).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};

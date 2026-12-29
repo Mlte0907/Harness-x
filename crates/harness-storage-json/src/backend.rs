@@ -40,6 +40,7 @@ use harness_types::{JsonEncodeOptions, JsonLimits, JsonValue};
 
 use crate::atomic::{validate_path_basic, write_atomic_with_limit, DEFAULT_MAX_FILE_BYTES};
 use crate::error::{StorageJsonError, StorageJsonErrorCode};
+use crate::per_record::{open_per_record_unit, PerRecordJsonUnit};
 
 /// Bar v2 cap on simultaneously open units tracked by one [`JsonStorageBackend`].
 pub const MAX_OPEN_UNITS: usize = 256;
@@ -47,7 +48,7 @@ pub const MAX_OPEN_UNITS: usize = 256;
 /// Bar v2 cap on keys accepted in a single [`SingleJsonUnit::delete_records`] batch.
 pub const MAX_DELETE_BATCH_KEYS: usize = MAX_TOTAL_RECORDS;
 
-struct BackendState {
+pub(crate) struct BackendState {
     open_units: Mutex<BTreeSet<String>>,
     closed: AtomicBool,
 }
@@ -60,7 +61,7 @@ impl BackendState {
         }
     }
 
-    fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
 
@@ -73,7 +74,7 @@ impl BackendState {
         guard.clear();
     }
 
-    fn release_unit(&self, name: &str) {
+    pub(crate) fn release_unit(&self, name: &str) {
         let mut guard = self
             .open_units
             .lock()
@@ -224,10 +225,10 @@ impl JsonStorageBackend {
         if descriptor.layout == Some(UnitLayout::PerRecord) {
             return Err(StorageJsonError::new(
                 StorageJsonErrorCode::UnsupportedLayout,
-                "layout None or Some(UnitLayout::Single) in this batch",
+                "layout None or Some(UnitLayout::Single) for open()",
                 "layout=per-record",
                 location,
-                "use single layout; per-record layout is deferred to a subsequent host batch",
+                "call JsonStorageBackend::open_per_record for per-record layout units",
             ));
         }
 
@@ -292,11 +293,116 @@ impl JsonStorageBackend {
         Ok(unit)
     }
 
+    /// Open one `per-record`-layout unit under `root` (`index.ts:49-76`,
+    /// `per-record-unit.ts:31-37`).
+    ///
+    /// - Validates `descriptor` via `harness_storage_domain::validate_unit_descriptor`.
+    /// - Requires `descriptor.layout == Some(UnitLayout::PerRecord)` (`None` /
+    ///   `Some(UnitLayout::Single)` are rejected with a hint to call [`Self::open`]).
+    /// - Rejects opening a unit whose name is already open on this backend.
+    /// - Ensures `root` exists (`mkdir recursive`, mode `0o700` on Unix).
+    /// - Does NOT materialize `<root>/<name>/` until the first write or legacy bootstrap.
+    pub fn open_per_record(
+        &mut self,
+        descriptor: KvUnitDescriptor,
+    ) -> Result<PerRecordJsonUnit, StorageJsonError> {
+        let location =
+            "harness-storage-json::backend::JsonStorageBackend::open_per_record (storage-json/src/index.ts:49-76, per-record-unit.ts:31-37)";
+        if validate_unit_descriptor(&descriptor).is_err() {
+            return Err(StorageJsonError::new(
+                StorageJsonErrorCode::MalformedMedium,
+                "valid KvUnitDescriptor (UNIT_NAME_RE names, valid versions, distinct tables)",
+                format!(
+                    "unit_name_len={}, tables_len={}",
+                    descriptor.name.len(),
+                    descriptor.tables.len()
+                ),
+                location,
+                "fix unit/table names, version bounds, or duplicate entries before opening",
+            ));
+        }
+        if descriptor.layout != Some(UnitLayout::PerRecord) {
+            let found = match descriptor.layout {
+                None => "layout=none",
+                Some(UnitLayout::Single) => "layout=single",
+                Some(UnitLayout::PerRecord) => "layout=per-record",
+            };
+            return Err(StorageJsonError::new(
+                StorageJsonErrorCode::UnsupportedLayout,
+                "layout Some(UnitLayout::PerRecord) for open_per_record()",
+                found,
+                location,
+                "call JsonStorageBackend::open for single-layout units",
+            ));
+        }
+
+        {
+            let guard = self
+                .state
+                .open_units
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.contains(&descriptor.name) {
+                return Err(StorageJsonError::new(
+                    StorageJsonErrorCode::AlreadyOpen,
+                    "unit name not already open on this backend",
+                    format!("open_units_len={}", guard.len()),
+                    location,
+                    "close the existing unit handle before reopening the same unit",
+                ));
+            }
+            if guard.len() >= MAX_OPEN_UNITS {
+                return Err(StorageJsonError::new(
+                    StorageJsonErrorCode::LimitExceeded,
+                    format!("open unit count < {MAX_OPEN_UNITS}"),
+                    format!("open_units_len={}", guard.len()),
+                    location,
+                    "close unused unit handles before opening more units",
+                ));
+            }
+        }
+
+        // Ensure backend root exists with owner-only permissions on Unix (`index.ts:65`).
+        let mut builder = DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(&self.root).map_err(|e| {
+            StorageJsonError::from_io(
+                "create backend root directory",
+                &e,
+                location,
+                "ensure backend root path is writable and not blocked by a file",
+            )
+        })?;
+
+        let unit = open_per_record_unit(
+            descriptor,
+            &self.root,
+            Arc::clone(&self.state),
+            self.max_file_bytes,
+            self.json_limits,
+            self.encode_options,
+        );
+
+        {
+            let mut guard = self
+                .state
+                .open_units
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(unit.descriptor().name.clone());
+        }
+
+        Ok(unit)
+    }
+
     /// Explicitly close this backend, consuming `self` so no further `open`
     /// calls can occur (`index.ts:80-89`; Blood `ownership.txt:39-48` Invariant #4).
     ///
-    /// Any previously opened [`SingleJsonUnit`] handles that were not yet closed
-    /// observe [`StorageJsonErrorCode::Closed`] on subsequent operations.
+    /// Any previously opened [`SingleJsonUnit`] or [`PerRecordJsonUnit`] handles
+    /// that were not yet closed observe [`StorageJsonErrorCode::Closed`] on
+    /// subsequent operations.
     pub fn close(self) {
         self.state.mark_closed();
     }

@@ -1,0 +1,12 @@
+[package]
+name = "harness-credentials-local-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-filesystem shape-only credentials store (.credentials.yaml) for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-credentials = { path = "../harness-credentials" }
+harness-credentials-local = { path = "../harness-credentials-local" }
+harness-types = { path = "../harness-types" }

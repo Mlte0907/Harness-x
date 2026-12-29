@@ -7,6 +7,9 @@
 //!     (closed, malformed-medium, duplicate open)
 //!   - `upstream/dsh/packages/storage/storage-json/src/single-unit.ts:109-151`
 //!     (closed, undeclared table, undeclared global slot)
+//!   - `upstream/dsh/packages/storage/storage-json/src/per-record-unit.ts:192-353`
+//!     (closed, unknown-state quarantine on unrecoverable staged delete,
+//!     undeclared table, undeclared global slot, unsafe per-record key)
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/style.txt:36-46` (closed discriminant enum)
 //!   - `upstream/blood-guide/traps.txt:19-28` & `AGENTS.md` §6 (structured
@@ -22,31 +25,33 @@ use harness_types::{ErrorCode, HarnessError};
 /// Closed machine-routable error codes for `harness-storage-json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StorageJsonErrorCode {
-    /// Caller supplied invalid root path, target path, or limit options.
+    /// Caller supplied invalid root path, target path, record key, backup stamp, or limit options.
     InvalidInput,
-    /// `per-record` layout is deferred to a later host batch and explicitly rejected.
+    /// Layout does not match the called opener (`open` requires `single`, `open_per_record` requires `per-record`).
     UnsupportedLayout,
     /// Unit name is already open on this backend (`index.ts:53-56`).
     AlreadyOpen,
-    /// Operation attempted after backend close (`index.ts:50`, `single-unit.ts:132-135`).
+    /// Operation attempted after backend close (`index.ts:50`, `single-unit.ts:132-135`, `per-record-unit.ts:310-313`).
     Closed,
-    /// Table name was not declared in the unit descriptor (`single-unit.ts:147-151`).
+    /// Table name was not declared in the unit descriptor (`single-unit.ts:147-151`, `per-record-unit.ts:320-324`).
     UndeclaredTable,
-    /// `set_global` called on a unit with `has_global == false` (`single-unit.ts:109-111`).
+    /// `set_global` called on a unit with `has_global == false` (`single-unit.ts:109-111`, `per-record-unit.ts:291-293`).
     GlobalNotDeclared,
     /// On-disk file is invalid UTF-8, invalid JSON, or fails unit envelope validation.
     MalformedMedium,
     /// On-disk unit version is neither current nor listed in `compatible_versions`.
     VersionMismatch,
-    /// Input, payload, file size, batch size, or count exceeded Bar v2 limits.
+    /// Failed batch deletion could not restore staged documents; unit is quarantined until closed (`per-record-unit.ts:264-270`).
+    UnknownState,
+    /// Input, payload, file size, batch size, scan count, or record count exceeded Bar v2 limits.
     LimitExceeded,
-    /// Host filesystem operation failed (`open`, `read`, `write`, `sync`, `rename`, `mkdir`).
+    /// Host filesystem operation failed (`open`, `read`, `write`, `sync`, `rename`, `mkdir`, symlink violation).
     IoError,
 }
 
 impl StorageJsonErrorCode {
     /// All error code variants in declaration order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::InvalidInput,
         Self::UnsupportedLayout,
         Self::AlreadyOpen,
@@ -55,6 +60,7 @@ impl StorageJsonErrorCode {
         Self::GlobalNotDeclared,
         Self::MalformedMedium,
         Self::VersionMismatch,
+        Self::UnknownState,
         Self::LimitExceeded,
         Self::IoError,
     ];
@@ -70,6 +76,7 @@ impl StorageJsonErrorCode {
             Self::GlobalNotDeclared => "GLOBAL_NOT_DECLARED",
             Self::MalformedMedium => "MALFORMED_MEDIUM",
             Self::VersionMismatch => "VERSION_MISMATCH",
+            Self::UnknownState => "UNKNOWN_STATE",
             Self::LimitExceeded => "LIMIT_EXCEEDED",
             Self::IoError => "IO_ERROR",
         }
@@ -86,6 +93,7 @@ impl StorageJsonErrorCode {
             "GLOBAL_NOT_DECLARED" => Some(Self::GlobalNotDeclared),
             "MALFORMED_MEDIUM" => Some(Self::MalformedMedium),
             "VERSION_MISMATCH" => Some(Self::VersionMismatch),
+            "UNKNOWN_STATE" => Some(Self::UnknownState),
             "LIMIT_EXCEEDED" => Some(Self::LimitExceeded),
             "IO_ERROR" => Some(Self::IoError),
             _ => None,
@@ -154,11 +162,12 @@ impl StorageJsonError {
         let code = match err.code {
             StorageErrorCode::VersionMismatch => StorageJsonErrorCode::VersionMismatch,
             StorageErrorCode::Closed => StorageJsonErrorCode::Closed,
+            StorageErrorCode::UnknownState => StorageJsonErrorCode::UnknownState,
             _ => StorageJsonErrorCode::MalformedMedium,
         };
         Self::new(
             code,
-            "valid single-layout JSON unit document",
+            "valid JSON storage document",
             format!("storage_error_code={}", err.code.as_str()),
             location,
             err.fix_hint,
@@ -173,9 +182,9 @@ impl StorageJsonError {
             | StorageJsonErrorCode::UndeclaredTable
             | StorageJsonErrorCode::GlobalNotDeclared
             | StorageJsonErrorCode::LimitExceeded => ErrorCode::InvalidInput,
-            StorageJsonErrorCode::AlreadyOpen | StorageJsonErrorCode::Closed => {
-                ErrorCode::InvalidState
-            }
+            StorageJsonErrorCode::AlreadyOpen
+            | StorageJsonErrorCode::Closed
+            | StorageJsonErrorCode::UnknownState => ErrorCode::InvalidState,
             StorageJsonErrorCode::MalformedMedium => ErrorCode::CorruptLog,
             StorageJsonErrorCode::VersionMismatch => ErrorCode::SequenceMismatch,
             StorageJsonErrorCode::IoError => ErrorCode::IoError,
