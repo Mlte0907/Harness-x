@@ -38,7 +38,7 @@
 //!     enum, Bar v2 stat-before-read size cap, checked arithmetic, directory scan
 //!     and total record caps, zero panics on public APIs, redacted `Debug` and
 //!     error fields)
-//! - **Known differences** (`docs/tasks/M2-batch34.yaml`, `docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch44.yaml`):
+//! - **Known differences** (`docs/tasks/M2-batch34.yaml`, `docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch44.yaml`, `docs/tasks/M2-batch45.yaml`):
 //!   - Synchronous pure-`std` API rather than upstream async/Promise + `inFlight`
 //!     drain; consuming `close(self)` typestate replaces the `closed` flag on the
 //!     handle itself, `&mut JsonStorageBackend` excludes concurrent `open` races
@@ -46,7 +46,11 @@
 //!     backend behind `Mutex<Option<JsonStorageBackend>>` for shared Cordis access.
 //!   - Cordis registration (`apply`/`inject` -> `JsonStorageService::plugin`,
 //!     `STORAGE_JSON_PLUGIN_NAME`, `JSON_BACKEND_NAME`, `STORAGE_JSON_INJECT`)
-//!     landed in M2-batch44 (`docs/tasks/M2-batch44.yaml`).
+//!     landed in M2-batch44 (`docs/tasks/M2-batch44.yaml`); [`SingleJsonUnit`] and
+//!     [`PerRecordJsonUnit`] implement `harness_storage_domain::DomainUnit` in
+//!     M2-batch45 (`docs/tasks/M2-batch45.yaml`) so `storage-domain` mounts over
+//!     `storage-json` through `StorageService` (`PerRecordJsonUnit::set_backup_stamp`
+//!     injects the 12-digit backup stamp with zero clock read).
 //!   - Sibling temp names use `pid + atomic sequence + attempt (no clock read)`
 //!     with bounded `O_EXCL` retries instead of `crypto.randomUUID()`, avoiding
 //!     new third-party dependencies and without claiming cryptographic randomness.

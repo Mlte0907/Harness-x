@@ -1,0 +1,45 @@
+# M2 第四十五批 storage-domain form 装配 (DomainFacility mount('domain') + Domain handle)
+batch: M2-batch45
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch44 邮件复审口径记 Approve 0 阻塞/3 建议, 附件本地未找到不编造; 仓库 docs/tasks/M2-batch44.yaml review_record 记 Gemini flash APPROVE 0 Blocking/5 Advisory (A1-A5 均为肯定项: 名称校验最小泄漏/BTree 确定序/毒化恢复/类型擦除诊断/Debug 脱敏); 以仓库记录为准按 5 条处置: 全部肯定项登记延续不阻塞, 本批新代码延续同标准 (名称有界/BTree 确定序/毒化恢复/结构化诊断/Debug 脱敏), 不冒充新解决; 邮件 3 条与仓库 5 条口径差登记待附件到位核实"
+  - "本批选型 (主人 2026-12-30 按建议批准): storage-domain form 装配, 给 batch44 storage hub mount/form 机制真实消费方闭环; skill Cordis fs/observed 上游 FileSystemSkillProvider 约 1155 行延后; configEditor/profileContext 依赖 loader/app-boot 全套继续延后; sandbox/evaluator 等 Gemini 最高档不做; 不发 0.1.1"
+remaining_after_batch:
+  - "skill Cordis fs/observed + FileSystemSkillProvider 装配、configEditor/profileContext 真实装配、credentials 完整 YAML AST 注释保留渲染、dotenv fallback、legacy flat-layout 自动迁移、session-search sqlite 依赖决策、storage-sqlite backend 活接线、sandbox/evaluator (等 Gemini 最高档) 延后"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 公开 API 输入不可 panic; checked 算术; 名称/路由/打开域数/监听数上限防 DoS; 生产零 unwrap/expect/panic (测试除外, 锁毒化恢复); close/shutdown 终态既有语义不回归"
+  - "零新第三方依赖; 不新增 crate (保持 73); 扩展 harness-storage-domain (facility 新模块) 与 harness-storage-json (unit trait 适配 + 端到端测试); harness-storage-domain 新增 workspace 依赖仅 harness-cordis + harness-storage, 无循环 (storage-json 已依赖 domain, domain 不依赖 storage-json)"
+  - "显式注入 config/opener, 无 env/cwd/clock 默认读取; facility 本体零直接 IO, declared_caps=[] (IO 归 backend 插件 Cap::Fs); secret/记录值零进 Debug/错误/日志 (只报名称/计数/kind)"
+  - "既有公开 API 不回归 (1065 测试只增不减); 模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回, 注入式 opener 差异必须登记 known_differences"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/storage/storage-domain/src/{index,domain,spec,error,events}.ts 全文, upstream/dsh/packages/storage/storage/src/{index,backend}.ts, upstream/blood-guide/, crates/harness-storage-domain/src/lib.rs, crates/harness-storage/src/service.rs, crates/harness-storage-json/src/{lib,service,backend,per_record}.rs, crates/harness-cordis FnPlugin/Inject/Service 签名"
+cards:
+  - card_id: M2-096
+    title: "storage-domain DomainFacility + Domain handle + storage-domain Cordis 插件装配 (mount domain, provide storageDomain)"
+    upstream_group: "packages/storage/storage-domain (domain form facility)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: "harness-storage-domain + harness-storage-json (适配/测试)"
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "Config (storage-domain/src/index.ts:45-67): DomainFacilityConfig { backend: String (必填非空有界), routes: BTreeMap<String,String> (域->后端, 键值非空有界, 条数上限) }; route_for(domain) 命中 routes 否则 backend (index.ts:117); backend_service_keys() 去重确定序 = storage.backend.{name} 全集 (index.ts:217-221); 常量 STORAGE_DOMAIN_PLUGIN_NAME='storage-domain' (index.ts:42), DOMAIN_FORM_NAME='domain' (index.ts:29-33,228), STORAGE_DOMAIN_SERVICE_NAME='storageDomain' (index.ts:35-39,235); 非法 config 结构化拒绝不 panic"
+      - "unit 抽象 (domain.ts KvUnit 消费面 + index.ts:118-160): trait DomainUnit { load_all() -> Result<DomainSnapshot>, put_record/delete_record/delete_records/set_global, backup_record 可选默认不支持, close(self: Box<Self>) }; DomainSnapshot { tables, global: Option<JsonValue> } (null=未写 index.ts:154-160); opener 注入类型: Fn(&str backend_name, KvUnitDescriptor) -> Result<Box<dyn DomainUnit>, HarnessError>, facility 构造注入 (登记差异: 替代 TS backend.kv 结构类型 facet, facet-unsupported 由 opener 返回结构化错误表达 index.ts:119-125)"
+      - "facility open (index.ts:73-176): open(spec) 先 define_domain 校验, reserved 集防重复 already-open (index.ts:114-116, DomainErrorCode 既有词表), 路由解析 backend 名传 opener, opener 失败释放 reserved 可重试; load_all 后仅保留 spec 声明表 (未声明表忽略登记), global 未写 serve initial 不物化 (index.ts:154-160), 已写用注入校验器可选校验 (无 zod, 登记); 失败关闭 unit 并释放 reserved (index.ts:168-175); 成功登记 domains 表, get(name) 诊断查询 (index.ts:183-185), open_names() 确定序, 打开域数上限"
+      - "Domain handle (domain.ts:16-140): name(), table 读 get/entries/keys/size (内存权威快照), put/delete/delete_many/update (update 缺失 missing-key, 变换 panic 隔离结构化拒绝不毒化), global get/set (未声明 global 结构化拒绝), 写路径先落 unit 后改内存再发 changed 事件 (domain.ts:1-5 commit-before-memory), unit 写失败内存不改零事件, delete 缺失不写不发事件返回 false, delete_many 返回实际删除数; changed 监听注册表上限+guard 注销+监听 panic/Err contained 不回滚已落盘写; close() 幂等终态: 关后读写结构化 closed 拒绝, 释放 unit, 通知 facility 释放 reserved 可重开 (index.ts:161-167), close(self)/shutdown 语义登记"
+      - "facility close_all/shutdown (index.ts:192-200,228-234): close_all 关闭全部仍开域并释放 reserved, 幂等; shutdown 后 open 结构化拒绝; Debug 只报 backend/routes 数/打开域数/closed 不含记录值"
+      - "Cordis 插件 (index.ts:42-43,210-237): plugin(Arc<DomainFacility>) -> FnPlugin name='storage-domain', inject required ['storage'] + backend_service_keys() (index.ts:217-221 动态 inject 投影), provide ['storageDomain'], declared_caps=[]; apply locate StorageService, effect 内 mount_form('domain', facility), provide_arc('storageDomain', facility) (index.ts:228-235); dispose 先 close_all 后 unmount (index.ts:229-233 顺序); 无 hub/backend 服务 inject 未满足挂载失败不半注册; 重复挂载 duplicate-mount 失败且首个不受影响、失败方 facility 不被误关 (登记并测试)"
+      - "storage-json 适配: SingleJsonUnit/PerRecordJsonUnit 实现 DomainUnit (load_all global Null->None, put/delete/set_global 透传错误转 HarnessError, per-record backup_record 透传, close 消费释放槽); 端到端集成测试 (临时目录): hub + storage-json 插件 + storage-domain 插件三挂载, hub.form::<DomainFacility>('domain') 与 ctx locate 'storageDomain' 同一实例 (Arc ptr eq), opener 经 hub get_backend::<JsonStorageService> 路由打开 single 域, put/global 落盘, close 后重开读回, dispose domain fiber 后 form 消失且域关闭, dispose json 后 backend 注销"
+      - "cargo test --workspace 全绿 (基线 1065 只增不减), RUSTFLAGS='-D warnings' 零警告; AGENTS.md 状态行同步 (batch44 标已推送 dbaae3e + batch45 条目); crates 数不变 73; harness-storage-domain lib.rs known_differences 中 Cordis/domain wiring 延后条目更新"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, new-crate, sandbox-implementation, js-evaluator, env-or-cwd-defaults, profile-yaml-editing, config-editor-assembly, skill-provider-assembly, sqlite-backend-assembly]
+known_differences:
+  - "同步 API 替代 async open/close/write Promise 链 (index.ts:112, domain.ts); 写串行化由 Mutex 保证, 无 write chain 队列语义登记"
+  - "opener 注入替代 TS backend.kv 结构类型 facet (index.ts:118-125); facet-unsupported 由 opener 结构化错误表达, facility 不直连具体 backend 类型 (防 domain->storage-json 循环依赖)"
+  - "无 zod schema 校验: 记录/global 校验器可选注入, 缺省只做结构投影 (声明表过滤/global initial), invalid-record/backup-and-skip 仅在注入校验器拒绝且 unit 支持 backup_record 时走 (index.ts:131-152), 否则登记延后"
+  - "changed 事件为 facility/domain 监听注册表投影, 非 Cordis ctx.emit('domain/changed') (events.ts:46); 跨 fiber 事件总线接线登记延后"
+  - "名称/路由/打开域/监听上限为 Bar v2 本地硬化, 上游无上限"
+review_record:
+  author: "agy 主写"
+  status: "本地就绪待推送 main (推送批准卡等主人确认)"
+  claude_audit: "独立重跑 RUSTFLAGS=-D warnings cargo test --workspace 1075 全绿 (1065+10), 73 crates, 零警告; 生产零 unwrap/expect/panic; 改动面 11 文件 (8 改 + facility.rs/2 测试新增, 含 Cargo.lock/AGENTS/任务卡)"
+  gemini_review: "gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox 可降档标注): APPROVE 0 Blocking/4 Advisory (肯定项/登记: opener 解耦、backup_stamp app-boot 注入登记、dispose 顺序、update panic 隔离)"
+  next_batch_suggestion: "skill Cordis fs/observed 装配或 storage-sqlite backend; configEditor/profile 仍依赖 loader/app-boot; sandbox/evaluator 等 Gemini 最高档; 不发 0.1.1"

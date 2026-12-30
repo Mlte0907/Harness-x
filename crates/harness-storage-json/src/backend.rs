@@ -33,10 +33,10 @@ use std::sync::{Arc, Mutex};
 use std::os::unix::fs::DirBuilderExt;
 
 use harness_storage_domain::{
-    parse, serialize, validate_unit_descriptor, KvUnitDescriptor, UnitLayout, UnitState,
-    MAX_RECORD_KEY_BYTES, MAX_TOTAL_RECORDS,
+    parse, serialize, validate_unit_descriptor, DomainSnapshot, DomainUnit, KvUnitDescriptor,
+    UnitLayout, UnitState, MAX_RECORD_KEY_BYTES, MAX_TOTAL_RECORDS,
 };
-use harness_types::{JsonEncodeOptions, JsonLimits, JsonValue};
+use harness_types::{HarnessError, JsonEncodeOptions, JsonLimits, JsonValue};
 
 use crate::atomic::{validate_path_basic, write_atomic_with_limit, DEFAULT_MAX_FILE_BYTES};
 use crate::error::{StorageJsonError, StorageJsonErrorCode};
@@ -809,6 +809,43 @@ impl SingleJsonUnit {
         let encoded = serialize(&self.descriptor.name, &self.state, self.encode_options)
             .map_err(|err| StorageJsonError::from_storage_error(err, location))?;
         write_atomic_with_limit(&self.path, encoded.as_bytes(), self.max_file_bytes)
+    }
+}
+
+impl DomainUnit for SingleJsonUnit {
+    fn load_all(&self) -> Result<DomainSnapshot, HarnessError> {
+        let snap = SingleJsonUnit::load_all(self).map_err(StorageJsonError::into_harness_error)?;
+        let global = match snap.global {
+            JsonValue::Null => None,
+            other => Some(other),
+        };
+        Ok(DomainSnapshot {
+            tables: snap.tables,
+            global,
+        })
+    }
+
+    fn put_record(&mut self, table: &str, key: &str, value: JsonValue) -> Result<(), HarnessError> {
+        SingleJsonUnit::put_record(self, table, key, value)
+            .map_err(StorageJsonError::into_harness_error)
+    }
+
+    fn delete_record(&mut self, table: &str, key: &str) -> Result<(), HarnessError> {
+        SingleJsonUnit::delete_record(self, table, key)
+            .map_err(StorageJsonError::into_harness_error)
+    }
+
+    fn delete_records(&mut self, table: &str, keys: &[String]) -> Result<(), HarnessError> {
+        SingleJsonUnit::delete_records(self, table, keys)
+            .map_err(StorageJsonError::into_harness_error)
+    }
+
+    fn set_global(&mut self, value: JsonValue) -> Result<(), HarnessError> {
+        SingleJsonUnit::set_global(self, value).map_err(StorageJsonError::into_harness_error)
+    }
+
+    fn close(self: Box<Self>) {
+        SingleJsonUnit::close(*self);
     }
 }
 

@@ -7,4 +7,6 @@ description = "Pure-std DeepSeek storage, storage-domain, storage-json format, a
 
 [dependencies]
 harness-caps = { path = "../harness-caps" }
+harness-cordis = { path = "../harness-cordis" }
+harness-storage = { path = "../harness-storage" }
 harness-types = { path = "../harness-types" }

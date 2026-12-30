@@ -46,10 +46,10 @@ use std::sync::Arc;
 use std::os::unix::fs::DirBuilderExt;
 
 use harness_storage_domain::{
-    is_valid_per_record_key, parse_record, serialize_record, KvUnitDescriptor,
-    MAX_SAFE_INTEGER_I64, MAX_TOTAL_RECORDS,
+    is_valid_per_record_key, parse_record, serialize_record, DomainSnapshot, DomainUnit,
+    KvUnitDescriptor, MAX_SAFE_INTEGER_I64, MAX_TOTAL_RECORDS,
 };
-use harness_types::{parse_json_with_limits, JsonEncodeOptions, JsonLimits, JsonValue};
+use harness_types::{parse_json_with_limits, HarnessError, JsonEncodeOptions, JsonLimits, JsonValue};
 
 use crate::atomic::{fsync_directory, write_atomic_with_limit};
 use crate::backend::{BackendState, UnitSnapshot, MAX_DELETE_BATCH_KEYS};
@@ -57,6 +57,11 @@ use crate::error::{StorageJsonError, StorageJsonErrorCode};
 
 /// Exact byte length of a `YYYYMMDDHHmm` backup stamp (`per-record-unit.ts:342-345`).
 pub const BACKUP_STAMP_LEN: usize = 12;
+
+/// Deterministic placeholder backup stamp used by [`DomainUnit::backup_record`]
+/// when no caller stamp has been configured via [`PerRecordJsonUnit::set_backup_stamp`]
+/// (zero wall-clock read, Invariant #3).
+const DEFAULT_DOMAIN_BACKUP_STAMP: &str = "000000000000";
 
 /// Bar v2 cap on total directory entries scanned during one [`PerRecordJsonUnit::load_all`].
 pub const MAX_DIR_SCAN_ENTRIES: usize = 65_536;
@@ -79,6 +84,7 @@ pub struct PerRecordJsonUnit {
     encode_options: JsonEncodeOptions,
     closed: bool,
     unusable: Option<StorageJsonError>,
+    backup_stamp: String,
 }
 
 impl fmt::Debug for PerRecordJsonUnit {
@@ -112,6 +118,7 @@ pub(crate) fn open_per_record_unit(
         encode_options,
         closed: false,
         unusable: None,
+        backup_stamp: DEFAULT_DOMAIN_BACKUP_STAMP.to_owned(),
     }
 }
 
@@ -534,6 +541,17 @@ impl PerRecordJsonUnit {
         write_atomic_with_limit(&global_path, encoded.as_bytes(), self.max_file_bytes)
     }
 
+    /// Configure the explicit 12-digit `YYYYMMDDHHmm` stamp used when
+    /// [`DomainUnit::backup_record`] delegates to [`Self::backup_record`]
+    /// (zero wall-clock read, Invariant #3).
+    pub fn set_backup_stamp(&mut self, stamp: &str) -> Result<(), StorageJsonError> {
+        let location =
+            "harness-storage-json::per_record::PerRecordJsonUnit::set_backup_stamp";
+        validate_backup_stamp(stamp, location)?;
+        self.backup_stamp = stamp.to_owned();
+        Ok(())
+    }
+
     /// Consume this unit handle and release its open slot on the owning
     /// [`crate::JsonStorageBackend`] (`per-record-unit.ts:299-307`;
     /// Blood `ownership.txt:39-48` Invariant #4).
@@ -574,6 +592,62 @@ impl PerRecordJsonUnit {
             ));
         }
         Ok(self.dir.join(table))
+    }
+}
+
+fn map_per_record_domain_error(err: StorageJsonError) -> HarnessError {
+    if err.code == StorageJsonErrorCode::UnknownState {
+        let found = format!("storage_error=unknown-state; {}", err.found);
+        return HarnessError::new(
+            harness_types::ErrorCode::InvalidState,
+            err.expected,
+            found,
+            err.location,
+            err.fix_hint,
+        );
+    }
+    err.into_harness_error()
+}
+
+impl DomainUnit for PerRecordJsonUnit {
+    fn load_all(&self) -> Result<DomainSnapshot, HarnessError> {
+        let snap = PerRecordJsonUnit::load_all(self).map_err(map_per_record_domain_error)?;
+        let global = match snap.global {
+            JsonValue::Null => None,
+            other => Some(other),
+        };
+        Ok(DomainSnapshot {
+            tables: snap.tables,
+            global,
+        })
+    }
+
+    fn put_record(&mut self, table: &str, key: &str, value: JsonValue) -> Result<(), HarnessError> {
+        PerRecordJsonUnit::put_record(self, table, key, value)
+            .map_err(map_per_record_domain_error)
+    }
+
+    fn delete_record(&mut self, table: &str, key: &str) -> Result<(), HarnessError> {
+        PerRecordJsonUnit::delete_record(self, table, key).map_err(map_per_record_domain_error)
+    }
+
+    fn delete_records(&mut self, table: &str, keys: &[String]) -> Result<(), HarnessError> {
+        PerRecordJsonUnit::delete_records(self, table, keys).map_err(map_per_record_domain_error)
+    }
+
+    fn set_global(&mut self, value: JsonValue) -> Result<(), HarnessError> {
+        PerRecordJsonUnit::set_global(self, value).map_err(map_per_record_domain_error)
+    }
+
+    fn backup_record(&mut self, table: &str, key: &str) -> Result<Option<String>, HarnessError> {
+        let stamp = self.backup_stamp.clone();
+        let moved = PerRecordJsonUnit::backup_record(self, table, key, &stamp)
+            .map_err(map_per_record_domain_error)?;
+        Ok(Some(moved.to_string_lossy().into_owned()))
+    }
+
+    fn close(self: Box<Self>) {
+        PerRecordJsonUnit::close(*self);
     }
 }
 

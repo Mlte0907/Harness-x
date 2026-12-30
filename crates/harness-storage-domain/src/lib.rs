@@ -21,6 +21,12 @@
 //!     (`DomainErrorCode` 5 variants, `InvalidRecordDetail`, `DomainError`)
 //!   - `upstream/dsh/packages/storage/storage-domain/src/events.ts:11-48`
 //!     (`DomainChanged`, `DomainChangedPut`, `DomainChangedDeleted`, `'domain/changed'`)
+//!   - `upstream/dsh/packages/storage/storage-domain/src/index.ts:29-237`
+//!     (`DomainFacility`, `Config`, `apply` Cordis plugin mounting `'domain'` and
+//!     providing `'storageDomain'`)
+//!   - `upstream/dsh/packages/storage/storage-domain/src/domain.ts:1-408`
+//!     (`Domain`, `DomainTable`, `DomainGlobal`, commit-before-memory, `unknown-state`
+//!     quarantine, post-commit listener containment, idempotent `close`)
 //!   - `upstream/dsh/packages/storage/storage-json/src/format.ts:15-129`
 //!     (`UnitState` :15-19, `serialize` :27-38, `parse` :46-91, `serializeRecord` :101-103,
 //!     `parseRecord` :118-129)
@@ -41,10 +47,17 @@
 //!     public APIs, structured five-field [`HarnessError`] per `AGENTS.md` §6)
 //!   - Record values, global singleton values, and record keys never appear verbatim
 //!     in `Debug` output (kind/length/count only).
-//! - **Known differences** (`docs/tasks/M2-batch30.yaml`):
-//!   - Existing `crates/harness-storage` (M1.5 hub/KV) is untouched; reconciliation
-//!     and live backend/domain/Cordis/SQLite/atomic-JSON wiring are deferred to the
-//!     host wiring batch.
+//! - **Known differences** (`docs/tasks/M2-batch30.yaml`, `docs/tasks/M2-batch45.yaml`):
+//!   - Cordis storage hub (`harness-storage::StorageService`), `storage-json`
+//!     atomic backend & Cordis plugin (`harness-storage-json`, batches 34/35/44),
+//!     and `storage-domain` [`facility`] (`DomainFacility`, [`Domain`], Cordis
+//!     plugin mounting `'domain'` and providing `'storageDomain'`, batch 45) are
+//!     wired; live `storage-sqlite` backend and cross-fiber Cordis `'domain/changed'`
+//!     event bus wiring remain deferred.
+//!   - `facility` uses synchronous `Mutex`-serialized APIs and an explicitly
+//!     injected [`DomainUnitOpener`] (replacing TS structural `backend.kv` facets
+//!     and keeping `harness-storage-domain` independent of concrete backend crates);
+//!     see [`facility`] module docs for complete `known_differences`.
 //!   - `storage-json` [`serialize`] preserves exact upstream top-level key order
 //!     (`unit`: `name`, `version`; then `global`; then `tables`) and [`serialize_record`]
 //!     preserves exact key order (`version`, `record`), while nested `JsonValue::Object`
@@ -57,6 +70,15 @@
 //!     counts, and JSON depth/nodes/bytes fail-closed.
 
 #![forbid(unsafe_code)]
+
+pub mod facility;
+
+pub use facility::{
+    domain_unknown_state_error, Domain, DomainFacility, DomainFacilityConfig, DomainGlobal,
+    DomainListenerGuard, DomainSnapshot, DomainTable, DomainUnit, DomainUnitOpener,
+    DomainValidator, DOMAIN_FORM_NAME, MAX_CHANGED_LISTENERS, MAX_DOMAIN_ROUTES,
+    MAX_OPEN_DOMAINS, STORAGE_DOMAIN_PLUGIN_NAME, STORAGE_DOMAIN_SERVICE_NAME,
+};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;

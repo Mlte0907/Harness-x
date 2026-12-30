@@ -553,6 +553,8 @@ name = "harness-storage-domain"
 version = "0.1.0"
 dependencies = [
  "harness-caps",
+ "harness-cordis",
+ "harness-storage",
  "harness-types",
 ]
 
