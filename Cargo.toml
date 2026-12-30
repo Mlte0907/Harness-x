@@ -74,6 +74,7 @@ members = [
     "crates/harness-settings-host",
     "crates/harness-settings-forms",
     "crates/harness-skill-host",
+    "crates/harness-session-query-sqlite",
     "crates/harness-cli",
 ]
 
