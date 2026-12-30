@@ -1,0 +1,36 @@
+# M2 第五十三批 credentials 完整 YAML AST 注释保留编辑
+batch: M2-batch53
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch52 复审 4 Advisory 全部登记延续不阻塞, 无顺手修 (按仓库登记口径)"
+  - "选型 (主人 2026-12-30 继续): credentials 完整 YAML AST 注释保留编辑; configEditor 真实装配 (loader/hmr) 继续延后; sandbox/evaluator 等 Gemini 最高档; 不发 0.1.1"
+remaining_after_batch:
+  - "configEditor 真实装配 (loader 活快照/hmr exclusive/文件锁/YAML AST 注释保留编辑/commit 回滚/reconcile), sandbox/evaluator (等最高档) 延后"
+hard_constraints:
+  - "Bar v2: 公开 API 输入不可 panic; checked 算术; 条目/字节有界; 生产零 unwrap/expect/panic; secret 值零进 Debug/错误/日志 (哨兵测试)"
+  - "零新第三方依赖; crates 保持 78; 不改版本号不碰 upstream; 既有公开 API 不回归 (1168 只增不减)"
+  - "动手前必读: AGENTS.md, upstream packages/credentials/credentials-local/src/index.ts:520-610 (mutableDocument/renderRef/renderRecord/deleteSectionEntry), crates/harness-credentials-local-host/src/secret.rs 与 records.rs 现有写路径 (grep 核实签名), upstream/blood-guide/"
+cards:
+  - card_id: M2-104
+    title: "harness-credentials-local-host: 注释保留 YAML 文档编辑 (mutableDocument 对照)"
+    upstream_group: "packages/credentials/credentials-local"
+    target_crate: "harness-credentials-local-host (扩展, 不新 crate)"
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "对照 mutableDocument/renderRef/renderRecord :528-575: 在既有文档文本上 set/delete 一个 ref 或 record 时, 未触及条目的注释、空行、键序、值拼写 (引号风格/大整数原文) 逐字节保留; version 戳每次编辑写入/重写为 DOCUMENT_VERSION"
+      - "对照 deleteSectionEntry :584-603: 删除 section 首条目时其上方注释块随之删除 (不转移到新首条目); 删除非首条目保留其余注释; section 变空后不留孤儿注释"
+      - "新条目插入位置确定性 (section 末尾), 新 section 创建顺序 version/refs/records 与既有渲染一致; 外来顶层键 (ignoredKeys) 原文保留不丢弃"
+      - "无法安全行级编辑的结构 (flow mapping/anchor/alias/多行标量/指令行等) fail-closed 回落既有确定性渲染或结构化拒绝, 不得静默改写丢注释冒充保留; 回落路径在 known_differences 登记"
+      - "编辑结果必须能被既有 parse 路径重新解析且语义等价 (round-trip 测试); secret 哨兵零回显; 有界 (文档字节/行数/条目上限) 超限结构化错误"
+      - "测试: 注释保留 set/delete、首条目注释删除、空行/键序/大整数/外来键保留、flow 回落、round-trip、哨兵; cargo test --workspace 全绿 -D warnings 零警告; AGENTS.md 状态行同步 batch52 已推送 1f36642 + batch53 条目; crates 78"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, sandbox-implementation, js-evaluator, loader-hmr-live-assembly]
+known_differences:
+  - "零新第三方依赖 (不引入完整 YAML CST/AST 库): 在既有 block-style YAML 文本上实现行级结构编辑器 (`src/yaml_edit.rs`, 内部 `pub(crate)` 无新增公开 API), 逐字节保留未触及条目的注释、空行、行尾注释、键序、引号风格、大整数原文 (`9007199254740993` 及超 `i64::MAX` 整数)、同级 `|`/`|-`/`>`/`>-` 块标量与外来顶层键, 并对齐 `deleteSectionEntry` 首条目注释随删与空 section `{}` 无孤儿注释"
+  - "无法安全行级编辑的 YAML 结构 fail-closed 回落既有确定性渲染 `render_yaml_document` (经 `YamlEditFallbackReason` 显式分类, 不静默破坏结构): 根或目标 section 非空 flow mapping/sequence、多行 flow 集合、YAML anchor (`&`) / alias (`*`)、显式 tag (`!`)、显式复杂键 (`?`)、指令行 (`%`) 与文档标记 (`---`/`...`)、多行引号/plain 标量、`|+`/`>+` 或显式缩进数字块标量、tab 缩进、裸 `\\r`、零缩进块序列项及不规则缩进/复杂转义键; 资源超限 (`max_document_bytes` / `MAX_EDIT_LINES = 65_536` / `max_depth` / 条目上限) 直接返回 `LimitExceeded` 绝不回落"
+  - "新写入或更新的 ref 值与 record 标量统一按 YAML 1.2 双引号字符串输出 (防 YAML 关键字/注入误解析, 与既有 `refs_special_characters_unicode_and_keyword_keys_roundtrip` 契约一致), 未触及条目保持原拼写不变; `records` 新写字段按 `BTreeMap` 顺序渲染 (与既有 `render_map_entry` 一致), 未触及 record 保持原字段顺序逐字节不变"
+  - "不缓存明文文档文本: 写路径在写锁内通过 `ZeroizingString` 临时持有原文本, 编辑提交或出错返回时尽力覆写归零 (safe Rust `#![forbid(unsafe_code)]`, 非密码学 zeroize 保证), 且每次提交前强制执行 `parse_text_to_config_and_json` + `validate_credentials_document` + `ConfigValue::Map` 语义等价 round-trip 校验"
+review_record:
+  author: "agy主写"
+  reviewer: "Gemini gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox 已标注): APPROVE, 3 项确认核实属实 (大整数逐字保留/哨兵零回显/既有 withFileLock) / 4 Advisory 登记延续"
+  tests: "RUSTFLAGS=-D warnings cargo test --workspace 全绿: 78 crates, 1178 passed / 0 failed (+10), 零警告, Muse 独立重跑核实"

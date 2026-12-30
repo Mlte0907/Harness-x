@@ -40,7 +40,7 @@
 //!     codes, Bar v2 `MAX_CREDENTIAL_VALUE_BYTES` / `MAX_REFS_ENTRIES` /
 //!     `MAX_TOP_LEVEL_KEYS` / `max_document_bytes` caps, checked arithmetic,
 //!     redacted `Debug`/errors, zero panics on public APIs)
-//! - **Known differences** (`docs/tasks/M2-batch41.yaml` M2-092, `docs/tasks/M2-batch50.yaml` M2-101):
+//! - **Known differences** (`docs/tasks/M2-batch41.yaml` M2-092, `docs/tasks/M2-batch50.yaml` M2-101, `docs/tasks/M2-batch53.yaml` M2-104):
 //!   - Synchronous API with explicit `env_fallback` table or optional
 //!     [`harness_launch_environment::LaunchEnvironmentSnapshot`] injection
 //!     replaces async `LocalCredentialProvider` + ambient `process.env` reads.
@@ -49,14 +49,19 @@
 //!     layer (matching `describe_local_ref_layers`; upstream `dotenvFallback`
 //!     calls `getFrom(ref, ['project-env', 'user-env'])` so an explicit empty
 //!     `project-env` entry stops before `user-env`).
-//!   - YAML output is rendered from the parsed [`ConfigValue`] tree (deterministic
-//!     top-level order `version`, `refs`, `records`, then `BTreeMap`-sorted
-//!     unknown keys; empty `refs` kept as `refs: {}` matching upstream
-//!     `deleteIn(['refs', ref])`). Comments, anchors, and original key order are
-//!     not preserved; full comment-preserving YAML AST editing is deferred.
-//!   - `records` secret payload mutation (`modifyRecord`/`deleteRecord`) is
-//!     deferred; existing `records` and unknown top-level keys are preserved
-//!     semantically intact across `set_ref` and `unset_ref`.
+//!   - Existing block-style YAML documents are edited in place via
+//!     `yaml_edit::apply_comment_preserving_edit` (preserving untouched comments,
+//!     blank lines, key order, value spellings, big integer literals, sibling
+//!     `|-`/`|`/`>-`/`>` block scalars, and unknown top-level keys byte-for-byte;
+//!     newly written/updated ref values are emitted as YAML 1.2 double-quoted
+//!     scalars; removing the last ref emits `refs: {}` without orphan comments).
+//!     Fresh documents and documents using constructs outside the safe line-level
+//!     subset (root/target-section flow mappings, multi-line flow, anchors/
+//!     aliases, tags, explicit keys, directives/markers, multi-line quoted/plain
+//!     scalars, `|+`/`>+`/indent-digit block scalars, tabs, bare `\r`) fall back
+//!     fail-closed to deterministic `render_yaml_document` (`version`, `refs`,
+//!     `records`, then `BTreeMap`-sorted unknown keys) with full round-trip
+//!     semantic verification.
 //!   - [`SecretValue`]'s `Drop` overwrite is best-effort in safe Rust
 //!     (`#![forbid(unsafe_code)]`) and is not a cryptographic zeroization
 //!     guarantee.
@@ -77,6 +82,9 @@ use harness_launch_environment::{LaunchEnvironmentSnapshot, LaunchEnvironmentSou
 
 use crate::error::{CredentialsHostError, CredentialsHostErrorCode};
 use crate::watch::ContentFingerprint;
+use crate::yaml_edit::{
+    apply_comment_preserving_edit, CommentPreservingOutcome, DocumentEdit, ZeroizingString,
+};
 use crate::{
     parse_bytes_to_config_and_json, parse_text_to_config_and_json, probe_raw_bytes,
     CredentialsFileStore,
@@ -462,9 +470,8 @@ impl CredentialsFileStore {
         .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?;
 
         let result = (|| -> Result<ContentFingerprint, CredentialsHostError> {
-            let mut root = self
-                .read_validated_config_tree(location)?
-                .unwrap_or_default();
+            let (existing_text, maybe_root) = self.read_validated_text_and_tree(location)?;
+            let mut root = maybe_root.unwrap_or_default();
 
             let mut refs_map = match root.remove("refs") {
                 None | Some(ConfigValue::Null) => BTreeMap::new(),
@@ -517,7 +524,16 @@ impl CredentialsFileStore {
                 ));
             }
 
-            self.render_verify_and_commit(&root, parent, location)
+            self.edit_verify_and_commit(
+                existing_text.as_ref().map(ZeroizingString::as_str),
+                DocumentEdit::SetRef {
+                    key: reference.as_str(),
+                    value: value.expose_secret(),
+                },
+                &root,
+                parent,
+                location,
+            )
         })();
         lock.release();
         drop(value);
@@ -579,7 +595,8 @@ impl CredentialsFileStore {
         .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?;
 
         let result = (|| -> Result<Option<ContentFingerprint>, CredentialsHostError> {
-            let Some(mut root) = self.read_validated_config_tree(location)? else {
+            let (existing_text, maybe_root) = self.read_validated_text_and_tree(location)?;
+            let Some(mut root) = maybe_root else {
                 return Ok(None);
             };
 
@@ -603,7 +620,15 @@ impl CredentialsFileStore {
             root.insert("version".to_string(), ConfigValue::Int(DOCUMENT_VERSION));
             root.insert("refs".to_string(), ConfigValue::Map(refs_map));
 
-            let fp = self.render_verify_and_commit(&root, parent, location)?;
+            let fp = self.edit_verify_and_commit(
+                existing_text.as_ref().map(ZeroizingString::as_str),
+                DocumentEdit::DeleteRef {
+                    key: reference.as_str(),
+                },
+                &root,
+                parent,
+                location,
+            )?;
             Ok(Some(fp))
         })();
         lock.release();
@@ -644,15 +669,98 @@ impl CredentialsFileStore {
         }
     }
 
-    pub(crate) fn render_verify_and_commit(
+    pub(crate) fn read_validated_text_and_tree(
         &self,
+        location: &'static str,
+    ) -> Result<(Option<ZeroizingString>, Option<BTreeMap<String, ConfigValue>>), CredentialsHostError>
+    {
+        let Some((bytes, _fp)) =
+            probe_raw_bytes(self.path(), self.max_document_bytes_value(), location)?
+        else {
+            return Ok((None, None));
+        };
+        let text = match String::from_utf8(bytes) {
+            Ok(s) => ZeroizingString::new(s),
+            Err(e) => {
+                let valid_up_to = e.utf8_error().valid_up_to();
+                overwrite_bytes_best_effort(e.into_bytes());
+                return Err(CredentialsHostError::invalid_document(
+                    CredentialsDocumentIssue::Syntax {
+                        line: None,
+                        column: None,
+                    },
+                    "valid UTF-8 credentials document",
+                    format!("invalid_utf8_at={valid_up_to}"),
+                    location,
+                ));
+            }
+        };
+        let Some((config_val, json_val)) = parse_text_to_config_and_json(
+            text.as_str(),
+            self.max_document_bytes_value(),
+            self.json_limits_value(),
+            location,
+        )?
+        else {
+            return Ok((Some(text), None));
+        };
+        validate_credentials_document(&json_val, None)
+            .map_err(|err| CredentialsHostError::from_local_err(err, location))?;
+
+        match config_val {
+            ConfigValue::Null => Ok((Some(text), None)),
+            ConfigValue::Map(map) if map.is_empty() => Ok((Some(text), None)),
+            ConfigValue::Map(map) => Ok((Some(text), Some(map))),
+            _ => Err(CredentialsHostError::invalid_document(
+                CredentialsDocumentIssue::Content,
+                "top-level YAML mapping",
+                "non-mapping root",
+                location,
+            )),
+        }
+    }
+
+    pub(crate) fn edit_verify_and_commit(
+        &self,
+        existing_text: Option<&str>,
+        edit: DocumentEdit<'_>,
+        expected_root: &BTreeMap<String, ConfigValue>,
+        parent: &std::path::Path,
+        location: &'static str,
+    ) -> Result<ContentFingerprint, CredentialsHostError> {
+        let max_bytes = self.max_document_bytes_value();
+        let limits = self.json_limits_value();
+
+        let rendered = match existing_text {
+            Some(raw_text) => {
+                match apply_comment_preserving_edit(
+                    raw_text,
+                    edit,
+                    limits.max_depth,
+                    max_bytes,
+                    location,
+                )? {
+                    CommentPreservingOutcome::Edited(edited) => edited,
+                    CommentPreservingOutcome::Fallback(_reason) => {
+                        render_yaml_document(expected_root, limits.max_depth, max_bytes, location)?
+                    }
+                }
+            }
+            None => render_yaml_document(expected_root, limits.max_depth, max_bytes, location)?,
+        };
+
+        self.verify_and_commit_rendered(rendered, expected_root, parent, location)
+    }
+
+    fn verify_and_commit_rendered(
+        &self,
+        rendered: String,
         root: &BTreeMap<String, ConfigValue>,
         parent: &std::path::Path,
         location: &'static str,
     ) -> Result<ContentFingerprint, CredentialsHostError> {
         let max_bytes = self.max_document_bytes_value();
         let limits = self.json_limits_value();
-        let rendered = render_yaml_document(root, limits.max_depth, max_bytes, location)?;
 
         // Round-trip verify before touching disk: re-parse through the read
         // path, validate against version-1 schema, and require exact tree
@@ -769,7 +877,7 @@ pub(crate) fn render_yaml_document(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_map_entry(
+pub(crate) fn render_map_entry(
     key: &str,
     value: &ConfigValue,
     indent: usize,
@@ -1022,7 +1130,7 @@ fn is_safe_plain_yaml_key(key: &str) -> bool {
     )
 }
 
-fn render_yaml_key(
+pub(crate) fn render_yaml_key(
     key: &str,
     max_bytes: usize,
     out: &mut String,
@@ -1159,7 +1267,7 @@ fn push_indent(
     Ok(())
 }
 
-fn push_checked(
+pub(crate) fn push_checked(
     out: &mut String,
     piece: &str,
     max_bytes: usize,

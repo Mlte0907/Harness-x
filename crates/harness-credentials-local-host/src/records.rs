@@ -33,18 +33,21 @@
 //!     `MAX_RECORD_ENV_ENTRIES` / `MAX_CREDENTIAL_VALUE_BYTES` /
 //!     `DEFAULT_GRANT_JSON_LIMITS` / `max_document_bytes` caps, checked
 //!     arithmetic, redacted `Debug`/errors, zero panics on public APIs)
-//! - **Known differences** (`docs/tasks/M2-batch42.yaml` M2-093):
+//! - **Known differences** (`docs/tasks/M2-batch42.yaml` M2-093, `docs/tasks/M2-batch53.yaml` M2-104):
 //!   - Synchronous API with `FnOnce` mutator replaces async `modifyRecord` +
 //!     promise `enqueue` chain; cross-process exclusion relies on the sibling
 //!     writer lock (`<path>.lock`), while in-process concurrent callers serialize
 //!     their own mutations.
-//!   - Rendered YAML uses the parsed [`ConfigValue`] subset renderer (`secret.rs`)
-//!     with round-trip semantic verification rather than a comment-preserving
-//!     YAML AST editor; comments, anchors, and original key order are not
-//!     preserved. Removing the last record retains `records: {}` matching
-//!     upstream `document.deleteIn(['records', key])`.
-//!   - `credentials/record-updated` Cordis event fan-out is deferred (no Cordis
-//!     service wiring); watcher shape self-write suppression remains active.
+//!   - Existing block-style YAML documents are edited in place via
+//!     `yaml_edit::apply_comment_preserving_edit` (preserving untouched comments,
+//!     blank lines, key order, untouched record/ref formatting, big integers, and
+//!     unknown top-level keys; wholesale-replacing the edited record node and
+//!     removing a deleted first record's leading comment block without
+//!     transferring it to the next record; removing the last record emits
+//!     `records: {}` with no orphan comments). Documents outside the safe
+//!     line-level subset fall back fail-closed to deterministic
+//!     `render_yaml_document`, with full round-trip semantic verification before
+//!     commit.
 //!   - Grant payloads are carried in `harness_types::JsonValue` (`Int(i64)` /
 //!     finite `Float(f64)`); out-of-range integers and YAML `.inf`/`.nan` are
 //!     rejected per `assertJsonValue` semantics.
@@ -71,6 +74,7 @@ use harness_types::{JsonLimits, JsonValue};
 use crate::error::{CredentialsHostError, CredentialsHostErrorCode};
 use crate::secret::SecretValue;
 use crate::watch::ContentFingerprint;
+use crate::yaml_edit::{DocumentEdit, ZeroizingString};
 use crate::{config_value_to_json, json_value_to_config, CredentialsFileStore};
 
 /// Host-side secret-bearing credential record (`credentials/src/types.ts:38-60`).
@@ -331,9 +335,8 @@ impl CredentialsFileStore {
         .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?;
 
         let result = (|| -> Result<(Option<CredentialRecord>, Option<ContentFingerprint>), CredentialsHostError> {
-            let mut root = self
-                .read_validated_config_tree(location)?
-                .unwrap_or_default();
+            let (existing_text, maybe_root) = self.read_validated_text_and_tree(location)?;
+            let mut root = maybe_root.unwrap_or_default();
 
             let mut records_map = match root.remove("records") {
                 None | Some(ConfigValue::Null) => BTreeMap::new(),
@@ -404,6 +407,7 @@ impl CredentialsFileStore {
 
             let encoded_record =
                 record_to_config_value(&next, self.json_limits_value(), location)?;
+            let encoded_for_edit = encoded_record.clone();
             records_map.insert(key.as_str().to_string(), encoded_record);
             root.insert("version".to_string(), ConfigValue::Int(DOCUMENT_VERSION));
             root.insert("records".to_string(), ConfigValue::Map(records_map));
@@ -418,7 +422,16 @@ impl CredentialsFileStore {
                 ));
             }
 
-            let fp = self.render_verify_and_commit(&root, parent, location)?;
+            let fp = self.edit_verify_and_commit(
+                existing_text.as_ref().map(ZeroizingString::as_str),
+                DocumentEdit::SetRecord {
+                    key: key.as_str(),
+                    value: &encoded_for_edit,
+                },
+                &root,
+                parent,
+                location,
+            )?;
             Ok((Some(next), Some(fp)))
         })();
 
@@ -482,7 +495,8 @@ impl CredentialsFileStore {
         .map_err(|e| CredentialsHostError::from_host_fs_err(e, location))?;
 
         let result = (|| -> Result<Option<ContentFingerprint>, CredentialsHostError> {
-            let Some(mut root) = self.read_validated_config_tree(location)? else {
+            let (existing_text, maybe_root) = self.read_validated_text_and_tree(location)?;
+            let Some(mut root) = maybe_root else {
                 return Ok(None);
             };
 
@@ -506,7 +520,13 @@ impl CredentialsFileStore {
             root.insert("version".to_string(), ConfigValue::Int(DOCUMENT_VERSION));
             root.insert("records".to_string(), ConfigValue::Map(records_map));
 
-            let fp = self.render_verify_and_commit(&root, parent, location)?;
+            let fp = self.edit_verify_and_commit(
+                existing_text.as_ref().map(ZeroizingString::as_str),
+                DocumentEdit::DeleteRecord { key: key.as_str() },
+                &root,
+                parent,
+                location,
+            )?;
             Ok(Some(fp))
         })();
 

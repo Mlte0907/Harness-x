@@ -49,6 +49,11 @@
 //!     `assertJsonValue`/`renderRecord`, `readRecord`/`describeRecord`/
 //!     `listRecords`/`modifyRecord`/`deleteRecord`, implemented in `records.rs`
 //!     under `M2-batch42` M2-093)
+//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:528-603`
+//!     (`mutableDocument`, `renderRef`, `renderRecord`, `deleteSectionEntry`:
+//!     comment-preserving YAML document editing, `version` stamp rewrite,
+//!     first-entry annotation removal, and empty `{}` section handling,
+//!     implemented in `yaml_edit.rs` under `M2-batch53` M2-104)
 //!   - `upstream/dsh/packages/credentials/credentials/src/types.ts:77-101`,
 //!     `upstream/dsh/packages/credentials/credentials/src/index.ts:150-154,196-341`,
 //!     & `upstream/dsh/packages/credentials/credentials-local/src/index.ts:606-618,632-740,760-895,950-1031`
@@ -80,14 +85,27 @@
 //!   - `upstream/blood-guide/style.txt:36-46` & `traps.txt:19-28` (closed error
 //!     enum, Bar v2 stat-before-read + `take(max+1)` size cap, checked
 //!     arithmetic, redacted `Debug`/errors, zero panics on public APIs)
-//! - **Known differences** (`docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch37.yaml`, `docs/tasks/M2-batch38.yaml`, `docs/tasks/M2-batch41.yaml`, `docs/tasks/M2-batch42.yaml`, `docs/tasks/M2-batch43.yaml`, `docs/tasks/M2-batch50.yaml`, `docs/tasks/M2-batch51.yaml`):
+//! - **Known differences** (`docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch37.yaml`, `docs/tasks/M2-batch38.yaml`, `docs/tasks/M2-batch41.yaml`, `docs/tasks/M2-batch42.yaml`, `docs/tasks/M2-batch43.yaml`, `docs/tasks/M2-batch50.yaml`, `docs/tasks/M2-batch51.yaml`, `docs/tasks/M2-batch53.yaml`):
 //!   - `refs` secret values (`secret.rs`), `records` secret payloads
 //!     (`records.rs`), and [`CredentialsService`] (`service.rs`) use synchronous
 //!     APIs with explicit `env_fallback` table or optional
 //!     [`LaunchEnvironmentSnapshot`] injection (or Cordis `launchEnvironment`
-//!     context service lookup) and parsed-tree YAML subset rendering (comments/
-//!     anchors/key order not preserved on mutations; full comment-preserving
-//!     YAML AST rendering remains deferred). Legacy flat-layout recognition
+//!     context service lookup). Single-entry mutations (`set_ref`/`unset_ref`/
+//!     `modify_record`/`delete_record`) edit existing block-style YAML text in
+//!     place via `yaml_edit.rs` (preserving untouched comments, blank lines, key
+//!     order, quote styles, big integer spellings, sibling `|`/`|-`/`>`/`>-`
+//!     block scalars, and unknown top-level keys byte-for-byte, rewriting
+//!     `version: 1`, dropping a deleted first entry's leading comment block, and
+//!     leaving no orphan comments when a section empties to `{}`). Documents
+//!     using constructs outside the safe line-level edit subset (root or target-
+//!     section non-empty flow mappings, multi-line flow collections, YAML anchors
+//!     `&` / aliases `*`, tags `!`, explicit keys `?`, directives `%` / document
+//!     markers `---`/`...`, multi-line quoted/plain scalars, `|+`/`>+`/indent-
+//!     indicator block scalars, tab indentation, bare `\r`, or irregular
+//!     indentation) fail closed by falling back to deterministic parsed-tree YAML
+//!     subset rendering (`render_yaml_document`), and every commit enforces full
+//!     re-parse + schema validation + round-trip semantic equality before
+//!     touching disk. Legacy flat-layout recognition
 //!     ([`render_flat_layout_migration`]) and one-shot boot auto-migration run
 //!     in [`CredentialsService::new`] / `new_with_launch_environment` /
 //!     `new_with_optional_launch_environment` (`loadInitial` + locked re-read
@@ -131,6 +149,7 @@ pub mod records;
 pub mod secret;
 pub mod service;
 pub mod watch;
+pub(crate) mod yaml_edit;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
