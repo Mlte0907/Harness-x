@@ -232,6 +232,7 @@ dependencies = [
  "harness-credentials",
  "harness-credentials-local",
  "harness-host-fs",
+ "harness-launch-environment",
  "harness-types",
 ]
 
@@ -358,6 +359,15 @@ name = "harness-latest-reminder"
 version = "0.1.0"
 dependencies = [
  "harness-caps",
+]
+
+[[package]]
+name = "harness-launch-environment"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-cordis",
+ "harness-types",
 ]
 
 [[package]]

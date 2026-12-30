@@ -72,8 +72,14 @@
 //!     async rejection containment).
 //!   - `write_shape` / `reset_aside` remain store-level APIs not wrapped on
 //!     `CredentialsService`; external modifications observed via watcher diff.
-//!   - Dotenv fallback (`project-env`/`user-env`) and legacy flat-layout
-//!     auto-migration remain deferred; `env_fallback` is explicitly injected.
+//!   - Dotenv fallback (`project-env`/`user-env`) is wired via optional
+//!     [`harness_launch_environment::LaunchEnvironmentSnapshot`] injection
+//!     ([`CredentialsService::new_with_launch_environment`] /
+//!     [`CredentialsService::new_with_optional_launch_environment`]) or Cordis
+//!     `launchEnvironment` context slot lookup when no snapshot was explicitly
+//!     injected (`M2-batch50` M2-101); `env_fallback` remains supported with
+//!     zero regression when no snapshot is present. Legacy flat-layout
+//!     auto-migration remains deferred.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -88,6 +94,7 @@ use harness_credentials::{
     DEFAULT_GRANT_JSON_LIMITS, EVENT_RECORD_UPDATED, EVENT_REFERENCE_UPDATED,
 };
 use harness_credentials_local::{validate_credentials_document, CredentialsDocumentIssue};
+use harness_launch_environment::{LaunchEnvironmentSnapshot, DSH_LAUNCH_ENVIRONMENT_KEY};
 use harness_types::JsonValue;
 
 use crate::error::{CredentialsHostError, CredentialsHostErrorCode};
@@ -236,6 +243,7 @@ struct ServiceState {
 struct ServiceInner {
     store: CredentialsFileStore,
     env_fallback: BTreeMap<String, String>,
+    launch_env: Option<Arc<LaunchEnvironmentSnapshot>>,
     /// Serializes pre-write reconcile, write commits, and watcher reconciles
     /// against `snapshot` updates. Never held while invoking user listeners.
     op_lock: Mutex<()>,
@@ -271,6 +279,18 @@ impl ServiceInner {
             return Err(service_closed_err(location));
         }
         Ok(())
+    }
+
+    fn effective_launch_env(&self) -> Option<Arc<LaunchEnvironmentSnapshot>> {
+        if let Some(ref injected) = self.launch_env {
+            return Some(Arc::clone(injected));
+        }
+        let cordis_ctx = self.lock_state().cordis_ctx.clone();
+        cordis_ctx.and_then(|ctx| {
+            ctx.get::<LaunchEnvironmentSnapshot>(DSH_LAUNCH_ENVIRONMENT_KEY, false)
+                .ok()
+                .flatten()
+        })
     }
 
     /// Reconcile on-disk state against the stored fingerprint snapshot.
@@ -453,6 +473,7 @@ impl fmt::Debug for CredentialsService {
                     .field("ref_listeners_count", &state.ref_listeners.len())
                     .field("record_listeners_count", &state.record_listeners.len())
                     .field("context_bound", &state.cordis_ctx.is_some())
+                    .field("launch_env_injected", &self.inner.launch_env.is_some())
                     .field("closed", &state.closed);
             }
             Err(_) => {
@@ -487,6 +508,32 @@ impl CredentialsService {
         store: CredentialsFileStore,
         env_fallback: BTreeMap<String, String>,
     ) -> Result<Self, CredentialsHostError> {
+        Self::new_with_optional_launch_environment(store, env_fallback, None)
+    }
+
+    /// Construct a new [`CredentialsService`] with an explicitly injected
+    /// immutable [`LaunchEnvironmentSnapshot`] (`file > env(process) >
+    /// project-env > user-env`, `credentials-local/src/index.ts:671-687,739-758`).
+    pub fn new_with_launch_environment(
+        store: CredentialsFileStore,
+        launch_env: Arc<LaunchEnvironmentSnapshot>,
+    ) -> Result<Self, CredentialsHostError> {
+        Self::new_with_optional_launch_environment(store, BTreeMap::new(), Some(launch_env))
+    }
+
+    /// Construct a new [`CredentialsService`] with an explicit `env_fallback`
+    /// map and an optional [`LaunchEnvironmentSnapshot`].
+    ///
+    /// When `launch_env` is `Some`, `resolve_ref` / `describe_ref` resolve
+    /// through the snapshot (`file > env(process) > project-env > user-env`).
+    /// When `launch_env` is `None`, `resolve_ref` / `describe_ref` check any
+    /// bound Cordis `Context`'s `launchEnvironment` service first and fall back
+    /// to `env_fallback` when absent.
+    pub fn new_with_optional_launch_environment(
+        store: CredentialsFileStore,
+        env_fallback: BTreeMap<String, String>,
+        launch_env: Option<Arc<LaunchEnvironmentSnapshot>>,
+    ) -> Result<Self, CredentialsHostError> {
         const LOC: &str = "harness-credentials-local-host::CredentialsService::new (credentials-local/src/index.ts:901-917)";
         let initial_snapshot = match read_document_snapshot(&store, None, LOC) {
             Ok(SnapshotProbe::Updated(snapshot)) => snapshot,
@@ -501,6 +548,7 @@ impl CredentialsService {
             inner: Arc::new(ServiceInner {
                 store,
                 env_fallback,
+                launch_env,
                 op_lock: Mutex::new(()),
                 state: Mutex::new(ServiceState {
                     closed: false,
@@ -772,8 +820,10 @@ impl CredentialsService {
         }
     }
 
-    /// Resolve one credential reference via the underlying store + injected
-    /// `env_fallback` (`credentials/src/index.ts:201-212`).
+    /// Resolve one credential reference via the underlying store and either
+    /// the injected / Cordis-bound [`LaunchEnvironmentSnapshot`] (`file >
+    /// env(process) > project-env > user-env`) or `env_fallback` (`file > env`)
+    /// (`credentials/src/index.ts:201-212`, `credentials-local/src/index.ts:671-687,739-747`).
     ///
     /// Fails closed with [`CredentialsHostErrorCode::ServiceClosed`] after
     /// [`Self::shutdown`].
@@ -781,15 +831,21 @@ impl CredentialsService {
         &self,
         reference: &CredentialRef,
     ) -> Result<Option<ResolvedSecret>, CredentialsHostError> {
-        const LOC: &str = "harness-credentials-local-host::CredentialsService::resolve_ref (credentials-local/src/index.ts:739-747)";
+        const LOC: &str = "harness-credentials-local-host::CredentialsService::resolve_ref (credentials-local/src/index.ts:671-687,739-747)";
         self.inner.ensure_open(LOC)?;
+        if let Some(snapshot) = self.inner.effective_launch_env() {
+            return self
+                .inner
+                .store
+                .resolve_ref_with_launch_env(reference, &snapshot);
+        }
         self.inner
             .store
             .resolve_ref(reference, &self.inner.env_fallback)
     }
 
     /// Describe one credential reference without exposing its full secret
-    /// (`credentials/src/index.ts:214-222`).
+    /// (`credentials/src/index.ts:214-222`, `credentials-local/src/index.ts:671-687,749-758`).
     ///
     /// Fails closed with [`CredentialsHostErrorCode::ServiceClosed`] after
     /// [`Self::shutdown`].
@@ -797,8 +853,14 @@ impl CredentialsService {
         &self,
         reference: &CredentialRef,
     ) -> Result<CredentialInfo, CredentialsHostError> {
-        const LOC: &str = "harness-credentials-local-host::CredentialsService::describe_ref (credentials-local/src/index.ts:749-758)";
+        const LOC: &str = "harness-credentials-local-host::CredentialsService::describe_ref (credentials-local/src/index.ts:671-687,749-758)";
         self.inner.ensure_open(LOC)?;
+        if let Some(snapshot) = self.inner.effective_launch_env() {
+            return self
+                .inner
+                .store
+                .describe_ref_with_launch_env(reference, &snapshot);
+        }
         self.inner
             .store
             .describe_ref(reference, &self.inner.env_fallback)

@@ -12,4 +12,5 @@ harness-cordis = { path = "../harness-cordis" }
 harness-credentials = { path = "../harness-credentials" }
 harness-credentials-local = { path = "../harness-credentials-local" }
 harness-host-fs = { path = "../harness-host-fs" }
+harness-launch-environment = { path = "../harness-launch-environment" }
 harness-types = { path = "../harness-types" }

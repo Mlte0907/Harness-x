@@ -35,9 +35,12 @@
 //!     (watcher debounce/ready-reconcile/self-write suppression/last-good on
 //!     error/delete->empty/quiesce on close, projected to shape-only pure-`std`
 //!     polling in `watch.rs`)
-//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:739-770,860-895`
-//!     (`resolve`, `describe`, `set`, `unset`, writer-lock read-modify-write for
-//!     `refs` secret values, implemented in `secret.rs` under `M2-batch41` M2-092)
+//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:671-687,739-770,860-895`
+//!     (`inherited`, `dotenvFallback`, `resolve`, `describe`, `set`, `unset`,
+//!     four-layer fallback `file > env(process) > project-env > user-env`,
+//!     writer-lock read-modify-write for `refs` secret values, implemented in
+//!     `secret.rs` under `M2-batch41` M2-092 and extended with optional
+//!     `LaunchEnvironmentSnapshot` dotenv fallback under `M2-batch50` M2-101)
 //!   - `upstream/dsh/packages/credentials/credentials/src/types.ts:34-60`,
 //!     `upstream/dsh/packages/credentials/credentials/src/index.ts:127-149,246-290`,
 //!     & `upstream/dsh/packages/credentials/credentials-local/src/index.ts:364-566,772-838`
@@ -76,13 +79,16 @@
 //!   - `upstream/blood-guide/style.txt:36-46` & `traps.txt:19-28` (closed error
 //!     enum, Bar v2 stat-before-read + `take(max+1)` size cap, checked
 //!     arithmetic, redacted `Debug`/errors, zero panics on public APIs)
-//! - **Known differences** (`docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch37.yaml`, `docs/tasks/M2-batch38.yaml`, `docs/tasks/M2-batch41.yaml`, `docs/tasks/M2-batch42.yaml`, `docs/tasks/M2-batch43.yaml`):
+//! - **Known differences** (`docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch37.yaml`, `docs/tasks/M2-batch38.yaml`, `docs/tasks/M2-batch41.yaml`, `docs/tasks/M2-batch42.yaml`, `docs/tasks/M2-batch43.yaml`, `docs/tasks/M2-batch50.yaml`):
 //!   - `refs` secret values (`secret.rs`), `records` secret payloads
 //!     (`records.rs`), and [`CredentialsService`] (`service.rs`) use synchronous
-//!     APIs with explicit `env_fallback` table injection and parsed-tree YAML
-//!     subset rendering (comments/anchors/key order not preserved; dotenv
-//!     fallback, legacy flat-layout auto-migration, and full comment-preserving
-//!     YAML AST rendering remain deferred).
+//!     APIs with explicit `env_fallback` table or optional
+//!     [`LaunchEnvironmentSnapshot`] injection (or Cordis `launchEnvironment`
+//!     context service lookup) and parsed-tree YAML subset rendering (comments/
+//!     anchors/key order not preserved; legacy flat-layout auto-migration and
+//!     full comment-preserving YAML AST rendering remain deferred). Empty values
+//!     in any fallback layer (`process`, `project-env`, `user-env`) are treated
+//!     uniformly as unconfigured and fall through to the next lower layer.
 //!   - [`CredentialsService`] retains per-entry one-way SHA-256 fingerprints
 //!     (not plaintext Maps), delegates reads fresh to `CredentialsFileStore`
 //!     and fails closed with `ServiceClosed` after `shutdown()`, orders external
@@ -147,6 +153,9 @@ pub use harness_host_fs::{
     DEFAULT_LOCK_WAIT_MS, FILE_LOCK_TIMEOUT_CODE, MAX_LOCK_WAIT_MS, MAX_TMP_CREATE_ATTEMPTS,
 };
 use harness_host_fs::FileLockOptions;
+pub use harness_launch_environment::{
+    LaunchEnvironmentSnapshot, LaunchEnvironmentSource, DSH_LAUNCH_ENVIRONMENT_KEY,
+};
 use harness_types::{
     parse_json_with_limits, push_checked_json, push_escaped_json, JsonErrorKind, JsonLimits,
     JsonValue,

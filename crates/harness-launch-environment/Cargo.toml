@@ -1,0 +1,11 @@
+[package]
+name = "harness-launch-environment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Immutable layered launch-time environment snapshot, .env parser, and bootstrap-only guard for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-cordis = { path = "../harness-cordis" }
+harness-types = { path = "../harness-types" }

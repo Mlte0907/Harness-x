@@ -13,10 +13,11 @@
 //!     keys)
 //!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:624-631`
 //!     (`maskCredential` reused via `harness_credentials_local::mask_credential`)
-//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:739-770`
-//!     (`resolve` file > env precedence, `describe` file-masked / env-unmasked /
-//!     unconfigured `writable: true`, `set` rejecting empty value with "use unset",
-//!     `unset` delegating to write)
+//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:671-687,739-770`
+//!     (`inherited`, `dotenvFallback`, `resolve` `file > env > project-env > user-env`
+//!     precedence, `describe` file-masked / fallback-unmasked / unconfigured
+//!     `writable: true`, `set` rejecting empty value with "use unset", `unset`
+//!     delegating to write)
 //!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:860-895`
 //!     (`write`: ensure `0o700` parent, cross-process `withFileLock`, re-read
 //!     from disk under lock failing closed on invalid/insecure document, no-op
@@ -39,10 +40,15 @@
 //!     codes, Bar v2 `MAX_CREDENTIAL_VALUE_BYTES` / `MAX_REFS_ENTRIES` /
 //!     `MAX_TOP_LEVEL_KEYS` / `max_document_bytes` caps, checked arithmetic,
 //!     redacted `Debug`/errors, zero panics on public APIs)
-//! - **Known differences** (`docs/tasks/M2-batch41.yaml` M2-092):
-//!   - Synchronous API with explicit `env_fallback` table injection replaces
-//!     async `LocalCredentialProvider` + `launchEnvironmentOf` / dotenv
-//!     (`project-env`, `user-env`) layers; dotenv fallback is deferred.
+//! - **Known differences** (`docs/tasks/M2-batch41.yaml` M2-092, `docs/tasks/M2-batch50.yaml` M2-101):
+//!   - Synchronous API with explicit `env_fallback` table or optional
+//!     [`harness_launch_environment::LaunchEnvironmentSnapshot`] injection
+//!     replaces async `LocalCredentialProvider` + ambient `process.env` reads.
+//!     Empty values in any fallback layer (`process`, `project-env`, `user-env`)
+//!     are treated uniformly as unconfigured and fall through to the next lower
+//!     layer (matching `describe_local_ref_layers`; upstream `dotenvFallback`
+//!     calls `getFrom(ref, ['project-env', 'user-env'])` so an explicit empty
+//!     `project-env` entry stops before `user-env`).
 //!   - YAML output is rendered from the parsed [`ConfigValue`] tree (deterministic
 //!     top-level order `version`, `refs`, `records`, then `BTreeMap`-sorted
 //!     unknown keys; empty `refs` kept as `refs: {}` matching upstream
@@ -67,6 +73,7 @@ use harness_credentials_local::{
     LocalCredentialSource, DOCUMENT_VERSION, MAX_REFS_ENTRIES, MAX_TOP_LEVEL_KEYS,
 };
 use harness_host_fs::FileLockOptions;
+use harness_launch_environment::{LaunchEnvironmentSnapshot, LaunchEnvironmentSource};
 
 use crate::error::{CredentialsHostError, CredentialsHostErrorCode};
 use crate::watch::ContentFingerprint;
@@ -172,7 +179,7 @@ impl Drop for SecretValue {
 pub struct ResolvedSecret {
     /// The non-empty secret value.
     pub value: SecretValue,
-    /// Source layer supplying the value (`LocalCredentialSource::File` or `LocalCredentialSource::Env`).
+    /// Source layer supplying the value (`LocalCredentialSource::{File, Env, ProjectEnv, UserEnv}`).
     pub source: LocalCredentialSource,
 }
 
@@ -279,6 +286,132 @@ impl CredentialsFileStore {
         }
 
         describe_local_ref_layers(None, inherited, None, None)
+            .map_err(|err| CredentialsHostError::from_local_err(err, location))
+    }
+
+    /// Resolve one credential reference against the managed file and an
+    /// explicitly injected [`LaunchEnvironmentSnapshot`]
+    /// (`credentials-local/src/index.ts:671-687,739-747`):
+    ///
+    /// Strict four-tier precedence:
+    /// `file` > `env` (`process`) > `project-env` > `user-env`.
+    /// Empty values in any fallback layer are treated as unconfigured and fall
+    /// through to the next lower layer. Invalid or insecure existing files fail
+    /// closed with a redacted error.
+    pub fn resolve_ref_with_launch_env(
+        &self,
+        reference: &CredentialRef,
+        launch_env: &LaunchEnvironmentSnapshot,
+    ) -> Result<Option<ResolvedSecret>, CredentialsHostError> {
+        let location =
+            "harness-credentials-local-host::CredentialsFileStore::resolve_ref_with_launch_env (credentials-local/src/index.ts:671-687,739-747)";
+        let maybe_doc = self.read_validated_config_tree(location)?;
+        if let Some(root_map) = maybe_doc {
+            if let Some(ConfigValue::Map(refs)) = root_map.get("refs") {
+                if let Some(ConfigValue::String(secret_str)) = refs.get(reference.as_str()) {
+                    let secret = SecretValue::new(secret_str.clone())?;
+                    return Ok(Some(ResolvedSecret {
+                        value: secret,
+                        source: LocalCredentialSource::File,
+                    }));
+                }
+            }
+        }
+
+        for (layer_source, cred_source) in [
+            (LaunchEnvironmentSource::Process, LocalCredentialSource::Env),
+            (
+                LaunchEnvironmentSource::ProjectEnv,
+                LocalCredentialSource::ProjectEnv,
+            ),
+            (
+                LaunchEnvironmentSource::UserEnv,
+                LocalCredentialSource::UserEnv,
+            ),
+        ] {
+            if let Some(entry) = launch_env.get_from(reference.as_str(), &[layer_source]) {
+                if !entry.value.is_empty() {
+                    let secret = SecretValue::new(entry.value)?;
+                    return Ok(Some(ResolvedSecret {
+                        value: secret,
+                        source: cred_source,
+                    }));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Describe one credential reference against the managed file and an
+    /// explicitly injected [`LaunchEnvironmentSnapshot`] without exposing its
+    /// full value (`credentials-local/src/index.ts:671-687,749-758`):
+    ///
+    /// - File hit: `configured=true`, `source=Some("file")`, `writable=true`,
+    ///   `masked=Some(mask_credential(value))`.
+    /// - Launch environment hit (first non-empty across `process` -> `"env"`,
+    ///   `project-env`, `user-env`): `configured=true`, `source=Some(...)`,
+    ///   `writable=true`, `masked=None`.
+    /// - All absent or empty: `configured=false`, `source=None`,
+    ///   `writable=true`, `masked=None`.
+    /// - Invalid or insecure existing file fails closed.
+    pub fn describe_ref_with_launch_env(
+        &self,
+        reference: &CredentialRef,
+        launch_env: &LaunchEnvironmentSnapshot,
+    ) -> Result<CredentialInfo, CredentialsHostError> {
+        let location =
+            "harness-credentials-local-host::CredentialsFileStore::describe_ref_with_launch_env (credentials-local/src/index.ts:671-687,749-758)";
+        let shape = self.load_shape()?;
+        if let Some(entry) = shape.refs.get(reference) {
+            return CredentialInfo::project(
+                Some(entry.value_len),
+                Some(LocalCredentialSource::File.as_str()),
+                true,
+                Some(&entry.masked),
+            )
+            .map_err(|err| {
+                CredentialsHostError::new(
+                    CredentialsHostErrorCode::DocumentInvalid,
+                    err.expected,
+                    err.found,
+                    location,
+                    err.fix_hint,
+                )
+            });
+        }
+
+        let inherited = launch_env.get_from(reference.as_str(), &[LaunchEnvironmentSource::Process]);
+        let project_env =
+            launch_env.get_from(reference.as_str(), &[LaunchEnvironmentSource::ProjectEnv]);
+        let user_env = launch_env.get_from(reference.as_str(), &[LaunchEnvironmentSource::UserEnv]);
+
+        let inherited_val = inherited
+            .as_ref()
+            .map(|e| e.value.as_str())
+            .filter(|v| !v.is_empty());
+        let project_val = project_env
+            .as_ref()
+            .map(|e| e.value.as_str())
+            .filter(|v| !v.is_empty());
+        let user_val = user_env
+            .as_ref()
+            .map(|e| e.value.as_str())
+            .filter(|v| !v.is_empty());
+
+        if let Some(winning) = inherited_val.or(project_val).or(user_val) {
+            if winning.len() > MAX_CREDENTIAL_VALUE_BYTES {
+                return Err(CredentialsHostError::new(
+                    CredentialsHostErrorCode::LimitExceeded,
+                    format!("credential value <= {MAX_CREDENTIAL_VALUE_BYTES} bytes"),
+                    format!("value_bytes={}", winning.len()),
+                    location,
+                    "keep credential secret value within MAX_CREDENTIAL_VALUE_BYTES",
+                ));
+            }
+        }
+
+        describe_local_ref_layers(None, inherited_val, project_val, user_val)
             .map_err(|err| CredentialsHostError::from_local_err(err, location))
     }
 
