@@ -527,6 +527,9 @@ name = "harness-skill-host"
 version = "0.1.0"
 dependencies = [
  "harness-caps",
+ "harness-cordis",
+ "harness-fs",
+ "harness-skill",
  "harness-types",
 ]
 

@@ -1,0 +1,44 @@
+# M2 第四十六批 skill Cordis fs/observed 装配 (skills 服务 + skill-filesystem 插件)
+batch: M2-batch46
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch45 复审 4 Advisory (仓库 review_record 记 Gemini flash APPROVE 0 Blocking/4 Advisory: opener 解耦肯定项、backup_stamp app-boot 注入登记、dispose 顺序肯定项、update panic 隔离肯定项): 逐条核实均为肯定项/登记项, 无顺手修项, 全部登记延续不阻塞; backup_stamp 注入登记 app-boot 批不冒充解决; 本批新代码延续同标准 (注入解耦/dispose 顺序明确/panic 隔离)"
+  - "本批选型 (主人 2026-12-30 继续下一批): skill Cordis fs/observed 装配, 给 batch10 harness-skill 纯逻辑 + batch39 harness-skill-host watcher 真实 Cordis 消费方闭环; storage-sqlite backend 需新第三方 sqlite 依赖违零新依赖规矩延后待依赖决策; configEditor/profileContext 依赖 loader/app-boot 全套继续延后; sandbox/evaluator 等 Gemini 最高档不做; 不发 0.1.1"
+remaining_after_batch:
+  - "configEditor/profileContext 真实装配、credentials 完整 YAML AST 注释保留渲染、dotenv fallback、legacy flat-layout 自动迁移、session-search sqlite 依赖决策、storage-sqlite backend 活接线 (待 sqlite 依赖决策)、execHosts 远程 skill 发现、agent/pre-step hook、sandbox/evaluator (等 Gemini 最高档) 延后"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 公开 API 输入不可 panic; checked 算术; 名称/路径/根数有界防 DoS; 生产零 unwrap/expect/panic (测试除外, 锁毒化恢复); close/dispose 终态既有语义不回归"
+  - "零新第三方依赖; 不新增 crate (保持 73); 扩展 harness-skill-host (assembly 新模块), 新增 workspace 依赖仅 harness-skill + harness-cordis + harness-fs, 无循环 (harness-skill 不依赖 harness-skill-host)"
+  - "显式注入 fs/config/roots, 无 env/cwd/home 默认读取 (上游 resolveDshHome/env bundled 登记差异); declared_caps: skills 服务插件 []、skill-filesystem 插件 [Cap::Fs]; skill 正文/路径零进 Debug/错误日志 (只报名称/计数/kind, 路径至多文件名级或计数)"
+  - "既有公开 API 不回归 (1075 测试只增不减); 模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回, 注入式差异登记 known_differences"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/skill/skill-filesystem/src/index.ts:46-337,402-427,735-856, upstream/dsh/packages/skill/skill/src/index.ts:265-290,384-470, upstream/dsh/packages/fs/fs/src/index.ts:80-130, upstream/blood-guide/, crates/harness-skill/src/{lib,seam,filesystem}.rs, crates/harness-skill-host/src/{lib,manager,error}.rs, crates/harness-cordis FnPlugin/Inject/Context::locate/on_emit/emit/effect_fn/provide_arc 签名 (grep 核实), 先例 crates/harness-storage-json/src/service.rs 插件装配"
+cards:
+  - card_id: M2-097
+    title: "skill Cordis 装配: skills 服务插件 + skill-filesystem 插件 (inject skills, fs/observed 监听, watcher invalidate 接线)"
+    upstream_group: "packages/skill/skill + packages/skill/skill-filesystem (Cordis assembly)"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: "harness-skill-host (assembly 新模块)"
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "常量: SKILLS_SERVICE_NAME='skills' (skill/src/index.ts:402 super(ctx,'skills')), SKILL_FILESYSTEM_PLUGIN_NAME='skill-filesystem' (skill-filesystem/src/index.ts:66), SKILL_FILESYSTEM_INJECT=['skills'] (index.ts:67), FS_OBSERVED_EVENT_NAME='fs/observed' (fs/src/index.ts:104)"
+      - "SkillsService: 包装 Arc<SkillRegistry> (构造注入或 default 新建), registry() 访问器, plugin(Arc<Self>) -> FnPlugin name='skills' provide=['skills'] declared_caps=[] 无 inject, apply provide_arc('skills', self); 重复挂载失败不影响首个 (Cordis provide 语义实测为准登记)"
+      - "FsObservedEvent: impl harness_cordis::Event NAME='fs/observed', Payload 结构化 { display_path: PathBuf (有界校验构造), observation: FsObservationKind::{Present,Absent} (fs/src/index.ts:104 present{version}/absent 投影, version 只记有无不存值登记), actor: Option<FsObservedActor{name: String, host: Option<String>}> }; mutation_tool_name(actor) 纯函数复刻 index.ts:821-826: actor 缺失/无 name/host 有值 -> None, name 仅 'edit'|'write' 命中; Payload Debug 不含完整路径 (只报文件名/kind/actor name)"
+      - "SkillFilesystemAssembly 本体: 显式注入 Arc<dyn harness_fs::FileSystem> + FileSystemSkillConfig + SkillWatchConfig + watch roots Vec<SkillWatchRoot> (有界); 内部 FileSystemSkillProvider + SkillWatchManager (invalidate 回调接 registry 弱引用: 构造时注入 Arc<SkillRegistry> 或 bind_registry 后接线, 二选一登记; watcher invalidate -> registry.invalidate() 恰一次语义沿 batch39 去抖); provider_name()/observe_host_mutation(path) 委托 watcher (index.ts:280-283); list 时先 observe_roots(注入 roots) 失败使 observation incomplete 不吞错 (index.ts:240-246 投影, 登记差异); SkillProvider trait 实现委托 provider list/get; dispose/shutdown 幂等终态: 关 watcher (close 消费语义用 Mutex<Option<>> 承载) 后 list/get/observe 结构化 closed 拒绝或 incomplete 登记, 零迟到 invalidate 回调"
+      - "Cordis 插件: plugin(Arc<SkillFilesystemAssembly>) -> FnPlugin name='skill-filesystem' inject required ['skills'] declared_caps=[Cap::Fs]; apply locate::<SkillsService>('skills') 缺失挂载失败不半注册, register_provider(assembly as Arc<dyn SkillProvider>, None) 重复 provider 名失败且首个不受影响、失败方 assembly 不被误关 (登记并测试); ctx.on_emit::<FsObservedEvent> 监听: mutation_tool_name 命中才 observe_host_mutation(display_path), 非 edit/write/host 有值/actor 缺失忽略 (index.ts:160-163); effect dispose: 先 unregister_provider 后 assembly dispose (index.ts:156-159 watcher effect 投影, 顺序登记); 监听回调 panic/Err contained 不逃逸 (fs/observed 同步 non-throwing, fs-observation-policy/src/index.ts:135-138)"
+      - "端到端集成测试 (临时目录真实 SKILL.md): skills 插件 + skill-filesystem 插件双挂载, registry list 发现注入 custom root 技能, get 读回正文; emit fs/observed edit 命中相关路径后 registry revision 变化 (invalidate), read actor/ host 有值不触发; dispose skill-filesystem fiber 后 provider 注销 list 为空、watcher 停; 无 skills 服务单独挂载失败; 重复挂载同 provider 名失败首个仍可用"
+      - "cargo test --workspace 全绿 (基线 1075 只增不减), RUSTFLAGS='-D warnings' 零警告; AGENTS.md 状态行同步 (batch45 标已推送 26b49f0 + batch46 条目); crates 数不变 73; harness-skill-host lib.rs known_differences 中 Cordis fs/observed 延后条目更新; harness-skill lib.rs deferred 条目同步"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, new-crate, sandbox-implementation, js-evaluator, env-or-cwd-defaults, profile-yaml-editing, config-editor-assembly, sqlite-backend-assembly, exec-host-remote-discovery]
+known_differences:
+  - "同步 API 替代 async list/get/dispose Promise (skill-filesystem/src/index.ts:225,256,289); watcher 轮询沿 batch39 投影"
+  - "显式注入 roots/fs/config 替代 resolveDshHome/resolveAgentsHome/env DSH_BUNDLED_SKILL_DIR/process.cwd 默认 (index.ts:188-200); 项目根 cwd 动态发现沿 harness-skill 既有 provider 语义, watch roots 显式注入不随 cwd 动态增删登记"
+  - "fs/observed Payload 为类型化投影替代 TS (FsTarget, FsObservation, actor object) 三元组 (fs/src/index.ts:104); version 值不保留只记 present/absent; actor 只投影 name/host 两字段"
+  - "execHosts 远程发现 (index.ts:201-210) 与 agent/pre-step hook 延后登记; host 有值 observation 按上游 mutationToolName 忽略"
+  - "名称/路径/根数上限为 Bar v2 本地硬化, 上游无上限"
+review_record:
+  author: "agy 主写"
+  status: "本地就绪待推送 main (推送批准卡等主人确认)"
+  claude_audit: "独立重跑 RUSTFLAGS=-D warnings cargo test --workspace 1083 全绿 (1075+8), 73 crates, 零警告; 生产零 unwrap/expect/panic; 改动面 10 文件 (7 改 + assembly.rs/assembly_integration.rs/任务卡新增, 含 Cargo.lock/AGENTS)"
+  gemini_review: "gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox 可降档标注): APPROVE 0 Blocking/2 Advisory (登记: Weak 绑定窗口可忽略、drain_warnings 排他语义符合预期)"
+  next_batch_suggestion: "storage-sqlite backend (待 sqlite 依赖决策) 或 configEditor/profile 装配前置; sandbox/evaluator 等 Gemini 最高档; 不发 0.1.1"

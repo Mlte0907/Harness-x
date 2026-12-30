@@ -1,10 +1,13 @@
 //! `harness-skill-host` — Pure-`std` host-filesystem polling watcher for skill
-//! roots ([`SkillWatchManager`], [`SkillWatchConfig`], [`SkillWatchRoot`]).
+//! roots ([`SkillWatchManager`], [`SkillWatchConfig`], [`SkillWatchRoot`]) and
+//! Cordis skill assembly ([`SkillsService`], [`FsObservedEvent`],
+//! [`SkillFilesystemAssembly`]).
 //!
 //! Pure skill discovery, frontmatter parsing, and registry logic remain in
 //! `harness-skill` (`caps = []`, zero direct `std::fs` calls). This host-boundary
-//! crate owns bounded metadata-only polling (`declared_caps() == [Cap::Fs]`) with
-//! zero third-party dependencies.
+//! crate owns bounded metadata-only polling (`declared_caps() == [Cap::Fs]`) and
+//! Cordis `skills` / `skill-filesystem` / `fs/observed` assembly with zero
+//! third-party dependencies.
 //!
 //! # Provenance
 //! - **DSH baseline** (`dsh-v0.4.0-rc.1` @ `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`):
@@ -21,8 +24,18 @@
 //!   - `upstream/dsh/packages/skill/skill-filesystem/src/index.ts:752-783`
 //!     (`resolveRootWatchMode`: `preserveRootLink` when `followSymlinks === false`
 //!     and root is a symlink, missing-root presence detection)
-//!   - `upstream/dsh/packages/skill/skill-filesystem/src/index.ts:785-820`
-//!     (`isRelevantWatchEvent`, `isPotentialSkillPath`, `containedSegments`)
+//!   - `upstream/dsh/packages/skill/skill-filesystem/src/index.ts:785-826`
+//!     (`isRelevantWatchEvent`, `isPotentialSkillPath`, `containedSegments`,
+//!     `mutationToolName`)
+//!   - `upstream/dsh/packages/skill/skill-filesystem/src/index.ts:66-67,148-292`
+//!     (`skill-filesystem` Cordis plugin `inject = ['skills']`, `apply`,
+//!     `fs/observed` listener, `FileSystemSkillProvider` `list`/`get`/
+//!     `observeHostMutation`/`dispose`)
+//!   - `upstream/dsh/packages/skill/skill/src/index.ts:265-290,384-470`
+//!     (`SkillRegistry` `'skills'` service, `registerProvider`)
+//!   - `upstream/dsh/packages/fs/fs/src/index.ts:96-105` &
+//!     `packages/fs/fs-observation-policy/src/index.ts:135-138` (`fs/observed`
+//!     event and synchronous non-throwing listener contract)
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/packages.txt:27-30` & `AGENTS.md` §4 Invariant #2
 //!     (`declared_caps() -> vec![Cap::Fs]`; pure logic crate `harness-skill`
@@ -38,7 +51,7 @@
 //!     arithmetic + root/entry ceilings, metadata-only stat without reading file
 //!     contents, redacted `Debug`/errors, zero `unwrap`/`expect`/`panic`,
 //!     callback panic isolation via `catch_unwind`)
-//! - **Known differences** (`docs/tasks/M2-batch39.yaml` M2-090):
+//! - **Known differences** (`docs/tasks/M2-batch39.yaml` M2-090 & `docs/tasks/M2-batch46.yaml` M2-097):
 //!   - Pure-`std` bounded polling replaces `chokidar`/native `fs.watch` (zero new
 //!     third-party dependencies); event latency is bounded by `poll + stability`,
 //!     and `watchUsePolling` is omitted (always polling).
@@ -48,12 +61,14 @@
 //!   - Snapshots fingerprint metadata (`len` + `mtime`) only and never read file
 //!     contents; same-length same-mtime rewrites may go undetected (same class
 //!     of limitation as chokidar `awaitWriteFinish`).
-//!   - Cordis `fs/observed` hook and `FileSystemSkillProvider` wiring are
-//!     deferred to a later host assembly batch; this crate delivers
-//!     [`SkillWatchManager`] + invalidation callback.
+//!   - Cordis `skills` service, `skill-filesystem` plugin (`inject = ['skills']`),
+//!     typed `fs/observed` event listener, and watcher-to-registry invalidation
+//!     live in [`assembly`]; `execHosts` remote skill discovery and
+//!     `agent/pre-step` hook remain deferred.
 
 #![forbid(unsafe_code)]
 
+pub mod assembly;
 pub mod error;
 pub mod manager;
 mod snapshot;
@@ -64,6 +79,12 @@ use std::path::{Component, Path, PathBuf};
 
 use harness_caps::Cap;
 
+pub use assembly::{
+    mutation_tool_name, FsObservationKind, FsObservedActor, FsObservedEvent, FsObservedPayload,
+    SkillFilesystemAssembly, SkillsService, FS_OBSERVED_EVENT_NAME, MAX_ACTOR_HOST_BYTES,
+    MAX_ACTOR_NAME_BYTES, MAX_ASSEMBLY_WATCH_ROOTS, MAX_PROVIDER_NAME_BYTES, SKILLS_SERVICE_NAME,
+    SKILL_FILESYSTEM_INJECT, SKILL_FILESYSTEM_PLUGIN_NAME,
+};
 pub use error::{SkillHostError, SkillHostErrorCode};
 pub use manager::{InvalidateCallback, SkillWatchManager};
 pub use snapshot::MAX_ENTRIES_PER_ROOT;

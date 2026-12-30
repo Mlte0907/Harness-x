@@ -3,8 +3,11 @@ name = "harness-skill-host"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Host-filesystem pure-std polling watcher for skill roots (SkillWatchManager) in HarnessX."
+description = "Host-filesystem pure-std polling watcher (SkillWatchManager) and Cordis skills/skill-filesystem/fs-observed assembly for HarnessX."
 
 [dependencies]
 harness-caps = { path = "../harness-caps" }
+harness-cordis = { path = "../harness-cordis" }
+harness-fs = { path = "../harness-fs" }
+harness-skill = { path = "../harness-skill" }
 harness-types = { path = "../harness-types" }

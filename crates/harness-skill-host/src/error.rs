@@ -26,15 +26,18 @@ pub enum SkillHostErrorCode {
     LimitExceeded,
     /// Host OS operation failed (e.g. spawning the polling thread).
     IoError,
+    /// Assembly or service was already disposed/closed.
+    Closed,
 }
 
 impl SkillHostErrorCode {
     /// All error code variants in declaration order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::InvalidConfig,
         Self::InvalidPath,
         Self::LimitExceeded,
         Self::IoError,
+        Self::Closed,
     ];
 
     /// Stable uppercase wire string.
@@ -44,6 +47,7 @@ impl SkillHostErrorCode {
             Self::InvalidPath => "INVALID_PATH",
             Self::LimitExceeded => "LIMIT_EXCEEDED",
             Self::IoError => "IO_ERROR",
+            Self::Closed => "CLOSED",
         }
     }
 
@@ -54,6 +58,7 @@ impl SkillHostErrorCode {
             "INVALID_PATH" => Some(Self::InvalidPath),
             "LIMIT_EXCEEDED" => Some(Self::LimitExceeded),
             "IO_ERROR" => Some(Self::IoError),
+            "CLOSED" => Some(Self::Closed),
             _ => None,
         }
     }
@@ -124,6 +129,7 @@ impl SkillHostError {
             }
             SkillHostErrorCode::InvalidPath => ErrorCode::InvalidPath,
             SkillHostErrorCode::IoError => ErrorCode::IoError,
+            SkillHostErrorCode::Closed => ErrorCode::InvalidState,
         };
         HarnessError::new(
             err_code,

@@ -15,9 +15,10 @@
 //!     calls inside `harness-skill`)
 //! - **Own design (`own-design`)**:
 //!   - Pure synchronous `scan_skill_roots` and `FileSystemSkillProvider` backed by `harness_fs::FileSystem`.
-//!   - Deferred (recorded in `known_differences`): `chokidar` / `watchFile` hot-reload watcher
-//!     (`SkillWatchManager`), `fs/observed` mutation bus listener, and `execHosts` remote daemon
-//!     discovery (`discoverExecHostRoots` / `execHostHomeRoots`).
+//!   - Host polling watcher (`SkillWatchManager`) and Cordis `fs/observed` /
+//!     `skill-filesystem` assembly live in `harness-skill-host`; `execHosts`
+//!     remote daemon discovery (`discoverExecHostRoots` / `execHostHomeRoots`)
+//!     and `agent/pre-step` hook remain deferred.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;

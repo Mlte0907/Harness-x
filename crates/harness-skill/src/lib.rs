@@ -25,10 +25,12 @@
 //!   - `upstream/blood-guide/effects.txt:5-23` & `AGENTS.md` §4 Invariant #3 (`#![forbid(unsafe_code)]`,
 //!     zero direct `std::fs` calls; filesystem discovery routes through injected `harness_fs::FileSystem`)
 //!   - `AGENTS.md` §6 (structured five-field `SkillError`, never leaks secrets or raw body text)
-//! - **Deferred Scope (recorded in `docs/tasks/M2-batch10.yaml`)**:
-//!   - `skill-office`, `tool-workspace-dependencies`, `chokidar`/`watchFile` hot-reload watcher
-//!     (`SkillWatchManager`), Cordis `fs/observed` & `agent/pre-step` hook wiring, and `exec-host`
-//!     remote skill discovery.
+//! - **Deferred Scope (updated through `docs/tasks/M2-batch46.yaml`)**:
+//!   - Host polling watcher (`SkillWatchManager`, batch39) and Cordis `skills` /
+//!     `skill-filesystem` / `fs/observed` assembly (batch46) are implemented in
+//!     `harness-skill-host` so `harness-skill` stays `caps = []`.
+//!   - Remaining deferred items: `skill-office`, `tool-workspace-dependencies`,
+//!     `agent/pre-step` hook wiring, and `exec-host` remote skill discovery.
 
 #![forbid(unsafe_code)]
 
