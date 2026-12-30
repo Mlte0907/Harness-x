@@ -1,0 +1,35 @@
+# M2 第五十一批 credentials legacy flat-layout 自动迁移
+batch: M2-batch51
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch50 复审 3 Advisory 全部登记延续不阻塞, 无顺手修 (邮件附件未到按仓库登记口径)"
+  - "选型 (主人 2026-12-30 继续下一批): legacy flat-layout 自动迁移; configEditor/profile 依赖 loader/app-boot/hmr/YAML AST 继续延后; sandbox/evaluator 等 Gemini 最高档; 不发 0.1.1"
+remaining_after_batch:
+  - "configEditor/profileContext 真实装配、credentials 完整 YAML AST 注释保留渲染、sandbox/evaluator (等最高档) 延后"
+hard_constraints:
+  - "Bar v2: 公开 API 输入不可 panic; checked 算术; 条目/字节有界; 生产零 unwrap/expect/panic; secret 值零进 Debug/错误/日志 (只报长度/计数)"
+  - "零新第三方依赖; crates 77 不变; 显式注入路径, 无 env/cwd/home 默认读取"
+  - "既有公开 API 不回归 (1145 只增不减); 模块标注 DSH 出处+行号+Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream credentials/credentials-local/src/index.ts:180-310 (parseCredentialsDocument/renderFlatLayoutMigration) 与 :885-950 (loadInitial/migrateFlatDocument), upstream/blood-guide/, crates/harness-credentials-local-host/src/*.rs 现有签名与 YAML 子集解析 (grep 核实)"
+cards:
+  - card_id: M2-102
+    title: "credentials-local-host: pre-release flat layout 识别 + 一次性自动迁移"
+    upstream_group: "packages/credentials/credentials-local"
+    target_crate: "harness-credentials-local-host 扩展"
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "render_flat_layout_migration 纯函数对照 index.ts:256-290: 非空顶层 mapping、键为合法 credentialRef 名且非 version、值为非空字符串标量、无 %/---/... 行首指令/文档标记时才识别; 迁移文本 = version: 1 + refs: + 原文每行两空格缩进 (空行不缩进), 注释/空行/值拼写逐字保留, 末尾无换行补换行"
+      - "不识别即不改写: 空文档、含 version、非法 ref 名、空值/非字符串值/嵌套 mapping、重复键、畸形 YAML、alias、指令行全部返回 None, 保持既有响亮拒绝路径 (index.ts:214-222 flat 拒绝文案语义核实)"
+      - "load/boot 路径接线对照 index.ts:897-950: 识别为 flat 时在写锁内重读再识别 (并发 boot 已迁移则用重读文本不重复改写), 原子写 0o600/目录 0o700, 迁移后按 versioned 文档正常解析; watcher/refresh 路径不触发迁移 (上游仅 loadInitial)"
+      - "secret 安全: 迁移前后值零进 Debug/错误/日志; 哨兵测试覆盖; symlink/权限/大小上限沿用既有 host 硬化不回归"
+      - "测试: 识别正例 (注释/引号值/多条目/无末尾换行)、拒绝反例各形态、load 自动迁移落盘内容逐字核对、二次 load 幂等、并发已迁移重读、迁移后 resolve/describe 可用; cargo test --workspace 全绿 -D warnings 零警告; AGENTS.md 状态行同步 batch50 已推送 c795772 + batch51 条目; crates 77 不变"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, sandbox-implementation, js-evaluator, env-or-cwd-defaults, config-editor-assembly]
+known_differences:
+  - "render_flat_layout_migration 返回脱敏包装 Option<MigratedDocument> (Debug 仅输出字节长度, 避免 secret 进诊断), 并叠加 Bar v2 字节上限 (迁移后 <= max_document_bytes) 与 version-1 解析 round-trip 语义等价校验; 未引号 YAML 1.2 布尔键 (true/True/TRUE/false/False/FALSE) 按上游 typeof key.value === 'string' 拒绝, 引号键 \"true\"/'false' 仍允许"
+  - "一次性自动迁移接线在同步 boot 路径 CredentialsService::new / new_with_launch_environment / new_with_optional_launch_environment (对应上游 LocalCredentialProvider.loadInitial); 锁内重读复检 symlink/0o077 权限/大小上限与是否仍为 flat; 不发 info 日志 (host crate 无 logger 依赖且避免路径进日志); CredentialsFileStore 只读方法 (load_shape/resolve_ref/describe_ref/watch_shape) 与 watcher/写前 reconcile 均不触发迁移"
+  - "未识别 flat 文档在 validate_credentials_document 中报 CredentialsHostErrorCode::DocumentInvalid + CredentialsDocumentIssue::Content (expected 含 version: 1 与 refs:, found 含条目计数, 零 secret/未准入键/路径回显)"
+review_record:
+  author: "agy 主写"
+  reviewer: "Gemini gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox 已标注): APPROVE 0 Blocking / 4 Advisory 登记延续"
+  tests: "RUSTFLAGS=-D warnings cargo test --workspace 全绿: 77 crates, 1152 passed / 0 failed (+7), 零警告, Muse 独立重跑核实"

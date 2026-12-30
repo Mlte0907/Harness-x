@@ -26,11 +26,12 @@
 //!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:36-109`
 //!     (`CREDENTIALS_FILENAME`, `GROUP_OTHER_BITS`, `DOCUMENT_LOCK_WAIT_MS`,
 //!     `assertOwnerOnly` POSIX mode `0o077` check)
-//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:115-266,901-917`
+//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:115-290,897-950`
 //!     (`describeYamlError` secret-safe diagnostics, `DOCUMENT_VERSION`,
 //!     `parseCredentialsDocument` `uniqueKeys: true` / alias resolution /
-//!     version checks, `loadInitial` ENOENT = empty store, document validation
-//!     reused via `harness_credentials_local::validate_credentials_document`)
+//!     version checks, `renderFlatLayoutMigration`, `loadInitial` ENOENT =
+//!     empty store + one-shot `migrateFlatDocument` under writer lock, document
+//!     validation reused via `harness_credentials_local::validate_credentials_document`)
 //!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:692-740,950-970`
 //!     (watcher debounce/ready-reconcile/self-write suppression/last-good on
 //!     error/delete->empty/quiesce on close, projected to shape-only pure-`std`
@@ -79,15 +80,22 @@
 //!   - `upstream/blood-guide/style.txt:36-46` & `traps.txt:19-28` (closed error
 //!     enum, Bar v2 stat-before-read + `take(max+1)` size cap, checked
 //!     arithmetic, redacted `Debug`/errors, zero panics on public APIs)
-//! - **Known differences** (`docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch37.yaml`, `docs/tasks/M2-batch38.yaml`, `docs/tasks/M2-batch41.yaml`, `docs/tasks/M2-batch42.yaml`, `docs/tasks/M2-batch43.yaml`, `docs/tasks/M2-batch50.yaml`):
+//! - **Known differences** (`docs/tasks/M2-batch35.yaml`, `docs/tasks/M2-batch37.yaml`, `docs/tasks/M2-batch38.yaml`, `docs/tasks/M2-batch41.yaml`, `docs/tasks/M2-batch42.yaml`, `docs/tasks/M2-batch43.yaml`, `docs/tasks/M2-batch50.yaml`, `docs/tasks/M2-batch51.yaml`):
 //!   - `refs` secret values (`secret.rs`), `records` secret payloads
 //!     (`records.rs`), and [`CredentialsService`] (`service.rs`) use synchronous
 //!     APIs with explicit `env_fallback` table or optional
 //!     [`LaunchEnvironmentSnapshot`] injection (or Cordis `launchEnvironment`
 //!     context service lookup) and parsed-tree YAML subset rendering (comments/
-//!     anchors/key order not preserved; legacy flat-layout auto-migration and
-//!     full comment-preserving YAML AST rendering remain deferred). Empty values
-//!     in any fallback layer (`process`, `project-env`, `user-env`) are treated
+//!     anchors/key order not preserved on mutations; full comment-preserving
+//!     YAML AST rendering remains deferred). Legacy flat-layout recognition
+//!     ([`render_flat_layout_migration`]) and one-shot boot auto-migration run
+//!     in [`CredentialsService::new`] / `new_with_launch_environment` /
+//!     `new_with_optional_launch_environment` (`loadInitial` + locked re-read
+//!     `migrateFlatDocument`, preserving comments, blank lines, and value
+//!     spellings verbatim); direct read-only `CredentialsFileStore` methods
+//!     (`load_shape`, `resolve_ref`, `describe_ref`, `watch_shape`) and live
+//!     watcher/pre-write reconciles do not trigger migration. Empty values in
+//!     any fallback layer (`process`, `project-env`, `user-env`) are treated
 //!     uniformly as unconfigured and fall through to the next lower layer.
 //!   - [`CredentialsService`] retains per-entry one-way SHA-256 fingerprints
 //!     (not plaintext Maps), delegates reads fresh to `CredentialsFileStore`
@@ -118,6 +126,7 @@
 
 pub mod atomic;
 pub mod error;
+pub mod migration;
 pub mod records;
 pub mod secret;
 pub mod service;
@@ -142,9 +151,9 @@ pub use harness_credentials::{
     DEFAULT_GRANT_JSON_LIMITS, MAX_CREDENTIAL_VALUE_BYTES, MAX_RECORD_ENV_ENTRIES,
 };
 pub use harness_credentials_local::{
-    CredentialsDocumentIssue, LocalCredentialSource, ValidatedCredentialsDocument,
-    CREDENTIALS_FILENAME, DOCUMENT_LOCK_WAIT_MS, DOCUMENT_VERSION, MAX_DOCUMENT_BYTES,
-    MAX_RECORDS_ENTRIES, MAX_REFS_ENTRIES, MAX_SPEC_PATH_BYTES,
+    CredentialsDocumentIssue, LocalCredentialSource, MigratedDocument,
+    ValidatedCredentialsDocument, CREDENTIALS_FILENAME, DOCUMENT_LOCK_WAIT_MS, DOCUMENT_VERSION,
+    MAX_DOCUMENT_BYTES, MAX_RECORDS_ENTRIES, MAX_REFS_ENTRIES, MAX_SPEC_PATH_BYTES,
 };
 #[cfg(unix)]
 use harness_credentials_local::{check_owner_only, PlatformKind};
@@ -162,6 +171,7 @@ use harness_types::{
 };
 
 pub use error::{CredentialsHostError, CredentialsHostErrorCode};
+pub use migration::render_flat_layout_migration;
 pub use records::CredentialRecord;
 pub use secret::{ResolvedSecret, SecretValue};
 pub use service::{
@@ -176,7 +186,7 @@ pub use watch::{
 use watch::{spawn_shape_watcher, ContentFingerprint, WatcherBaseline};
 
 /// Constant source label passed to `harness_config::parse_yaml_bounded` (never the file path).
-const YAML_SOURCE_LABEL: &str = "credentials";
+pub(crate) const YAML_SOURCE_LABEL: &str = "credentials";
 
 /// Bar v2 cap on YAML alias expansions in a credentials document.
 const DEFAULT_YAML_MAX_ALIASES: usize = 64;
@@ -950,7 +960,9 @@ pub(crate) fn parse_bytes_to_config_and_json(
             location,
         )
     })?;
-    parse_text_to_config_and_json(&text, max_document_bytes, json_limits, location)
+    let result = parse_text_to_config_and_json(&text, max_document_bytes, json_limits, location);
+    secret::overwrite_string_best_effort(text);
+    result
 }
 
 pub(crate) fn parse_text_to_config_and_json(

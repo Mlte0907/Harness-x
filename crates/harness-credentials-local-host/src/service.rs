@@ -21,10 +21,11 @@
 //!     (`set`/`unset`/`modifyRecord`/`deleteRecord` disposal rejection, pre-write
 //!     `reconcileFromDisk`, no-op suppression on absent delete / `mutate -> None`,
 //!     post-commit snapshot update followed by fan-out)
-//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:901-917,950-1031`
-//!     (`loadInitial` fail-closed on invalid document / ENOENT = empty, `refresh`
-//!     keep last-good on error, `reconcileFromDisk` refs-before-records diffing,
-//!     `changedRefs` / `changedRecords`)
+//!   - `upstream/dsh/packages/credentials/credentials-local/src/index.ts:897-1031`
+//!     (`loadInitial` fail-closed on invalid document / ENOENT = empty +
+//!     one-shot `migrateFlatDocument` under writer lock, `refresh` keep
+//!     last-good on error without migrating, `reconcileFromDisk`
+//!     refs-before-records diffing, `changedRefs` / `changedRecords`)
 //!   - Precedent Cordis plugin assembly: `crates/harness-settings-forms/src/lib.rs:357-445`
 //! - **Blood discipline** (`blood 0.0.23`):
 //!   - `upstream/blood-guide/packages.txt:27-30` & `AGENTS.md` §4 Invariant #2
@@ -79,7 +80,10 @@
 //!     `launchEnvironment` context slot lookup when no snapshot was explicitly
 //!     injected (`M2-batch50` M2-101); `env_fallback` remains supported with
 //!     zero regression when no snapshot is present. Legacy flat-layout
-//!     auto-migration remains deferred.
+//!     auto-migration runs once during [`CredentialsService::new`] /
+//!     `new_with_launch_environment` / `new_with_optional_launch_environment`
+//!     (`loadInitial` + locked re-read `migrateFlatDocument`, `M2-batch51`
+//!     M2-102); watcher and pre-write reconciles never trigger migration.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -524,6 +528,11 @@ impl CredentialsService {
     /// Construct a new [`CredentialsService`] with an explicit `env_fallback`
     /// map and an optional [`LaunchEnvironmentSnapshot`].
     ///
+    /// Runs synchronous `loadInitial` (`credentials-local/src/index.ts:897-950`):
+    /// if an existing owner-only file matches the recognized pre-release flat
+    /// layout, upgrades it in place under the writer lock (re-reading under
+    /// lock to yield to any concurrent migrator) before parsing as version 1.
+    ///
     /// When `launch_env` is `Some`, `resolve_ref` / `describe_ref` resolve
     /// through the snapshot (`file > env(process) > project-env > user-env`).
     /// When `launch_env` is `None`, `resolve_ref` / `describe_ref` check any
@@ -534,10 +543,9 @@ impl CredentialsService {
         env_fallback: BTreeMap<String, String>,
         launch_env: Option<Arc<LaunchEnvironmentSnapshot>>,
     ) -> Result<Self, CredentialsHostError> {
-        const LOC: &str = "harness-credentials-local-host::CredentialsService::new (credentials-local/src/index.ts:901-917)";
-        let initial_snapshot = match read_document_snapshot(&store, None, LOC) {
-            Ok(SnapshotProbe::Updated(snapshot)) => snapshot,
-            Ok(SnapshotProbe::Unchanged) => DocumentSnapshot::empty(),
+        const LOC: &str = "harness-credentials-local-host::CredentialsService::new (credentials-local/src/index.ts:897-950)";
+        let initial_snapshot = match read_initial_document_snapshot(&store, LOC) {
+            Ok(snapshot) => snapshot,
             Err(err) => {
                 store.close();
                 return Err(err);
@@ -1108,8 +1116,27 @@ enum SnapshotProbe {
     Updated(DocumentSnapshot),
 }
 
+/// Boot-time initial read (`loadInitial` + one-shot `migrateFlatDocument`,
+/// `credentials-local/src/index.ts:897-950`) producing a secret-free
+/// [`DocumentSnapshot`].
+fn read_initial_document_snapshot(
+    store: &CredentialsFileStore,
+    location: &'static str,
+) -> Result<DocumentSnapshot, CredentialsHostError> {
+    let max_bytes = store.max_document_bytes_value();
+    let json_limits = store.json_limits_value();
+
+    let Some((bytes, fp)) = store.load_initial_bytes_with_migration(location)? else {
+        return Ok(DocumentSnapshot::empty());
+    };
+
+    parse_snapshot_from_bytes(bytes, fp, max_bytes, json_limits, location)
+}
+
 /// Read, validate, and project the on-disk document into a secret-free
-/// [`DocumentSnapshot`] of per-entry SHA-256 fingerprints.
+/// [`DocumentSnapshot`] of per-entry SHA-256 fingerprints. Never performs
+/// flat-layout migration (watcher / pre-write reconcile path,
+/// `credentials-local/src/index.ts:950-1031`).
 ///
 /// When `skip_if_fp` is `Some(known_fp)` and disk matches `known_fp`, returns
 /// [`SnapshotProbe::Unchanged`] without re-parsing.
@@ -1134,14 +1161,25 @@ fn read_document_snapshot(
         return Ok(SnapshotProbe::Unchanged);
     }
 
+    let snapshot = parse_snapshot_from_bytes(bytes, fp, max_bytes, json_limits, location)?;
+    Ok(SnapshotProbe::Updated(snapshot))
+}
+
+fn parse_snapshot_from_bytes(
+    bytes: Vec<u8>,
+    fp: ContentFingerprint,
+    max_bytes: usize,
+    json_limits: harness_types::JsonLimits,
+    location: &'static str,
+) -> Result<DocumentSnapshot, CredentialsHostError> {
     let Some((config_val, json_val)) =
         parse_bytes_to_config_and_json(bytes, max_bytes, json_limits, location)?
     else {
-        return Ok(SnapshotProbe::Updated(DocumentSnapshot {
+        return Ok(DocumentSnapshot {
             doc_fp: Some(fp),
             refs: BTreeMap::new(),
             records: BTreeMap::new(),
-        }));
+        });
     };
 
     validate_credentials_document(&json_val, None)
@@ -1231,11 +1269,11 @@ fn read_document_snapshot(
         }
     }
 
-    Ok(SnapshotProbe::Updated(DocumentSnapshot {
+    Ok(DocumentSnapshot {
         doc_fp: Some(fp),
         refs,
         records,
-    }))
+    })
 }
 
 fn diff_snapshots(

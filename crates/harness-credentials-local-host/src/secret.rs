@@ -711,8 +711,12 @@ impl CredentialsFileStore {
 }
 
 /// Best-effort overwrite of an owned `String`'s heap buffer without `unsafe`.
-fn overwrite_string_best_effort(s: String) {
-    let mut bytes = s.into_bytes();
+pub(crate) fn overwrite_string_best_effort(s: String) {
+    overwrite_bytes_best_effort(s.into_bytes());
+}
+
+/// Best-effort overwrite of an owned byte buffer without `unsafe`.
+pub(crate) fn overwrite_bytes_best_effort(mut bytes: Vec<u8>) {
     bytes.fill(0);
     std::hint::black_box(&bytes);
 }
