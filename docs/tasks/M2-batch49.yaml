@@ -1,0 +1,44 @@
+# M2 第四十九批 session-search-sqlite trigram/CJK 活接线 (rusqlite 破例复用)
+batch: M2-batch49
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch48 复审建议: 邮件复审尚未到达本地 (batch47 复审 Approve 0阻塞/3建议已处置); 按仓库 batch48 flash 记录 4 Advisory 登记项全部登记延续不阻塞, 无顺手修; 本批延续同标准 (rusqlite 仅 sqlite crate、禁 load_extension、dispose 顺序明确)"
+  - "本批选型 (主人 2026-12-30 继续下一批): session-search-sqlite, 复用 rusqlite bundled 破例范围; configEditor/profile 依赖 loader/app-boot 继续延后; sandbox/evaluator 等 Gemini 最高档不做; 不发 0.1.1"
+  - "opencode Rust 重写调研 (2026-12-30): 借鉴 features 零交叉依赖+Host 边界约束本批 crate 依赖 (只依赖 harness-session-search 纯逻辑+rusqlite), 桌面 Rune 路线登记桌面阶段 spike 不本批绑"
+remaining_after_batch:
+  - "configEditor/profileContext 真实装配、corpus observation/persistence reconcile 活接线、credentials 完整 YAML AST、dotenv/legacy 迁移、sandbox/evaluator (等最高档) 延后"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 公开 API 输入不可 panic; checked 算术; 名称/文本/记录数有界防 DoS; 生产零 unwrap/expect/panic (测试除外); close 终态语义不回归"
+  - "rusqlite 仅新 crate harness-session-search-sqlite 新增引用 (workspace 已登记 bundled 禁 load_extension); crates 75->76; 其余非 sqlite crate 不得引 rusqlite; 不新增其他第三方依赖 (zstd 不引, 见 known_differences)"
+  - "显式注入 path/journal_mode/语料快照, 无 env/cwd/home 默认; declared_caps=[Cap::Fs]; 查询文本/文档文本/完整路径零进 Debug/错误 (只报长度/计数/kind)"
+  - "既有公开 API 不回归 (1116 测试只增不减); 模块标注 DSH 出处+行号 + Blood guide; 无出处/现编 API 打回, 注入差异登记 known_differences"
+  - "动手前必读: AGENTS.md, upstream session-search-sqlite/src/{index,database,searcher,writer,match,query-plan,text,extract,rows,sql}.ts 与 resources/sql/schema.sql 全文, upstream/blood-guide/, crates/harness-session-search/src/*.rs 纯逻辑签名 (grep 核实, 不许凭印象), crates/harness-session-query-sqlite/src/{lib,schema,engine,error}.rs 先例"
+cards:
+  - card_id: M2-100
+    title: "session-search-sqlite: SqliteSessionSearch trigram+CJK 索引/搜索活接线 + Cordis 插件"
+    upstream_group: "packages/session-search/session-search-sqlite"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: "harness-session-search-sqlite (新 crate)"
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "open 序列 (database.ts): 父目录 0o700、文件 O_EXCL 0o600、application_id 外来库拒绝 (DSHS, database.ts:18)、版本!=2 (SESSION_SEARCH_SQLITE_SCHEMA_VERSION=2, database.ts:16) reset 派生表重建、journal 白名单、schema.sql 全表 (search_meta/sessions/paths/docs/titles/docs_fts trigram contentless/cjk_fts unicode61/stored_sessions 等 STRICT) 建表后最后 stamp application_id+user_version=2; 失败关连接"
+      - "索引写入: 注入语料快照 (会话 header+事件文档, 复用 harness-session-search 类型), trigram postings 与 CJK bigrams 写入 docs_fts/cjk_fts, titles 派生, stored_sessions revision/stored_count/prefix_hash 进度语义与上游对齐并登记差异; text fold 复用纯逻辑不复制; 记录数/文本字节 Bar v2 上限"
+      - "搜索: 复用 harness-session-search 纯逻辑 (query compile/match/score/excerpt, grep 核实签名), trigram/CJK 候选 postings + verify 精确匹配、排序/权重/limit 与上游 searcher.ts 对齐, excerpt 高亮与上游一致 (读 searcher.ts/match.ts 核实)"
+      - "Cordis 插件: FnPlugin name 与 inject/provide 对照 index.ts 核实 (SqliteSessionSearch extends SessionSearchService, index.ts:175; 无上游依据不编), declared_caps=[Cap::Fs], dispose 先注销后 shutdown, 重复挂载不误关失败方; sessionPersistence 服务未落地则只 provide 引擎服务并登记 reconcile 延后"
+      - "集成测试 (临时目录真实 db): 索引后英文 trigram 命中、CJK bigram 命中、excerpt 高亮、删除会话后不命中、关引擎重开持久命中、外来 application_id 库拒绝、版本篡改 reset 重建、文件权限 0o600 (unix)"
+      - "cargo test --workspace 全绿 (基线 1116 只增不减), -D warnings 零警告; AGENTS.md 状态行同步 (batch48 已推送 e66c302 + batch49 条目); crates 75->76"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, load-extension, rusqlite-outside-sqlite-crates, new-third-party-deps, sandbox-implementation, js-evaluator, env-or-cwd-defaults, config-editor-assembly]
+known_differences:
+  - "同步 API 替代 async/Promise、后台 warmup 定时器与 AbortSignal (index.ts:251-475); 注入语料快照 (SessionSearchCorpusSnapshot/SessionSnapshot) 替代 corpus observation/sessionPersistence 活接线 (延后登记)"
+  - "rusqlite bundled 替代 node:sqlite; 破例复用仅 sqlite crate, 禁 load_extension 与 SQLITE_OPEN_URI; 精确验证与打分直接在 Rust 复用 harness_session_search::{match_text, match_score} 而非注册 SQLite UDF search_score (免引 functions FFI 回调特性)"
+  - "compressDocBytes 固定 0 纯文本存储 (上游 index.ts:123-124 支持 0=plain text), 不引 zstd 依赖; search_meta.options_key 记录 0 与 TEXT_FOLD_VERSION=\"std-lowercase-v1\" (对齐 harness-session-search 纯 std TextFolder), 长文档压缩延后待依赖决策"
+  - "Cordis 插件因 sessionPersistence 服务尚未落地, 仅 provide 引擎服务 'sessionSearch' (无 inject), 上游 ctx.inject(['sessionPersistence'], ...) (index.ts:221) 保留常量 UPSTREAM_SESSION_SEARCH_SQLITE_INJECT 并登记 reconcile 延后; capabilities().enabled 反映 !is_closed()"
+  - "stored_sessions.prefix_hash 与 header_hash 为基于校验后 SessionMetadata 与规范化 IndexedDocumentInput 的确定性长度前缀 SHA-256 hex (替代原始 JSONL 事件 JSON 哈希); live_writer 活尾缓冲随 sessionPersistence 延后"
+  - "open_search_database 使用 O_CREAT|O_EXCL 0o600 建文件 (容忍 EEXIST), 建全表后最后 stamp application_id+user_version=2; 活跃 writer 进程存活检查 (process_runs) 在 Linux 通过无 unsafe 的 /proc/<pid> 探测"
+  - "Bar v2 上限 (MAX_PATH_BYTES/MAX_SOURCE_TAG_BYTES/MAX_SESSIONS_PER_SNAPSHOT/MAX_DOCS_PER_SESSION/MAX_TOTAL_DOCS_PER_SNAPSHOT/MAX_DOC_INPUT_BYTES/MAX_REVISION_BYTES/MAX_ORIGIN_BYTES/MAX_USER_TABLES) 为本地硬化, 上游无此上限"
+review_record:
+  author: "agy 主写"
+  reviewer: "Gemini gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox 已标注): APPROVE 0 Blocking / 4 Advisory (application_id 全局唯一确认、compressDocBytes=0 磁盘占用监控、reset 日志记录、双索引写入延迟监控) 全部登记延续不阻塞"
+  tests: "1133 全绿 (1116+17), 76 crates, Muse 独立重跑 -D warnings 零警告"

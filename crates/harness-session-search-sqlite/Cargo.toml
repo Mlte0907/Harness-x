@@ -1,0 +1,13 @@
+[package]
+name = "harness-session-search-sqlite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host SQLite FTS5 trigram+CJK session-search engine (rusqlite bundled, no load_extension) and Cordis plugin for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-cordis = { path = "../harness-cordis" }
+harness-session-search = { path = "../harness-session-search" }
+harness-types = { path = "../harness-types" }
+rusqlite = { workspace = true }

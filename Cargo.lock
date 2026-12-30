@@ -479,6 +479,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-session-search-sqlite"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-cordis",
+ "harness-session-search",
+ "harness-types",
+ "rusqlite",
+]
+
+[[package]]
 name = "harness-session-stats"
 version = "0.1.0"
 dependencies = [
