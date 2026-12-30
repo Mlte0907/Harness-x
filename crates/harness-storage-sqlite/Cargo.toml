@@ -1,0 +1,14 @@
+[package]
+name = "harness-storage-sqlite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host SQLite storage backend (rusqlite bundled, no load_extension) and Cordis plugin for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-cordis = { path = "../harness-cordis" }
+harness-storage = { path = "../harness-storage" }
+harness-storage-domain = { path = "../harness-storage-domain" }
+harness-types = { path = "../harness-types" }
+rusqlite = { workspace = true }

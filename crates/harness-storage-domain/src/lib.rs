@@ -47,13 +47,14 @@
 //!     public APIs, structured five-field [`HarnessError`] per `AGENTS.md` §6)
 //!   - Record values, global singleton values, and record keys never appear verbatim
 //!     in `Debug` output (kind/length/count only).
-//! - **Known differences** (`docs/tasks/M2-batch30.yaml`, `docs/tasks/M2-batch45.yaml`):
+//! - **Known differences** (`docs/tasks/M2-batch30.yaml`, `docs/tasks/M2-batch45.yaml`, `docs/tasks/M2-batch47.yaml`):
 //!   - Cordis storage hub (`harness-storage::StorageService`), `storage-json`
 //!     atomic backend & Cordis plugin (`harness-storage-json`, batches 34/35/44),
-//!     and `storage-domain` [`facility`] (`DomainFacility`, [`Domain`], Cordis
-//!     plugin mounting `'domain'` and providing `'storageDomain'`, batch 45) are
-//!     wired; live `storage-sqlite` backend and cross-fiber Cordis `'domain/changed'`
-//!     event bus wiring remain deferred.
+//!     `storage-domain` [`facility`] (`DomainFacility`, [`Domain`], Cordis
+//!     plugin mounting `'domain'` and providing `'storageDomain'`, batch 45),
+//!     and `storage-sqlite` host backend & Cordis plugin (`harness-storage-sqlite`,
+//!     batch 47) are wired; cross-fiber Cordis `'domain/changed'` event bus wiring
+//!     remains deferred.
 //!   - `facility` uses synchronous `Mutex`-serialized APIs and an explicitly
 //!     injected [`DomainUnitOpener`] (replacing TS structural `backend.kv` facets
 //!     and keeping `harness-storage-domain` independent of concrete backend crates);

@@ -67,6 +67,7 @@ members = [
     "crates/harness-preset",
     "crates/harness-settings-form",
     "crates/harness-storage-json",
+    "crates/harness-storage-sqlite",
     "crates/harness-identity-local",
     "crates/harness-host-fs",
     "crates/harness-credentials-local-host",
@@ -87,3 +88,4 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }

@@ -1,0 +1,44 @@
+# M2 第四十七批 storage-sqlite backend 活接线 (rusqlite bundled 破例)
+batch: M2-batch47
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch46 复审 2 Advisory (Gemini flash APPROVE 0 Blocking/2 Advisory: Weak 绑定窗口可忽略、drain_warnings 排他语义符合预期): 逐条核实均为肯定项/登记项, 无顺手修项, 全部登记延续不阻塞; 本批新代码延续同标准 (Weak/共享连接窗口登记、dispose 顺序明确)"
+  - "本批选型 (主人 2026-12-30 13:26 继续下一批, 在 sqlite 决策简报后按推荐执行): storage-sqlite backend, rusqlite bundled 破例只限新 crate harness-storage-sqlite, 禁 load_extension; 其余批次零新依赖规矩不变; configEditor/profile 依赖 loader/app-boot 继续延后; sandbox/evaluator 等 Gemini 最高档不做; 不发 0.1.1"
+remaining_after_batch:
+  - "configEditor/profileContext 真实装配、credentials 完整 YAML AST 注释保留渲染、dotenv fallback、legacy flat-layout 自动迁移、session-query-sqlite/session-search-sqlite (rusqlite 破例已解锁, 后续批次)、execHosts 远程 skill 发现、agent/pre-step hook、sandbox/evaluator (等 Gemini 最高档) 延后"
+  - "版本号不发 0.1.1"
+hard_constraints:
+  - "Raised Crate Acceptance Bar v2: 公开 API 输入不可 panic; checked 算术; 名称/路径/键/记录数有界防 DoS; 生产零 unwrap/expect/panic (测试除外, 锁毒化恢复); close/dispose 终态既有语义不回归"
+  - "依赖破例写死: 仅新 crate harness-storage-sqlite 可引 rusqlite (workspace.dependencies 登记 rusqlite bundled, 版本实测 crates.io 当前版, features=[bundled] 禁 load_extension/default 不带 load_extension); crates 73->74; 其余 crate 不得引 rusqlite; 新 crate workspace 依赖仅 harness-caps/cordis/storage/storage-domain/types"
+  - "显式注入 path/journal_mode, 无 env/cwd/home 默认读取; declared_caps=[Cap::Fs]; record 值/global/完整路径零进 Debug/错误 (只报名称/计数/kind/版本)"
+  - "既有公开 API 不回归 (1083 测试只增不减); 模块标注 DSH 出处路径+行号 + Blood guide; 无出处/现编 API 打回, 注入式差异登记 known_differences"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/storage/storage-sqlite/src/{schema,unit,index}.ts 全文, upstream/dsh/packages/storage/storage/src/backend.ts KvUnit/KvUnitDescriptor, upstream/blood-guide/, crates/harness-storage-domain/src/{lib,facility}.rs (DomainUnit/KvUnitDescriptor/JournalMode/record_table_name/decide_sqlite_user_version/STORAGE_SQLITE_SCHEMA_VERSION/CREATE_*_SQL), crates/harness-storage-json/src/{lib,backend,service,error}.rs 先例, crates/harness-storage/src/service.rs, crates/harness-types JsonValue 有界 parse/encode 签名 (grep 核实)"
+cards:
+  - card_id: M2-098
+    title: "storage-sqlite: SqliteStorageBackend + SqliteKvUnit(DomainUnit) + storage-sqlite Cordis 插件 (inject storage, 注册 sqlite)"
+    upstream_group: "packages/storage/storage-sqlite"
+    upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+    target_crate: "harness-storage-sqlite (新 crate)"
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "常量: STORAGE_SQLITE_PLUGIN_NAME='storage-sqlite' (index.ts:23 name), SQLITE_BACKEND_NAME='sqlite' (index.ts:170 register), STORAGE_SQLITE_INJECT=['storage'] (index.ts:25), 复用 harness-storage-domain STORAGE_SQLITE_SCHEMA_VERSION=1/JournalMode/record_table_name/decide_sqlite_user_version 不复制"
+      - "Config: SqliteStorageConfig { path: PathBuf 显式注入, journal_mode: JournalMode 默认 Wal (index.ts:35-48, schema.ts:29) }; ':memory:' 特殊路径投影为显式构造或枚举登记差异, 不读 env/cwd"
+      - "open_database 序列 (schema.ts:58-107): 非 memory 时父目录 0o700 创建、文件 O_EXCL 0o600 创建 (EEXIST 容忍)、PRAGMA foreign_keys=ON、journal_mode 按 JournalMode 白名单、user_version 决策 (0 建 units/unit_globals STRICT 表后最后 stamp=1, 1 接受, 其他 version-mismatch 拒绝不迁移)、失败关连接不留半成品 stamp"
+      - "SqliteStorageBackend: 共享连接 Mutex<Connection> (rusqlite 同步), open_unit(descriptor) 校验 validate_unit_descriptor + double-open 拒绝 + closed/failure 拒绝 (index.ts:99-122), units 表版本戳: 无行插入 descriptor.version, 有行不一致且不在 compatible_versions -> version-mismatch (index.ts:130-142), 建 u_<unit>_<table> STRICT 表 (key TEXT PK, value TEXT NOT NULL) (index.ts:143-151), close/shutdown 幂等关全部 unit 后关连接 (index.ts:155-165), rollback 失败 retained failure 后续 open/读写全拒绝 unknown-state (unit.ts:158-175, index.ts:81-83)"
+      - "SqliteKvUnit impl DomainUnit (unit.ts): load_all 全表+global JSON 有界 parse 坏 JSON malformed-medium (unit.ts:66-96), put/delete/delete_records(去重+事务)/set_global(无 global 槽报错) (unit.ts:98-132), 旧兼容版本首次有效 mutation 与 version stamp 同事务提交、missing-key delete 不 stamp (unit.ts:134-157), 未声明 table 报错, close(self: Box) 释放 open 槽可重开, closed 后读写 closed 拒绝; 值 JSON 编解码走 harness-types 有界 API, 非有限数 fail-closed"
+      - "Cordis 插件: plugin(Arc<SqliteStorageService 或 Backend>) FnPlugin name='storage-sqlite' inject required ['storage'] declared_caps=[Cap::Fs] provide storage_backend_service_key('sqlite'); apply locate StorageService, effect 内 register_backend('sqlite'), dispose 先 unregister 后 shutdown (index.ts:168-182); 重复注册失败不误关首个/失败方登记测试; 无 storage 服务挂载失败"
+      - "集成测试 (临时目录真实 db 文件): open unit put/load/delete/batch/global 往返, 关 backend 重开同文件数据与版本戳持久, user_version 篡改不兼容拒绝, compatible 旧版本首次写 stamp 升级, double-open 拒绝 close 后可重开, malformed JSON 行 load 报错, 三插件 (storage hub+storage-sqlite+storage-domain facility opener 路由 sqlite) 端到端 domain put/get 持久重开; 文件权限 0o600 (unix)"
+      - "cargo test --workspace 全绿 (基线 1083 只增不减), RUSTFLAGS='-D warnings' 零警告; AGENTS.md 状态行同步 (batch46 标已推送 49f88ec + batch47 条目); crates 73->74; harness-storage-domain lib.rs known_differences 中 storage-sqlite 延后条目更新"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, load-extension, rusqlite-outside-new-crate, sandbox-implementation, js-evaluator, env-or-cwd-defaults, profile-yaml-editing, config-editor-assembly]
+known_differences:
+  - "同步 API 替代 async/Promise (index.ts/unit.ts); Mutex<Connection> 串行化替代 DatabaseSync 单连接同步语义"
+  - "rusqlite bundled (内嵌 SQLite C 源码) 替代 node:sqlite 内置; 破例仅本 crate, 禁 load_extension; FTS5 随 bundled 可用供后续 session-query-sqlite"
+  - "显式注入 path/journal_mode 替代 schemastery Config 校验; ':memory:' 投影登记"
+  - "名称/键/记录数上限 Bar v2 本地硬化, 上游无上限"
+review_record:
+  author: "agy 主写"
+  status: "本地就绪待推送 main (推送批准卡等主人确认)"
+  claude_audit: "独立重跑 RUSTFLAGS=-D warnings cargo test --workspace 1100 全绿 (1083+17), 74 crates, 零警告; rusqlite 仅根+新crate Cargo.toml, bundled 禁 load_extension 核实"
+  gemini_review: "gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox 可降档标注): APPROVE 0 Blocking/4 Advisory (肯定项/登记)"
+  next_batch_suggestion: "session-query-sqlite 或 configEditor/profile 装配前置; sandbox/evaluator 等 Gemini 最高档; 不发 0.1.1"
