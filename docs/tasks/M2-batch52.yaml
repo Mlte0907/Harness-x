@@ -1,0 +1,42 @@
+# M2 第五十二批 configEditor/profileContext 前置纯逻辑
+batch: M2-batch52
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch51 复审 4 Advisory 全部登记延续不阻塞, 无顺手修 (按仓库登记口径)"
+  - "选型 (主人 2026-12-30 继续下一批): configEditor/profile 前置纯逻辑; credentials 完整 YAML AST 与 configEditor 真实 loader/hmr/YAML 编辑装配继续延后; sandbox/evaluator 等 Gemini 最高档; 不发 0.1.1"
+remaining_after_batch:
+  - "configEditor 真实装配 (loader 活快照/hmr exclusive/文件锁/YAML AST 注释保留编辑/commit 回滚/reconcile), credentials 完整 YAML AST, sandbox/evaluator (等最高档) 延后"
+hard_constraints:
+  - "Bar v2: 公开 API 输入不可 panic; checked 算术; 条目/字节有界; 生产零 unwrap/expect/panic; pnpm env 值零进 Debug/错误 (只报键名/计数)"
+  - "零新第三方依赖; 新 crate harness-config-editor (78 crates); 纯逻辑零直接 IO, 无 env/cwd/home 默认读取, 路径全部显式注入"
+  - "既有公开 API 不回归 (1152 只增不减); 复用 harness-config ConfigEntry/PatchOp/apply_entry_patches 与 ConfigValue, 不复制 patch 组合逻辑; 模块标注 DSH 出处+行号+Blood guide; 无出处/现编 API 打回"
+  - "动手前必读: AGENTS.md, upstream packages/boot/config-editor/src/index.ts 全文, packages/boot/app-boot/src/profile-context.ts 全文, packages/boot/app-boot/src/profile.ts:29 (PROFILE_PATCH_FILENAME), crates/harness-config/src/patch.rs 现有签名 (grep 核实), upstream/blood-guide/"
+cards:
+  - card_id: M2-103
+    title: "harness-config-editor: ProfileContext + telemetry 补丁 + configEditor 纯决策投影"
+    upstream_group: "packages/boot/config-editor + packages/boot/app-boot (profile-context)"
+    target_crate: "harness-config-editor (新 crate)"
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "ProfileContext/ProfilePnpmInvocation 对照 profile-context.ts:6-38: 全部字段显式注入 (name/runtime_version/package_manager/dir/patch_path/install_anchor/cwd/home/started_bundles/overlay_paths/telemetry_disabled_env/telemetry_mode_env), 有界校验 (字符串/条目上限, 空 name/dir/patch_path/home 拒绝), home_patch_path = home + cordis.patch.yml (profile.ts:29, 纯路径拼接不读盘), Debug 脱敏 pnpm env 值只报键数"
+      - "resolve_telemetry_patch 对照 profile-context.ts:57-61: disabled_env 非空 (含 '0'/'false') 且 has_row 才产 {id: session-telemetry-otel, disabled: true} PatchOp, 否则 None; telemetry_selection 对照 :83-99: 缺省 FEEDBACK,PRODUCT / DISABLED / FEEDBACK_ONLY / 逗号组合 trim / 非法通道全关+结构化 warning 文案 (bin_name 前缀), 空串走缺省"
+      - "compose_profile_patches 纯函数对照 readProfilePatches :105-120 (不读盘): 入参 bundle_layers/profile/home/overlay 四组 PatchOp 顺序拼接深拷贝, 按 composed entries 是否含 telemetry row 与 disabled/mode 追加 telemetry patch 或 config mode=DISABLED, product 关时为 desktop-product-telemetry/product-analytics 每行追加 disabled patch; 返回 patches + 可选 warning"
+      - "flatten_entries 对照 config-editor/index.ts:24-26: group 行展开 children 递归 (行本身在前), 非 group 不展开, 深度/条目有界防深嵌套栈溢出 (迭代或限深, 超限结构化错误)"
+      - "addressable_entries 对照 entries() :70-75: 只留 parent_is_include 且 id 在候选内唯一的行, 保序; inserted_ids 对照 configuration() :86: profile patch insert 直接列出的 id 集"
+      - "matches_override/overrides_config 对照 :374-381: patch.id==entry.id 且非 insert 且 (name 缺省或相等); overrides 另需自有 config 键 (PatchOp::Override config.is_some(), config: null 亦算自有)"
+      - "target 选择对照 target() :117-129: 入参 declaration/config 来源 (embedded/patch/其它 + index) 与 prefix_len/home_len, declared_below_home 且 overridden_by_home 才选 Home 层, 否则 Profile 层; 返回层枚举 + below 层数语义可测"
+      - "inherited_config 对照 inherited() :384-392: 目标层中匹配 override 去掉 config 后与 below 层 compose (复用 apply_entry_patches), 取该行 config 深拷贝, 缺失/非 mapping 时空 mapping; configuration 投影对照 :83-106: 每行 inherited/override (目标层 findLast overrides 的 config 或空)/inserted 三元组, override 存在走 inherited() 否则走全层 composed 首行 config"
+      - "overridden 错误对照 :394-396 结构化 HarnessError (id 入文案, 无 config 值回显); Cordis 常量: service name=configEditor, inject=[loader, profileContext] (:57-58), declared_caps=[] 常量/描述符, 不冒充真实装配"
+      - "测试: telemetry 全分支、compose 追加规则、flatten/addressable/inserted、matches/overrides、target 四组合、inherited/configuration (home 与 profile 两路)、有界拒绝、Debug 脱敏哨兵; cargo test --workspace 全绿 -D warnings 零警告; AGENTS.md 状态行同步 batch51 已推送 4bbe5e1 + batch52 条目; crates 78"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, sandbox-implementation, js-evaluator, env-or-cwd-defaults, loader-hmr-live-assembly, yaml-ast-editing]
+known_differences:
+  - "纯逻辑前置 crate (declared_caps=[]): 不含磁盘读取 (loadProfileDirectory/loadOptionalPatches/loadOverlayPatches)、文件锁 (withFileLock)、HMR runExclusive、YAML AST 注释保留编辑 (deleteItem/parseDocument/!!js 往返)、Loader live reconcile/回滚，以及 Cordis Service/FnPlugin 活装配；上述 host/IO 能力按任务卡延后至后续 configEditor 真实装配批"
+  - "ProfileContext/ProfilePnpmInvocation 全部路径与启动期 env 字段由调用方显式注入，零隐式 env/cwd/home 读取；Bar v2 有界校验拒绝空 name/dir/patch_path/home、NUL 字节与超限字符串/路径/集合，且 pnpm env 值在 Debug 仅报 env_count、错误仅报键名与字节长度"
+  - "PatchOwnershipIndex::from_patches 在纯逻辑层追踪 PatchOp 切片的条目声明与 config 覆盖归属 (因 harness-config::apply_entry_patches 返回 PatchCompositionResult 未含 PatchIndex)，同时全部条目与配置组合仍直接复用 harness_config::apply_entry_patches；对 group 覆盖子条目要求 PatchOp::Override.children 已由上层解析填入，不重复实现 YAML 序列解析"
+  - "Cordis 契约以纯元数据常量/描述符 (CONFIG_EDITOR_SERVICE_NAME, PROFILE_CONTEXT_SERVICE_NAME, CONFIG_EDITOR_INJECT, CONFIG_EDITOR_DECLARED_CAPS, CONFIG_EDITOR_DESCRIPTOR) 表达，不冒充真实服务挂载"
+  - "overridden_error 返回五字段结构化 HarnessError (code=InvalidState, 含受限字节截断的 entry id，零 config 值回显)，替代上游非结构化 JS Error"
+review_record:
+  author: "agy 主写"
+  reviewer: "Gemini gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox 已标注): APPROVE 0 Blocking / 4 Advisory 登记延续"
+  tests: "RUSTFLAGS=-D warnings cargo test --workspace 全绿: 78 crates, 1168 passed / 0 failed (+16), 零警告, Muse 独立重跑核实"

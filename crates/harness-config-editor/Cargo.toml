@@ -1,0 +1,11 @@
+[package]
+name = "harness-config-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std ProfileContext, telemetry boot patch resolution, and configEditor target/inherited/configuration projection for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-config = { path = "../harness-config" }
+harness-types = { path = "../harness-types" }
