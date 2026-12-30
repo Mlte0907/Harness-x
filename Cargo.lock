@@ -183,6 +183,8 @@ version = "0.1.0"
 dependencies = [
  "harness-caps",
  "harness-config",
+ "harness-cordis",
+ "harness-host-fs",
  "harness-types",
 ]
 

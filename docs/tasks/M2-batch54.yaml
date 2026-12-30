@@ -1,0 +1,37 @@
+# M2 第五十四批 configEditor 真实装配前置二段 (service 本体+注入 reconcile)
+batch: M2-batch54
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch53 复审 4 Advisory 全部登记延续不阻塞, 无顺手修 (按仓库登记口径)"
+  - "选型 (主人 2026-12-30 继续): configEditor 真实装配前置二段; loader/hmr 活快照全套与 app-boot 继续延后; sandbox/evaluator 等 Gemini 最高档; 不发 0.1.1"
+remaining_after_batch:
+  - "configEditor loader 活快照/hmr exclusive 接线/app-boot 装配, sandbox/evaluator (等最高档) 延后"
+hard_constraints:
+  - "Bar v2: 公开 API 输入不可 panic; checked 算术; 条目/字节有界; 生产零 unwrap/expect/panic; config 值零进 Debug/错误/日志 (哨兵测试)"
+  - "零新第三方依赖; crates 保持 78; 不改版本号不碰 upstream; 既有公开 API 不回归 (1178 只增不减)"
+  - "动手前必读: AGENTS.md, upstream packages/boot/config-editor/src/index.ts 全文 (388 行), crates/harness-config-editor/src/ 全部现有签名, crates/harness-host-fs 文件锁/原子写签名, upstream/blood-guide/"
+cards:
+  - card_id: M2-105
+    title: "harness-config-editor: ConfigEditorService 本体 (注入 loader 快照+reconcile, exclusive 锁, commit/rollback)"
+    upstream_group: "packages/boot/config-editor"
+    target_crate: "harness-config-editor (扩展, 不新 crate)"
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "对照 index.ts:54-215: ConfigEditorService 显式注入 ProfileContext + loader 快照提供者 trait (addressable rows/configuration 投影复用 batch52 纯逻辑) + reconcile 回调 trait (注入, 不直连 loader/hmr 活体); configuration() 投影与 batch52 一致"
+      - "对照 edit/editRow/insert/remove :136-214: edit 要求 entry 仍 active, editRow 不要求; insert id 已存在拒绝; remove 仅删 profile patch insert 列出的 row, bundle/高层 row 拒绝; entry 已消失/被替换拒绝; 高层 override 覆盖目标时拒绝写入 (overridden_error)"
+      - "对照 exclusive :258-267 与 commit :290-361: profile 锁+home patch 锁双锁串行 (复用 harness-host-fs withFileLock, 锁序固定防死锁); 写前读原文, 原子写 0o600, reconcile 失败回滚原文并再次 reconcile, 回滚后文件被外部改动时结构化报错不覆盖; home 层编辑写 home patch 否则 profile patch"
+      - "patch YAML 编辑复用 harness-config 既有解析/组合, 不新造解析器; 注释保留做不到处登记 known_differences 不冒充; 畸形 patch fail-closed 不写盘"
+      - "Cordis FnPlugin provide configEditor inject=[loader,profileContext] declared_caps=[Cap::Fs]; dispose/shutdown 后操作结构化拒绝; reconcile 回调 panic/Err contained 不毒化锁"
+      - "测试: 临时目录 edit/editRow/insert/remove 全路径、override 拒绝、entry 消失拒绝、reconcile 失败回滚、home 层写入、哨兵零回显; cargo test --workspace 全绿 -D warnings; AGENTS.md 状态行同步 batch53 已推送 591f943 + batch54 条目; crates 78"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, sandbox-implementation, js-evaluator, loader-hmr-live-assembly]
+known_differences:
+  - "不直连 Loader/HMR/app-boot 活体：ConfigEditorService 通过显式注入 LoaderSnapshotProvider（entries/bundle_layers/overlay_layers/validate_active_config）与 ProfileReconciler（reconcile/warn_restore_reconcile_failed）替代上游 loader/loadProfileDirectory/reconcileProfilePatches/hmr.runExclusive，完整活装配延后至 loader/hmr/app-boot 批"
+  - "patch YAML 编辑复用 harness-config（parse_yaml_bounded/parse_patches_yaml/apply_entry_patches），不新造第二套 YAML 解析器：提交时将 ConfigValue 序列按确定性有界块 YAML 渲染并在写盘前经 harness-config 全量 round-trip 校验；因 harness-config DOM 不保留注释且显式拒绝 !!js，不保留原文件注释/手工排版亦不支持 !!js 表达式往返（均不冒充）"
+  - "symlink 硬化：与上游 index.ts:305 对 home patch 使用 realpathSync 不同，HarnessX 复用 harness-host-fs read_bounded_file (O_NOFOLLOW) 与 reject_symlink_file 对 profile/home patch 及其父目录统一 fail-closed 拒绝符号链接（与 harness-settings-host / harness-credentials-local-host 一致）"
+  - "回滚外部改动检测：除上游 index.ts:351-353 检查 home patch 外，对 profile patch 同样校验磁盘文本仍等于本次写入文本，若被外部改写则返回结构化 ConfigEditorErrorCode::ExternalModification 且拒绝覆盖"
+  - "纯逻辑向后兼容：保留 batch52 既有 CONFIG_EDITOR_DECLARED_CAPS=[] / CONFIG_EDITOR_DESCRIPTOR / declared_caps() 公开签名不回归；活服务 ConfigEditorService::plugin 声明 CONFIG_EDITOR_SERVICE_DECLARED_CAPS=[Cap::Fs] / service_declared_caps()"
+review_record:
+  author: "agy 主写"
+  reviewer: "Gemini gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox 已标注): APPROVE 0 Blocking / 1 Advisory 登记延续"
+  tests: "RUSTFLAGS=-D warnings cargo test --workspace 全绿: 78 crates, 1191 passed / 0 failed (+13), 零警告, Muse 独立重跑核实"

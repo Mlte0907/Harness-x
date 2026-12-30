@@ -3,9 +3,11 @@ name = "harness-config-editor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure-std ProfileContext, telemetry boot patch resolution, and configEditor target/inherited/configuration projection for HarnessX."
+description = "ProfileContext, telemetry boot patch resolution, configEditor projections, and ConfigEditorService host wiring for HarnessX."
 
 [dependencies]
 harness-caps = { path = "../harness-caps" }
 harness-config = { path = "../harness-config" }
+harness-cordis = { path = "../harness-cordis" }
+harness-host-fs = { path = "../harness-host-fs" }
 harness-types = { path = "../harness-types" }
