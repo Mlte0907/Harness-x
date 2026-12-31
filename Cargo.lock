@@ -129,6 +129,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-app-boot"
+version = "0.1.0"
+dependencies = [
+ "harness-caps",
+ "harness-types",
+]
+
+[[package]]
 name = "harness-attachment"
 version = "0.1.0"
 dependencies = [

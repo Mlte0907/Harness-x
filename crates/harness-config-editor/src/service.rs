@@ -252,6 +252,8 @@ struct HomeLayer {
 /// Serializes all writes under an in-process mutex plus fixed-order cross-process file locks
 /// (`<profile.dir>/package.json.lock`, then `<profile.home>/cordis.patch.yml.lock`), writes
 /// atomically with `0o600` permissions, and rolls back + re-reconciles when reconciliation fails.
+/// Writes canonical block YAML without preserving hand-written YAML comments or formatting;
+/// manually commented patch YAML files are not recommended for editing via `ConfigEditorService`.
 pub struct ConfigEditorService {
     profile_context: ProfileContext,
     snapshot_provider: Arc<dyn LoaderSnapshotProvider>,

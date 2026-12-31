@@ -1,0 +1,38 @@
+# M2 第五十五批 app-boot 装配前置最小切片 (bundle-platform + include-filename 纯逻辑)
+# 切小原因: 2026-12-31 agy Gemini 周额度仅剩约 5% (五小时已恢复 100%), 本批只做可独立验收的最小切片
+batch: M2-batch55
+upstream_baseline: "0.4.0rc1 @ a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
+advisory_disposition:
+  - "batch54 复审 1 Advisory (YAML 注释丢失应在 ConfigEditorErrorCode 关联文档说明): 顺手修, 本批在 harness-config-editor 服务文档补一句手写注释 YAML 不推荐经编辑器改写"
+  - "选型 (主人 2026-12-31 额度恢复后继续, 周额度低切小): app-boot 装配前置最小切片; loader/hmr 活快照全套与 app-boot 主装配继续延后; sandbox/evaluator 等 Gemini 最高档; 不发 0.1.1"
+remaining_after_batch:
+  - "configEditor loader 活快照/hmr exclusive 接线/app-boot 主装配, sandbox/evaluator (等最高档) 延后"
+hard_constraints:
+  - "Bar v2: 公开 API 输入不可 panic; checked 算术; 输入有界; 生产零 unwrap/expect/panic"
+  - "零新第三方依赖; 新 crate harness-app-boot 使 crates 78 -> 79; 不改版本号不碰 upstream; 既有公开 API 不回归 (1191 只增不减)"
+  - "动手前必读: AGENTS.md, upstream/dsh/packages/boot/app-boot/src/bundle-platform.ts 与 include-filename.ts 全文, upstream/dsh/packages/util/native-command/src/host-environment.ts 中 isWsl/HostEnvironmentFacts 定义, crates/harness-host-environment/src/lib.rs 现有签名 (grep 核实), upstream/blood-guide/"
+cards:
+  - card_id: M2-106
+    title: "harness-app-boot: assertBundlePlatform + includeFilename 纯逻辑前置"
+    upstream_group: "packages/boot/app-boot"
+    target_crate: "harness-app-boot (新 crate, 纯 std)"
+    priority: P1
+    invariants: [2, 3, 4]
+    acceptance:
+      - "对照 bundle-platform.ts: assert_bundle_platform(platforms: Option<&[String]> 或等价有界输入, platform: &str, facts 注入) — None 放行; 空列表/非 Node 平台名且非 wsl 结构化拒绝 (错误文案对照上游); 平台不在列表且非 (wsl 且 is_wsl) 时返回 UnsupportedBundlePlatform 结构化错误含 platforms+platform; NODE_PLATFORMS 11 名逐字对照"
+      - "isWsl 对照 host-environment.ts 原定义移植为纯函数: facts 全部显式注入 (env 键值/内核字符串等按上游字段), 零 ambient env/proc 读取; 上游读什么字段就注入什么字段, 不现编"
+      - "对照 include-filename.ts: include_filename(path, base_url, platform 注入) — win32 盘符路径走文件路径分支; 其余按 URL 相对 base 解析且仅 file: 可转文件名, 非 file: 结构化拒绝; 百分号解码/盘符/UNC 等边界按 Node fileURLToPath 语义在测试中钉住, 做不到的登记 known_differences 不冒充; 输入长度有界"
+      - "batch54 Advisory 顺手修: harness-config-editor 文档补 YAML 注释不保留说明一句"
+      - "测试: 平台放行/拒绝/wsl 三态、畸形声明、include 相对/绝对 file URL/非 file 拒绝/win32 盘符; cargo test --workspace 全绿 -D warnings; AGENTS.md 状态行同步 batch54 已推送 900cdd2 + batch55 条目; crates 79"
+forbidden: [invent-api, secret-in-code-or-log, blood-mainline, new-third-party-deps, sandbox-implementation, js-evaluator, loader-hmr-live-assembly, ambient-env-read]
+known_differences:
+  - "零 ambient 宿主默认值 (Invariant #3): 上游 isWsl(facts = {}) 在省略 platform/env/osRelease 时回退 process.platform/process.env/os.release()，includeFilename 省略 platform 时回退 process.platform；harness-app-boot 要求显式注入，is_wsl 在 platform 为 None 时返回 false 且从不读环境变量或 /proc，include_filename 必传 platform。"
+  - "NUL 字节 fail-closed 硬化 (Bar v2): Node fileURLToPath/pathToFileURL 允许路径中出现字面 \\0 或 %00，harness-app-boot 对字面 NUL 与解码后的 %00 一律返回 AppBootErrorCode::ContainsNul。"
+  - "Win32 裸盘符根规范化: Node pathToFileURL('C:/', { windows: true }) 再经 fileURLToPath 会受 Node 尾部斜杠怪癖影响产出 'C:\\\\\\\\'；harness-app-boot 将 'C:/' 与 'C:\\\\' 规范化为标准 Windows 根路径 'C:\\\\'。"
+  - "纯 std file: URL 宿主子集: include_filename 在零第三方依赖下实现 WHATWG file: 相对解析、点段归一化、Windows 盘符保留、百分号解码、ASCII UNC host (file://server/share/...) 与 Node fileURLToPath 校验；非 ASCII IDNA/punycode UNC host 与 IPv6 字面量 file: host fail-closed 返回 InvalidIncludePath/InvalidBaseUrl。"
+  - "Bar v2 输入上限: platform (<= 64B)、platforms 列表 (<= 64 项)、include path (<= 8192B)、base_url (<= 8192B) 与路径段数 (<= 1024) 超限一律 fail-closed 返回 InputTooLarge。"
+  - "assert_bundle_platform 提供强类型 Option<&[String]> 与原始 JSON 元数据入口 assert_bundle_platform_json(Option<&JsonValue>, ...) 以完整覆写上游 bundle-platform.spec.ts 对 null/bool/string/非字符串数组元素的测试矩阵。"
+review_record:
+  author: "agy 主写"
+  reviewer: "Gemini gemini-3.1-pro-preview 429 降 gemini-3-flash-preview (非 P0/sandbox 已标注): APPROVE 0 Blocking / 2 Advisory 登记延续 (JSON 入口统一验证框架登记 M3, include_filename % 编码 fuzz 登记后续)"
+  tests: "RUSTFLAGS=-D warnings cargo test --workspace 全绿: 79 crates, 1207 passed / 0 failed (+16), 零警告, Muse 独立重跑核实; agy 周额度 5%->3%"

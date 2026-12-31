@@ -19,6 +19,10 @@ use harness_types::{ErrorCode, HarnessError};
 const MAX_ERROR_ID_BYTES: usize = 256;
 
 /// Closed machine-routable error code enum for `harness-config-editor`.
+///
+/// Note: `ConfigEditorService` rewrites patch files as canonical block YAML without preserving
+/// hand-written YAML comments or formatting; manually commented patch YAML files are not
+/// recommended for editing via `ConfigEditorService`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConfigEditorErrorCode {
     /// Required field (`name`, `dir`, `patch_path`, `home`, `command`, env key, etc.) is empty.

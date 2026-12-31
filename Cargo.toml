@@ -11,6 +11,7 @@ members = [
     "crates/harness-storage",
     "crates/harness-config",
     "crates/harness-config-editor",
+    "crates/harness-app-boot",
     "crates/harness-transport",
     "crates/harness-exec",
     "crates/harness-fs",

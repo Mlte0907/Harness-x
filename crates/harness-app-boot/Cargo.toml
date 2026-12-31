@@ -1,0 +1,10 @@
+[package]
+name = "harness-app-boot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-std app-boot preflight helpers: bundle platform admission, pure WSL classification, and Include filename resolution for HarnessX."
+
+[dependencies]
+harness-caps = { path = "../harness-caps" }
+harness-types = { path = "../harness-types" }
